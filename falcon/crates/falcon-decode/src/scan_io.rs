@@ -43,7 +43,7 @@ pub(crate) fn check_cancelled(is_cancelled: &impl Fn() -> bool) -> std::io::Resu
     }
 }
 
-fn read_heads_with(
+pub(super) fn read_heads_with(
     files: &[(PathBuf, crate::SrcKind, bool)],
     readers: usize,
     read: &(impl Fn(&std::path::Path) -> Option<Vec<u8>> + Sync),
@@ -277,6 +277,37 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn folder_facts_counts_use_entries_and_only_cover_groups_open_local_headers() {
+        let scratch = Scratch::new();
+        let dir = &scratch.0;
+        // Three identical namespaces, with opposite file suffixes and contents. Only one
+        // namespace is wanted for a cover; the other two must never be opened for that cover.
+        for stem in ["target", "other", "later"] {
+            for (ext, bytes) in [("cr3", &b""[..]), ("jpg", &b"\x89PNG\r\n\x1a\n"[..]), ("png", &b"\xff\xd8\xff\xe0"[..])] {
+                std::fs::write(dir.join(format!("{stem}.{ext}")), bytes).unwrap();
+            }
+        }
+        let mut catalogue = crate::FolderCatalogue::read(dir, || false).unwrap();
+        let listed = catalogue.entry_shots(|| false).unwrap();
+        assert_eq!(listed.len(), 6);
+        let before = listed.iter().find(|s| s.name == "target.jpg").unwrap();
+        assert!(before.has_raw, "the entry-only pass opened a misnamed file");
+        let opened = std::sync::Mutex::new(Vec::new());
+        let refined = catalogue.cover_shots("target", |p| {
+            assert_eq!(p.file_stem().unwrap(), "target");
+            opened.lock().unwrap().push(p.to_owned());
+            std::fs::File::open(p).ok()
+        }, || false).unwrap();
+        assert_eq!(opened.into_inner().unwrap().len(), 2);
+        let actual = refined.iter().find(|s| s.name == "target.png").unwrap();
+        assert!(actual.has_raw);
+        let open = crate::FolderCatalogue::read(dir, || false).unwrap().finish(|| false).unwrap();
+        let same = open.shots.iter().find(|s| s.name == actual.name).unwrap();
+        assert_eq!((&actual.raw, &actual.jpg, actual.kind), (&same.raw, &same.jpg, same.kind));
+        assert_eq!(listed.iter().map(|s| &s.name).collect::<Vec<_>>(), open.shots.iter().map(|s| &s.name).collect::<Vec<_>>());
     }
 
     #[test]
@@ -621,6 +652,135 @@ mod tests {
         let mut catalogue = crate::FolderCatalogue::read(&other.0, || false).unwrap();
         let early = catalogue.requested_shot(&other.0.join("holiday.jpg"), || false).unwrap().unwrap();
         assert!(early.is_unsupported());
+    }
+
+    /// A second spelling of `target` that is no folder of its own: a junction on Windows (no admin
+    /// rights needed), a symbolic link on Unix.
+    fn link_to(link: &std::path::Path, target: &std::path::Path) {
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(link).arg(target)
+                .stdout(std::process::Stdio::null()).status().unwrap();
+            assert!(made.success(), "mklink /J");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// The same photos, the same way: a listing with no sub-folders, and one with every kind.
+    fn same_folder_photos(dir: &std::path::Path) {
+        let png = include_bytes!("../tests/fixtures/mismatch/png_named_jpg.jpg");
+        let jpeg = include_bytes!("../tests/fixtures/mismatch/jpeg_named_png.png");
+        for (name, bytes) in [("pair.CR3", &b"raw"[..]), ("pair.JPG", png.as_slice()), ("pair.jpeg", jpeg.as_slice()),
+            ("lone.png", png.as_slice()), ("misnamed.JPG", png.as_slice()), ("._side.jpg", jpeg.as_slice())] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+    }
+
+    /// Step 1 of the Library's walk (D1): **the listing keeps the sub-folders it already passed over,
+    /// and the open's answer is what it was.** A folder with a plain sub-folder, a hidden one, a
+    /// folder whose name looks like a photo, and a link (a junction on Windows) gives the same
+    /// photos, pairs, kinds, read count and metadata as the same files with no sub-folders, and the
+    /// new list names each sub-folder with its bits.
+    ///
+    /// FALSIFIER: in `FolderCatalogue::read`, push a folder entry into `entries` as well (the open
+    /// then lists `nested.png` as a photo: the identities differ), or build `SubDir` with
+    /// `link: false` (the link row reds), or drop the attributes (`attrs: 0`: the Windows bit rows red).
+    #[test]
+    fn the_listing_keeps_its_subfolders_and_the_open_is_unchanged() {
+        let plain = Scratch::new();
+        same_folder_photos(&plain.0);
+        let busy = Scratch::new();
+        same_folder_photos(&busy.0);
+        for name in ["day one", "hidden", "nested.png"] {
+            std::fs::create_dir(busy.0.join(name)).unwrap();
+        }
+        let elsewhere = Scratch::new();
+        link_to(&busy.0.join("linked"), &elsewhere.0);
+        #[cfg(windows)]
+        {
+            // `attrib` does not take the `\\?\` spelling the scratch folder's canonical path has.
+            let plain_path = busy.0.join("hidden").to_string_lossy().trim_start_matches(r"\\?\").to_string();
+            let hidden = std::process::Command::new("attrib").arg("+h").arg(plain_path)
+                .stdout(std::process::Stdio::null()).status().unwrap();
+            assert!(hidden.success(), "attrib +h");
+        }
+        let photos = |scan: &crate::FolderScan| {
+            let file = |p: &Option<PathBuf>| p.as_ref().map(|p| p.file_name().unwrap().to_owned());
+            scan.shots.iter().map(|s| (s.id, s.name.clone(), file(&s.raw), file(&s.jpg), s.has_raw, s.has_jpg, s.kind, s.sniffed, s.cloud_placeholder))
+                .collect::<Vec<_>>()
+        };
+        let files = |scan: &crate::FolderScan| {
+            scan.metadata.iter().map(|(p, m)| (p.file_name().unwrap().to_owned(), m.len())).collect::<Vec<_>>()
+        };
+        let before = crate::scan_folder_with_metadata(&plain.0).unwrap();
+        let after = crate::scan_folder_with_metadata(&busy.0).unwrap();
+        assert_eq!(photos(&after), photos(&before), "the same photos, pairs and kinds");
+        assert_eq!((after.header_reads, after.appledouble), (before.header_reads, before.appledouble), "the same reads");
+        assert_eq!(after.header_reads, 2, "only the shared name is read");
+        assert_eq!(files(&after), files(&before), "the same metadata");
+
+        let catalogue = crate::FolderCatalogue::read(&busy.0, || false).unwrap();
+        let mut subs: Vec<_> = catalogue.subdirs().to_vec();
+        subs.sort_by(|a, b| a.name.cmp(&b.name));
+        let names: Vec<_> = subs.iter().map(|s| s.name.to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["day one", "hidden", "linked", "nested.png"]);
+        assert_eq!(subs.iter().map(|s| s.link).collect::<Vec<_>>(), [false, false, true, false], "the link is a link");
+        assert!(subs.iter().all(|s| s.st_flags == 0 && s.dev.is_none()), "the open asks nothing more of a sub-folder");
+        assert!(crate::FolderCatalogue::read(&plain.0, || false).unwrap().subdirs().is_empty());
+        #[cfg(windows)]
+        {
+            const DIRECTORY: u32 = 0x10;
+            const HIDDEN: u32 = 0x2;
+            const REPARSE_POINT: u32 = 0x400;
+            assert!(subs.iter().all(|s| s.attrs & DIRECTORY != 0), "every entry is a folder by its bits");
+            assert_eq!(subs.iter().map(|s| s.attrs & HIDDEN != 0).collect::<Vec<_>>(), [false, true, false, false]);
+            assert_eq!(subs.iter().map(|s| s.attrs & REPARSE_POINT != 0).collect::<Vec<_>>(), [false, false, true, false]);
+        }
+        let walked = crate::list_for_walk(&busy.0, &[], &|| false).unwrap();
+        assert_eq!(photos(&walked.scan), photos(&before), "the walk pairs as the open does");
+        assert_eq!(walked.scan.header_reads, before.header_reads, "and reads what it reads");
+        assert_eq!(walked.subdirs.len(), 4);
+        #[cfg(unix)]
+        assert!(walked.subdirs.iter().all(|s| s.dev.is_some()), "the walk's door fills each entry's device");
+    }
+
+    /// Step 1 (D1, and the owner's rule that a folder's name is private): **the walk's door writes no
+    /// line that holds a name.** The same folder through the open writes its name-and-bytes line, so
+    /// the row can see such a line when one is written.
+    ///
+    /// FALSIFIER: drop the `if quiet` arm in `scan_catalogue_subset` (the walk then writes the
+    /// misnamed file's line), or let `list_for_walk` leave `quiet` false.
+    #[test]
+    fn the_walks_listing_writes_no_line_that_holds_a_name() {
+        let scratch = Scratch::new();
+        let token = format!("quietrow{}", std::process::id());
+        let png = include_bytes!("../tests/fixtures/mismatch/png_named_jpg.jpg");
+        let jpeg = include_bytes!("../tests/fixtures/mismatch/jpeg_named_png.png");
+        std::fs::write(scratch.0.join(format!("{token}.jpg")), png).unwrap();
+        std::fs::write(scratch.0.join(format!("{token}.png")), jpeg).unwrap();
+        #[cfg(windows)]
+        {
+            use std::io::Write;
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut offline = std::fs::OpenOptions::new().write(true).create_new(true)
+                .attributes(crate::FILE_ATTRIBUTE_OFFLINE).open(scratch.0.join(format!("{token}cloud.jpg"))).unwrap();
+            offline.write_all(png).unwrap();
+        }
+        // Keys hold the path (a file's, or the folder's once a capped family is full: the trailer),
+        // lines the file name. Other rows share the session's caps, so either kind counts.
+        let folder = scratch.0.display().to_string();
+        let mentions = || {
+            let g = crate::DECODE_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().map_or(0, |(seen, out)| {
+                seen.iter().filter(|k| k.contains(&folder)).count() + out.iter().filter(|l| l.contains(&token)).count()
+            })
+        };
+        let walked = crate::list_for_walk(&scratch.0, &[], &|| false).unwrap();
+        assert_eq!(walked.scan.header_reads, 2, "the walk did read the shared name");
+        assert_eq!(mentions(), 0, "no line and no key names the walked folder's files");
+        crate::scan_folder_with_metadata(&scratch.0).unwrap();
+        assert!(mentions() > 0, "the open names them, so the row sees a line when one is written");
     }
 
     #[test]

@@ -1165,6 +1165,7 @@ dependencies = [
  "ab_glyph",
  "anyhow",
  "bytemuck",
+ "chrono",
  "falcon-color",
  "fast_image_resize",
  "gif",
@@ -1175,11 +1176,14 @@ dependencies = [
  "jxl-oxide",
  "kamadak-exif",
  "libc",
+ "memchr",
+ "miniz_oxide",
  "png 0.17.16",
  "rawler",
  "rayon",
  "serde",
  "tiff",
+ "weezl",
  "windows 0.62.2",
 ]
 
@@ -1191,6 +1195,8 @@ dependencies = [
  "bytemuck",
  "falcon-color",
  "falcon-decode",
+ "jpeg-decoder",
+ "png 0.17.16",
  "pollster",
  "wgpu",
 ]
@@ -1208,8 +1214,9 @@ dependencies = [
 
 [[package]]
 name = "falcon-native"
-version = "1.1.2"
+version = "2.0.0"
 dependencies = [
+ "arrayvec",
  "ash",
  "cc",
  "clipboard-win",
@@ -1223,6 +1230,10 @@ dependencies = [
  "i-slint-backend-testing",
  "i-slint-backend-winit",
  "i-slint-core",
+ "i-slint-renderer-femtovg",
+ "icu_properties",
+ "jpeg-decoder",
+ "jpeg-encoder",
  "libc",
  "libloading",
  "objc2 0.5.2",
@@ -1237,6 +1248,8 @@ dependencies = [
  "slint",
  "sys-locale",
  "trash",
+ "unicode-segmentation",
+ "unicode-width",
  "windows 0.62.2",
  "winit",
  "winreg",
@@ -1258,10 +1271,19 @@ name = "falcon-platform-tests"
 version = "0.0.0"
 dependencies = [
  "cc",
+ "falcon-gpu",
+ "falcon-ui",
+ "i-slint-backend-testing",
+ "i-slint-renderer-femtovg",
  "libloading",
  "objc2 0.5.2",
  "objc2-app-kit 0.2.2",
  "objc2-foundation 0.2.2",
+ "pollster",
+ "slint",
+ "unicode-segmentation",
+ "unicode-width",
+ "wgpu-hal",
  "windows 0.62.2",
  "winit",
  "winreg",
@@ -1937,8 +1959,6 @@ dependencies = [
 [[package]]
 name = "i-slint-backend-winit"
 version = "1.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a66940b16cbc6f6fc14363c8dd220497b503946146408907ecf071fdd6794973"
 dependencies = [
  "block2 0.6.2",
  "cfg-if",
@@ -2086,8 +2106,6 @@ dependencies = [
 [[package]]
 name = "i-slint-renderer-femtovg"
 version = "1.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1a430c5adbd652119a5d37673b424ce3516903e192d73848919153e503c6d4d"
 dependencies = [
  "cfg-if",
  "const-field-offset",
@@ -2562,8 +2580,6 @@ dependencies = [
 [[package]]
 name = "jpeg-decoder"
 version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
 dependencies = [
  "rayon",
 ]
@@ -5819,8 +5835,6 @@ dependencies = [
 [[package]]
 name = "wgpu-hal"
 version = "29.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31f8e1a9e7a8512f276f7c62e018c7fa8d60954303fed2e5750114332049193f"
 dependencies = [
  "android_system_properties",
  "arrayvec",

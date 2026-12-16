@@ -1,41 +1,78 @@
-// v0.9.5 (ui.rs extraction series): Theme + Tip extracted VERBATIM from the
-// slint! macro in src/ui.rs. The macro imports AND re-exports them, so the generated
-// Rust API (main.rs `app.global::<Theme>()`, the tipgeom rig) is unchanged.
+// The design system's globals: `Theme` (every colour, radius, size and timing), `Tip` (the delayed tooltip's
+// channel) and `Gesture` (how a pointer gesture tells Rust it is happening). The interface crate's macro (`lib.rs`
+// beside this file) imports and re-exports them, so Rust reaches them as `app.global::<Theme>()`.
 
     // ─────────────────────────── design system ───────────────────────────
     // One edit here restyles every component (radii, colours, hover, timing…).
-    // The flat neutral-gray design (v0.7.0: #171717 base surfaces, #262626 blocks, #0a0a0a wells, no borders, 16px
-    // floating corners — the Figma "experimental" frames, §35 Phase A) IS the design: the original
-    // frosted glass MODE and its A/B toggle were retired in W2/v0.3.57.
+    // THE TWO LOOKS (Settings → Display → "Look"):
+    //  - NEW GLASS, the new look: the floating panels are glass drawn by Falcon's own GPU pass, and the photo passes
+    //    under the bars through the soft edge. Its own tokens here: `dark-glass`, `dark-glass-rim`,
+    //    `dark-glass-hover`, `icon-glass`, `bar-piece`, `tile-side`, the `edge-*` sliders and `bar-rim`.
+    //  - LEGACY BLUR, the earlier look (the released app's): flat neutral-grey solid surfaces (#171717 base, #262626 blocks, #0a0a0a wells,
+    //    no outlines); only the two always-floating stage panels (EXIF and RAW/zoom) idle as a frosted blur of the
+    //    stage and go solid under the pointer (`GlassPanel.hover-glass`).
+    // The solid tokens (the SURFACES, the hover washes, the shadows) are legacy blur's whole look, and with the new glass they are
+    // every surface that stays solid and every frame in which a panel's glass cannot be drawn.
+    //
+    // WHERE THE LOOK IS CHOSEN: `Theme.new-glass` below (true: the new glass; false: legacy blur), and nowhere else.
+    // Rust sets it through the window's `glass-on` (main_window.slint), which is the same value under the window's
+    // name (a two-way binding: one write reaches every reader in the same evaluation, never a frame later). Each
+    // window has its own `Theme`: the Mac's separate title bar window and the test fixtures never set the look, so
+    // everything in them is legacy blur's.
+    // WHO READS IT: the components whose look follows the choice take their DEFAULT from it (the menu rows' `tight`,
+    // `SegPill.glass`, the tiles' `glass`, the EXIF lists' `glass-list`, the Library's roll and bottom bar), and so do
+    // `view-m3` and `menu-gap` here. A host passes such an input only to hold a piece to one look (a test fixture).
+    // TWO MEANINGS, NEVER TO BE MIXED:
+    //  - "THE NEW GLASS IS CHOSEN" (`Theme.new-glass` and the inputs that default from it): the spacing, the row
+    //    heights and the drawings that belong to the look whether or not a surface's glass could be drawn.
+    //  - "THIS SURFACE'S GLASS WAS DRAWN THIS FRAME" (`GlassPanel.glass`, `SolidPanel.glass`, the flags of `BigGlass`,
+    //    a control's `glass` or `on-glass` inside such a surface): the inks and fills that are right only over the
+    //    drawn glass. Each host passes it; it is never defaulted from the look. A frame with the new glass chosen
+    //    whose glass is not drawn (the frame a surface opens in, a fallback) is a real third state: the new glass's
+    //    spacing with legacy blur's inks.
     export global Theme {
-        // PALETTE (v0.4.1 cleanup). Glass mode was retired in W2/v0.3.57; the runtime `opaque` toggle
-        // and every `opaque ? … : …` token ternary are now GONE — each colour is a single flat value.
-        // Same-valued tokens were merged (see the notes). The HOVER-GLASS idle frost on the floating
-        // EXIF/RAW panels is a SEPARATE, live feature (GlassPanel.hover-glass), unrelated to the mode.
+        // PALETTE. Each colour is ONE value: no token switches on the material. Where a thing looks different on
+        // the glass, its component chooses between two tokens.
         //
-        // v0.8.48 — COLOUR-MANAGED CHROME: every <color> token below is `in-out` and authored in sRGB
-        // (these initial values ARE the design). At boot (before the window shows) and on every
-        // output-gamut / custom-profile change, Rust re-derives ALL of them through falcon_color's
-        // sRGB→output transform (`apply_theme_transform`, main.rs) — the same path the photos ride —
-        // so the chrome lives in the photos' colour space. On an sRGB output the transform is identity
-        // and these design values render byte-exactly. The four *-flat tokens are opaque flattens
-        // recomputed from TRANSFORMED ingredients at set time (flatten AFTER transform — what FemtoVG's
-        // live compositing of the translucent variants produces).
+        // COLOUR-MANAGED CHROME (v0.8.48): the <color> tokens are authored in sRGB (these initial values ARE the
+        // design). At boot (before the window shows) and on every output-gamut / custom-profile change, Rust
+        // re-derives the `in-out` ones through falcon_color's sRGB→output transform (`apply_theme_transform`,
+        // main.rs) — the same path the photos ride — so the chrome lives in the photos' colour space. On an sRGB
+        // output the transform is identity and these design values render byte-exactly. The six *-flat tokens are
+        // opaque flattens recomputed from TRANSFORMED ingredients at set time (flatten AFTER transform — what
+        // FemtoVG's live compositing of the translucent variants produces).
         //
-        // ── SURFACES (v0.7.0 contrast pass — the user's consolidated model, PLAN §50.2/§51) ──
-        // ONE consistent layering rule replaces the old #222→#333→#222 zig-zag: surfaces step
-        // LIGHTER (stage < base < block) and every interactive rest-state is a DARK well (#0a0a0a)
-        // that is visible on ANY surface — so the old per-context "visibility deviation" rest-fill
-        // overrides are gone. Actives are accent; hierarchy is direction-consistent everywhere.
-        in-out property <color> stage: #0a0a0a;         // image canvas — NEUTRAL grey (the old #0a0b0d blue cast biased perceived WB)
+        // ── SURFACES ──
+        // ONE layering rule: surfaces step LIGHTER (stage < base < block) and every interactive rest-state is a
+        // DARK well (#0a0a0a) that is visible on ANY solid surface, so no control needs a rest fill of its own
+        // for the surface it sits on. Actives are accent; the hierarchy runs in one direction everywhere.
+        in-out property <color> stage: #0a0a0a;         // image canvas — NEUTRAL grey (a colour cast here would bias how the photo's white balance reads)
         in-out property <color> base: #171717;          // app background / window chrome / title bar / floating panels & popups
         in-out property <color> block: #262626;         // raised card/track/row ON base (group cards, seg tracks, list rows, toasts)
         in-out property <color> well: #0a0a0a;          // interactive REST fill (inputs, chips, buttons) — solid; recessed on base AND block
-        // Solid hover LIFTS for solid rest fills (a translucent wash REPLACING a solid fill made the
-        // control vanish, and .brighter() on a near-black well moves nothing — user-caught, v0.7.0).
-        in-out property <color> well-hover: #2e2e2e;    // hovered well — one solid step up (v0.8.11 F1: reverted C1's #242424 back to the brighter #2e2e2e, user pick)
+        // Solid hover LIFTS for solid rest fills (a translucent wash REPLACING a solid fill makes the
+        // control vanish, and .brighter() on a near-black well moves nothing).
+        in-out property <color> well-hover: #2e2e2e;    // hovered well — one solid step up (the owner's pick over a dimmer #242424, v0.8.11)
         in-out property <color> block-hover: #3a3a3a;   // hovered block row/cell — one solid step up
         in-out property <color> badge-bg: #0a0a0acc;    // dark pill behind over-image badges (neutral ~80% black)
+        // GL25 (the owner, 15 November 2026, on board 3 "Glass or solid: the small parts": "update the small badges to
+        // match the samples here", the samples being the badges on a filmstrip's thumbnails in a window of the new
+        // look): the dark fill of every small badge on a thumbnail or a tile's picture (the file type, the frame
+        // number, the rating, the unmarked flag and reject buttons, the rotate mark; on the filmstrip, the grid and
+        // the Review panel's tiles) is black at 32 %, as measured on the samples. `badge-bg` above stays for what is
+        // not on a picture (the chips and pills in the window, today's tooltip).
+        in-out property <color> photo-badge: #00000052;
+        // A7 (16 November 2026; CHOSEN 5zzd, the chosen window's title bar, Figma group "hud"): THE TITLE BAR'S PIECES
+        // ON THE SOFT EDGE (the filmstrip and grid toggles, the path, the position, the picks and the rejects counts)
+        // are filled black 32 %, the badges' own value: an alias, so there is one definition (and the colour transform
+        // and the Mac copy of `photo-badge` carry it). No frost of its own: the soft edge behind it is already blurred.
+        out property <color> bar-piece: root.photo-badge;
+        // A7 (16 November 2026; P3 B, the owner: "I would like to use B for the grid and filmstrip"): A THUMBNAIL'S SIDE
+        // FILL (where its photo does not fill the tile: a portrait's sides, a panorama's top and bottom) on the soft edge
+        // and on glass is black 32 %, the badges' own value (an alias: one definition). Elsewhere `Theme.block`.
+        out property <color> tile-side: root.photo-badge;
+        // Library's legacy side fill: its existing design value, converted with the other surfaces.
+        in-out property <color> roll-side-legacy: #141414;
         in-out property <color> scrim: #0a0a0aaa;        // modal backdrop dim (~67%, neutral family — translucent so the photo stays visible)
         in-out property <color> scrim-heavy: #0a0a0ac0;  // stage-stale dim (~75%, neutral family — D12)
         in-out property <color> scrim-light: #0a0a0a66;  // scanning overlay (~40%, neutral family — D12)
@@ -44,10 +81,13 @@
         // (main.rs) like every other colour — a literal gradient would silently bypass colour
         // management. Same neutral #0a0a0a family as the scrims above.
         in-out property <color> scrim-edge: #0a0a0a;      // the opaque edge stop
-        in-out property <color> scrim-edge-clear: #0a0a0a00; // the transparent inner stop (alpha 0 rides the transform like Theme.border)
+        in-out property <color> scrim-edge-clear: #0a0a0a00; // the transparent inner stop (alpha 0 rides the transform like Theme.no-line)
         // ── LINES ──
-        in-out property <color> border: transparent;    // flat design has NO button/panel outlines (kept as a no-op so call sites need no churn)
-        in-out property <color> border-strong: #ffffff14; // ~8% hairline EDGE on interactive rests (chips/pills/inputs/rings) — re-lit v0.7.2 (M3) so dark wells read as controls, not holes
+        // `no-line` DRAWS NOTHING: its value is transparent. The solid surfaces have no outlines; this is the name for
+        // "no line" where a border's colour is chosen between states, and the colour of a border that is given only
+        // for its geometry. A line that shows is `border-strong` or one of the tokens after it.
+        in-out property <color> no-line: transparent;
+        in-out property <color> border-strong: #ffffff14; // ~8% hairline EDGE on interactive rests (chips/pills/inputs/rings), so dark wells read as controls, not holes
         in-out property <color> border-lift: #ffffff59;  // v0.8.42 (Item 4): ~35% white — the tile HOVER-LIFT frame (FilmThumb/SelTile). border-strong's 8% vanished over bright imagery (user report); sits above hover #ffffff26 in the white-alpha ramp
         // v0.8.129 (the selection round, spec section 4) -- THE TRANSIENT SELECTION'S OWN RIM + GLOW.
         // The rim value IS Theme.text (#f7f7f7) by the owner's ruling, minted as its own token so
@@ -58,46 +98,94 @@
         in-out property <color> border-select: #f7f7f7;      // the selected tile's rim
         in-out property <color> glow-select: #ffffff8c;      // ~55% white -- the REST glow
         in-out property <color> glow-select-hi: #ffffffd9;   // ~85% white -- the HOVERED (full) glow
-        // (v0.8.133's `glow-star: #ffffff59` is DELETED at v0.8.136 / V3. It was minted on one
-        // measurement -- how far a 55% halo has to fall before it stops washing an UNFILLED star it
-        // is painted directly underneath -- and the owner has retired the shape that measurement
-        // described: no star carries a halo on any surface now. A colour token whose whole comment
-        // reasons about a caster that no longer exists is a false sentence in the palette, so it
-        // goes with it. The plural signal is `StarBulkPill` (widgets.slint) — v0.8.136's underline,
-        // retired in turn at v0.8.137 — which reuses `block` + `glow-select` and mints nothing.
-        // v0.8.138 (X5): the face was `hover-flat` for one release; the owner called it too bright
-        // and it dropped to `block`, the raised-surface grey. Still a reuse, still nothing minted.)
+        // THE BLUE OF THE GLOW ON NEW PHOTOS (30 November 2026; the owner: "have a blue glow (similar to select, but
+        // blue) breath and fade in like 3 seconds"): the Library tile of a photo added while Falcon was away draws the
+        // selected tile's rim and glow in this colour, with the selection's alphas (`border-select`'s for the rim,
+        // `glow-select`'s for the glow), breathing as it fades (`roll_new_glow.rs`). The app's blue (`accent`).
+        in-out property <color> glow-new: #3f8cff;
         // The two rim weights (section 4: 1px at rest, 2px hovered, so selected and hovered-selected
         // read apart). LENGTHS, so they are exempt from the transform rule above. They are never
         // ANIMATED: the constant-geometry idiom forbids a border-width fade, and these flip
         // instantly on the hover edge exactly as the identity colours do.
         out property <length> border-select-w: 1px;
         out property <length> border-select-hi-w: 2px;
-        // v0.8.133 (the visual wave, E): the IDENTITY frame weight -- the constant 2px every tile
-        // surface draws its current/compare/reject border at. It was a bare `2px` literal in the
-        // else-arm of three tile borders sitting directly beside `border-select-hi-w: 2px`, and the
-        // same number under two names (one named, one anonymous) reads as an accident: a future
-        // change to the hovered-selection weight looks like it should move all four. It is a LENGTH,
-        // so the colour-management rule above does not apply to it.
+        // The IDENTITY frame weight (v0.8.133): the constant 2px every tile surface draws its
+        // current/compare/reject border at. Its own name, apart from `border-select-hi-w: 2px`, so
+        // a change to the hovered-selection weight does not look as if it should move the identity
+        // frames too. It is a LENGTH, so the colour-management rule above does not apply to it.
         out property <length> border-identity-w: 2px;
-        // (v0.8.133's `sel-glow-inset: 6px` is DELETED at v0.8.135 / W4. It measured the mat the
-        // inward-cast halo needed; the halo casts outward again and the clearance lives in the
-        // Review grid's own padding and gutters, where it costs the photograph nothing.)
         out property <length> border-lift-w: 3px;     // v0.8.42 (Item 4): hover-lift frame weight — one step up from the tiles' resting 2px so the frame reads over busy pixels; HOVER ONLY (current/compare/reject frames keep 2px)
         in-out property <color> divider: #333333;        // separator RULES (menu groups, EXIF grid, Selection safe/destructive split)
+        in-out property <color> marks-track: #2e2e2e;    // the grey bar under a folder's pick and reject marks (`MarksBar`, folder_parts.slint)
                                                      //   — kept distinct from block so lines can diverge from fills later
+        // The front page of folder cards (stage 6, front_page.slint; the owner's boards, B, 27 November 2026: "they could even
+        // have colors (for example get the colors we used for file format icons, gradient if has both in one folder)"): a
+        // card's cover, its blocks by what the folder holds, and the small filled folders on a block of folders.
+        in-out property <color> folder-cover: #0f0f0f;     // a card's cover where nothing is drawn (and a "+n folders" block)
+        in-out property <color> folder-raw: #1f3659;       // a block or small folder whose photos have a RAW (blue)
+        in-out property <color> folder-finished: #12455c;  // ... whose photos are finished stills only (cyan); both: a gradient of the two
+        in-out property <color> folder-only: #242424;      // a block whose folder holds only folders
+        in-out property <color> folder-cell-only: #525252; // a small folder whose folder holds only folders
+        in-out property <color> folder-none: #161616;      // nothing viewable (and the "No photos" card's cover)
         // ── TEXT (brightest → dimmest — a real 3-step hierarchy restored in v0.4.1/C2) ──
         in-out property <color> text: #f7f7f7;           // PRIMARY — titles, values, active labels, text-on-accent
         in-out property <color> text-dim: #cccccc;       // SECONDARY — inactive segment/tab labels, body copy
         in-out property <color> text-mute: #a3a3a3;      // TERTIARY — descriptions, hints, units, meta (v0.4.1 merged text-faint → text-mute)
         in-out property <color> text-on-accent: #f7f7f7; // fg on a filled accent / danger surface (= text)
+        // A7 (P5 B): THE TOOLTIPS' TEXT, in one place (the tooltip, the colour space's note in its two places and the preload
+        // meter's tooltip): the text white. Their glass keeps it at 7 : 1 (the owner: "Also P5B should use 7:1").
+        out property <color> tip-ink: root.text;
         in-out property <color> text-on-star: #171717;  // dark fg on a gold star fill (= base — D15)
+        // ── ICONS (IC13, the owner, 14 November 2026: "C · Split by surface · #e8e8e8 on solid surfaces,
+        // #f7f7f7 (the text white) on glass and the soft edge"). Their own tokens, so the second-tier TEXT
+        // grey (`text-dim`) does not move with them. A button icon at rest takes `icon` on a solid surface
+        // (the bar, a chip, a card) and `icon-glass` where it sits on the glass; where an icon brightened
+        // under the pointer it goes to `icon-hot` on a solid surface, and on the glass the hover is the
+        // square behind it only (the icon keeps `icon-glass`). Icons drawn in `text-mute` (the edge pills,
+        // the placeholders' marks) and the rotate badge on a tile are not button icons in this grey and keep
+        // their colours. Also set from Rust (`apply_theme_transform`) and copied to the Mac toolbar.
+        in-out property <color> icon: #e8e8e8;
+        in-out property <color> icon-hot: #ffffff;
+        in-out property <color> icon-glass: #f7f7f7;
+        // CL6 (the owner, 14 November 2026: "A · white 45 % on dark and glass"): an empty rating star's
+        // outline, white at 45 %. The stars on the right pill's white selection light keep
+        // their own ink (CL5, still open).
+        in-out property <color> star-empty: #ffffff73;
+        // ── ON THE SOFT EDGE (A3d, PLAN-A3 section 10; each set from Rust too, `apply_theme_transform`) ──
+        // DARK GLASS 55 (SE5; the owner: "the handles over the soft edge: glass 55 is good"): black at 55 %,
+        // see-through, with a white 10 % hairline inside. ONE definition for the trial's pill-style switch's track
+        // (`SegTrack` in segs.slint, where these two values were first written) and the show handles with the soft
+        // edge on (edges.slint).
+        in-out property <color> dark-glass: #0000008c;
+        in-out property <color> dark-glass-rim: #ffffff1a;
+        // A7 batch 2: a control in dark glass 55 under the pointer: the one hover on glass (white 15 %) laid over the dark
+        // glass, as one colour (black 55 % then white 15 % over it: alpha 0.6175, the white's share 0.15 of it).
+        out property <color> dark-glass-hover: #3e3e3e9e;
+        // THE SCROLL SLIDERS ON A SOFT EDGE (SE6; row F of the chosen pictures, "THE SCROLL SLIDERS ON A SOFT EDGE":
+        // the grid's scroll bar and the filmstrip's seek bar): the thumb white 35 % at rest and white 55 % with the
+        // pointer on the bar (the accent while dragging), the track white 12 %. SE22's hairline at the grid's soft
+        // edge takes the thumb's rest value with the pointer near ("the scrollbar thumb's rest value").
+        in-out property <color> edge-thumb: #ffffff59;
+        in-out property <color> edge-thumb-hot: #ffffff8c;
+        in-out property <color> edge-track: #ffffff1f;
+        // A7 (16 November 2026; S3, the owner's pick, and P6 B): THE THUMB'S THIN DARK EDGE, black 40 %, 1 px outside the
+        // thumb all round (so 8 px across a 6 px thumb, corner 4), under the thumb in every state (at rest, with the
+        // pointer on the bar, while dragging). Taken from the sketch's script (`leftovers_refresh/bars.py`, row S3).
+        in-out property <color> bar-rim: #00000066;
         // ── ACCENTS ──
-        in-out property <color> accent: #3f8cff;         // primary interactive (BLUE) — active seg/chip fill, selection, focus, links (v0.8.48: the v0.8.46 hand-dim #5689fc REVERTED to the design value — the runtime output-gamut transform now derives the owner's dimmed hue from it, byte-exactly on his Dell profile)
-        in-out property <color> accent-soft: #3f8cff29;  // ~16% accent — soft active tint / focus ring (v0.8.48: reverted to the design base, alpha byte unchanged)
-        in-out property <color> accent-soft-hover: #3f8cff40; // ~25% accent — hover step for the soft accent rest (D10; v0.8.48: reverted to the design base, alpha byte unchanged)
-        in-out property <color> accent-web: #00d7c8;     // web-export actions (BLUE-GREEN, v0.7.2 P7 — user pick; was purple #823fff; v0.8.48: the v0.8.46 dim #34d4c7 reverted with the accent family) — "goes to ./Web", distinct from blue
-        in-out property <color> accent-web-soft: #00d7c825; // ~16% blue-green (v0.8.48: reverted to the design base, alpha byte unchanged)
+        // The accents are the DESIGN values in sRGB: never dim one by hand for a wide-gamut display, the output-gamut
+        // transform (the head of this global) derives what that display shows from these.
+        in-out property <color> accent: #3f8cff;         // primary interactive (BLUE) — active seg/chip fill, selection, focus, links
+        in-out property <color> accent-soft: #3f8cff29;  // ~16% accent — soft active tint / focus ring
+        in-out property <color> accent-soft-hover: #3f8cff40; // ~25% accent — hover step for the soft accent rest (D10)
+        // 22 % accent: the title bar's chosen fill in "Glass pills" and "Dark pills" (Settings, DEVELOPER, "Title bar";
+        // toolbar.slint, `chosen-fill`): the lit view and panel buttons, the switch's chosen half. The
+        // owner's pick of 22 November 2026 (the active folder's "f2", one flat light blue), at the strength they picked on
+        // 24 November 2026 (variant B of the lit blue's sketch; the lit icons stay blue); the app's soft chosen fill stays
+        // `accent-soft`.
+        in-out property <color> accent-title-bar: #3f8cff38;
+        in-out property <color> accent-web: #00d7c8;     // web-export actions (BLUE-GREEN, the owner's pick, v0.7.2 P7) — "goes to ./Web", distinct from blue
+        in-out property <color> accent-web-soft: #00d7c825; // ~16% blue-green
         // ── STATE ──
         in-out property <color> danger: #e5484d;         // reject / destructive (RED)
         in-out property <color> danger-soft: #e5484d3d;  // ~24% danger tint (soft destructive wash)
@@ -113,21 +201,28 @@
         // again when the cache went amber — so the mode indicator's visual identity was governed by a
         // variable that has nothing to do with the mode (VISUAL-THINKERS). A distinct token keeps the
         // badge a constant badge. **Owner veto item.**
-        in-out property <color> leaf: #5fc98d;           // Power saver's LEAF badge (Efficiency mode's until round 2a)
+        in-out property <color> leaf: #5fc98d;           // Power saver's LEAF badge
         // ── HOVER WASHES (semi-transparent WHITE, composited over the surface behind) ──
-        // v0.7.0: ONE hover value (~15% — the old seg-hover; the old 8% hover "barely showed") and
-        // ONE rest wash (~8%), so rest → hover is always a visible step.
+        // ONE hover value (~15%; an 8% hover barely showed) and ONE rest wash (~8%), so rest → hover is
+        // always a visible step.
         in-out property <color> hover: #ffffff26;        // ~15% — ALL hover washes (buttons, chips, seg cells)
-        in-out property <color> hover-flat: #3a3a3a;    // v0.8.17 (Fix C): OPAQUE flatten of Theme.hover (#ffffff26, ~15% white) over Theme.base #171717 = round(base*(255-a)/255 + white*a/255) per channel = #3a3a3a. Minted in the v0.8.17 lift era; kept after the v0.8.18 revert -- pixel-identical render to the translucent Theme.hover over the solid base, and an opaque body stays artifact-safe if a lift ever returns (see PLAN §62.b).
-        in-out property <color> hover-flat-block: #464646;   // v0.8.48: OPAQUE flatten of Theme.hover over Theme.block #262626 (same v0.8.17 formula -> #464646) — was an inline literal on the events-row hover; a token now so Rust recomputes it from the TRANSFORMED hover/block.
+        in-out property <color> hover-flat: #3a3a3a;    // OPAQUE flatten of Theme.hover (#ffffff26, ~15% white) over Theme.base #171717 = round(base*(255-a)/255 + white*a/255) per channel = #3a3a3a (the v0.8.17 formula): the same pixels as the translucent Theme.hover over the solid base, in an opaque body.
+        in-out property <color> hover-flat-block: #464646;   // OPAQUE flatten of Theme.hover over Theme.block #262626 (same v0.8.17 formula -> #464646): a token, not a literal at its site, so Rust recomputes it from the TRANSFORMED hover/block.
         in-out property <color> accent-hover-flat: #213451;  // v0.8.48: OPAQUE flatten of accent-soft-hover (#3f8cff40) over Theme.base = round(base + (fg-base)*64/255) -> #213451 — the CullButton Flag hover body (v0.8.17 Fix C), recomputed at token-set time from the TRANSFORMED accent/base so it stays pixel-identical to the translucent composite in ANY output gamut.
         in-out property <color> danger-hover-flat: #61292a;  // v0.8.48: OPAQUE flatten of danger-soft-hover (#e5484d5c) over Theme.base -> #61292a — the CullButton Reject hover body (v0.8.17 Fix C), same transformed-ingredient recompute as accent-hover-flat.
-        // ── v0.8.138 (X6, owner's FOURTH and final statement of this button) ─────────────────────
+        // THE INFO PANEL'S FLAG AND REJECT UNDER THE POINTER ON THE NEW GLASS: the owner's pick B of 24 November 2026
+        // ("the hover of the flag/reject button on the exif panel is still opaque (dispite that the idle state is
+        // glass/semitransparent), so show me alternatives of a dark/dense glass/semitransparent for the hover"; then "B
+        // looks good, implement it"). See-through, like the rest faces: Flag's face the accent at 40 %, Reject's the danger
+        // colour at 50 %, over the glass's darker patch with one photo and over the white row light while a selection is
+        // armed (`CullActionRow`, hud.slint, where `clean`). Off the new glass the hover stays the two opaque flattens above.
+        in-out property <color> accent-hover-glass: #3f8cff66;
+        in-out property <color> danger-hover-glass: #e5484d80;
+        // ── THE ARMED CULL BUTTON (v0.8.138, X6; the owner) ──────────────────────────────────────
         // "the glow should not make the whole button brighter or darker, simply just add the glow,
         // and other parts should be the same in terms of hover and styling." That is the complete
-        // model, and it retires three releases of increasingly clever answers: AN ARMED CULL BUTTON
-        // IS STYLED IDENTICALLY TO THE NORMAL ONE IN EVERY STATE. Arming adds exactly two things —
-        // the outer halo, and the counted label. Nothing else may differ.
+        // model: AN ARMED CULL BUTTON IS STYLED IDENTICALLY TO THE NORMAL ONE IN EVERY STATE. Arming
+        // adds exactly two things — the outer halo, and the counted label. Nothing else may differ.
         //
         // Which leaves exactly one problem, and these two tokens are its solution. The armed REST
         // has to LOOK like the normal rest (the translucent *-soft tint) while being OPAQUE, because
@@ -136,25 +231,20 @@
         // are the opaque FLATTEN of *-soft over Theme.base — the same v0.8.17 formula, the same
         // flatten target as the *-hover-flat pair above, so the family stays consistent. The
         // rendered pixel is identical to the translucent rest on this button's guaranteed-solid
-        // host; only the halo can tell them apart, which is the entire point.
-        //
-        // (v0.8.137's `accent-armed-hover-flat` / `danger-armed-hover-flat` are DELETED with this
-        // ruling. They existed to give the armed state a hover face one step ABOVE the normal one —
-        // exactly the "different in terms of hover" this ruling forbids. The armed hover is now
-        // `*-hover-flat`, the identical token the normal button hovers to.)
+        // host; only the halo can tell them apart, which is the entire point. The armed HOVER is
+        // `*-hover-flat`, the identical token the normal button hovers to: an armed hover face of its
+        // own would be exactly the "different in terms of hover" the owner's words forbid.
         //
         // Both are recomputed in apply_theme_transform from the TRANSFORMED accent/danger and base,
         // like every other flat — never from these hexes, which are only the sRGB reference.
         in-out property <color> accent-soft-flat: #1d2a3c;  // flatten(base #171717, accent #3f8cff, 0x29) — the opaque twin of accent-soft
         in-out property <color> danger-soft-flat: #482324;  // flatten(base #171717, danger #e5484d, 0x3d) — the opaque twin of danger-soft
         in-out property <color> wash-rest: #f7f7f714;    // ~8% — faint idle/rest wash (compare drop-zones)
-        in-out property <color> shadow-control: #0000008c; // THE APP'S HEAVIEST SHADOW BY BLUR/OFFSET (D17, owner 08-14): every panel, popup, menu, modal, toast, pill, stub and floating control casts it at shadow-blur / shadow-dy = 12 / 4 (~55% black); was the slider-handle/floating-control class only. NOT the darkest ALPHA — `shadow-lift` below is (~66%), deliberately: it is a hover-state lift cue on a 9px blur, not a resting elevation, and the D17 ruling exempts the lighter hover/glow classes
-        in-out property <color> shadow-panel: #00000075;   // RETIRED 08-14 (owner ruling D17: the heavy panel shadow is retired app-wide, shadow-control becomes the heaviest) — NO trunk users left; the definition is kept only because the macos-prototype branch may still reference it, so deleting it now could break the Phase-2 merge compile. Delete after that merge. (~46% black; was the floating panel/card/toast/pill class)
-        in-out property <color> shadow-lift: #000000a8;     // tile HOVER lift — the DARKEST alpha in the app (~66% black, vs shadow-control's ~55%) so a picked-up SelTile reads as raised off the grid (E1, v0.8.9); live at 9px blur / 2px down on the filmstrip + review tiles and the grid, which the D17 shadow retirement deliberately left alone (a hover cue, not a resting elevation). Re-anchored 08-15 (W1): it used to be measured against `shadow-panel`, which is now RETIRED and casts nothing.
+        in-out property <color> shadow-control: #0000008c; // THE APP'S HEAVIEST SHADOW BY BLUR/OFFSET (D17, owner 08-14): every panel, popup, menu, modal, toast, pill, stub and floating control casts it at shadow-blur / shadow-dy = 12 / 4 (~55% black); a surface whose glass is drawn casts none of its own (the glass draws its shadow). NOT the darkest ALPHA — `shadow-lift` below is (~66%), deliberately: it is a hover-state lift cue on a 9px blur, not a resting elevation, and the D17 ruling exempts the lighter hover/glow classes
+        in-out property <color> shadow-lift: #000000a8;     // tile HOVER lift — the DARKEST alpha in the app (~66% black, vs shadow-control's ~55%) so a picked-up SelTile reads as raised off the grid (E1, v0.8.9); live at 9px blur / 2px down on the filmstrip + review tiles and the grid: a hover cue, not a resting elevation, so the D17 ruling leaves it as it is.
         // ── SHADOW GEOMETRY (v0.8.185, W2) ──
-        // The D17 ruling made 12 / 4 the app's ONE resting elevation, and panels.slint's claim that
-        // the panel and modal families "match by construction" was false while it was five
-        // hand-written copies across three files. These are that geometry, once: bound by GlassPanel,
+        // 12 / 4 is the app's ONE resting elevation (the D17 ruling). This is that geometry, once, so
+        // the panel and modal families match by construction: bound by GlassPanel,
         // SolidPanel, the toast card, the "Scanning…" pill, the tick-degraded banner and RankRow's
         // dragged row (whose ternary keeps its 0px rest arm). The lighter classes are NOT bound here —
         // the 9px hover lifts and the 6px arm glows are their own cues at their own sites, exactly as
@@ -163,33 +253,131 @@
         out property <length> shadow-blur: 12px;
         out property <length> shadow-dy: 4px;
         // ── RADII ──
-        // ── v0.8.139 (AA, THE EVEN-RADIUS TRIAL — owner-approved, and a TRIAL) [VD] ────────────
-        // Three of the five radii were ODD (13 / 9 / 7), which at the owner's 150% display scale is
-        // a half device pixel on every corner in the app: 19.5 / 13.5 / 10.5. The corner arc is
-        // curved and therefore antialiased whatever we do, but its two TANGENT points — where the
-        // arc meets the straight top/bottom and left/right edges — are exactly where a half-pixel
-        // radius shows, because the edge either side of them is a crisp axis-aligned line. Rounding
-        // DOWN to the even neighbours maps the whole family to integer device px at 150% (18 / 12 /
-        // 9) and leaves a cleaner geometric scale: 4-6-8-12-16 instead of 4-7-9-13-16, with the
-        // class hierarchy (window > panel > control > small > badge) preserved and every step still
-        // distinct. `radius-xs` (4) and `radius-window` (16) were already even and are UNTOUCHED.
+        // ── THE RADII: 16 / 12 / 8 / 6 / 4 (since v0.8.139, AA) [VD] ───────────────────────────────
+        // The app's radii in every release since v0.8.139; the owner settled the shapes on 15 November
+        // 2026 (the design system's decision DS3: "today's shapes (the default, accepted)").
+        // Every radius is EVEN: at the owner's 150% display scale an odd radius (13 / 9 / 7) is a half
+        // device pixel on every corner in the app (19.5 / 13.5 / 10.5). The corner arc is curved and
+        // therefore antialiased whatever we do, but its two TANGENT points — where the arc meets the
+        // straight top/bottom and left/right edges — are exactly where a half-pixel radius shows, because
+        // the edge either side of them is a crisp axis-aligned line. The even radii map the whole family
+        // to integer device px at 150% (24 / 18 / 12 / 9 / 6) and make a clean geometric scale,
+        // 4-6-8-12-16, with the class hierarchy (window > panel > control > small > badge) preserved and
+        // every step distinct.
         //
-        // Everything DERIVED follows automatically and is deliberately not edited: the pill radii
-        // written as `height / 2`, and every child that reads `parent.border-radius`.
-        //
-        // THIS IS A TRIAL. The owner compares the staged v0.8.139 against v0.8.138 and keeps or
-        // reverses it; if the corners read too square the ready counter-proposal is the UP variant
-        // {14, 10, 8}, which is the same parity fix with more curvature rather than less. The G1
-        // circular-corner crease is untouched by either — squircle Paths remain unscoped.
+        // Everything DERIVED follows automatically: the pill radii written as `height / 2`, and every
+        // child that reads `parent.border-radius`.
         out property <length> radius-window: 16px;  // the app window's own corners (H3, v0.7.2)
         out property <length> radius: 12px;          // floating panels + CARDS + the title-bar hover squares
         out property <length> radius-ctrl: 8px;      // chips / rows / inputs / action buttons
         out property <length> radius-sm: 6px;        // small glyph buttons (~28px IconBtn) + PillBtn
         out property <length> radius-xs: 4px;        // badges / pips
         // ── ICONS ──
-        out property <length> icon-stroke: 1.4px;    // Path-glyph stroke weight (v0.8.11 F2: reverted 1.6px → 1.4px, user pick; FemtoVG stroke = LOGICAL px, NOT viewbox-scaled — legible for 13-16px glyphs)
+        out property <length> icon-stroke: 1.4px;    // Path-glyph stroke weight (the owner's pick over 1.6px, v0.8.11; FemtoVG stroke = LOGICAL px, NOT viewbox-scaled — legible for 13-16px glyphs)
+        // A2 (15 November 2026): the window's scale factor, set by Rust (`sync_device_scale`, at boot and on every tick
+        // when it changes). The line icons carry a drawing per scale that lands on whole screen pixels there and pick
+        // by this: under 1.25 the 100 % drawing, from 1.75 the 200 % one, else the 150 % one (the owner's display).
+        // (Not the menus' row icons, `MenuGlyph`: one drawing each, fitted to the pixels by the renderer at any scale.)
+        in-out property <float> device-scale: 1.0;
+        out property <int> icon-scale: root.device-scale >= 1.75 ? 2 : root.device-scale >= 1.25 ? 1 : 0;
+        // A2c (15 November 2026; the owner, shown the 150 % sheet: "for the icon fix the #3 1px wider/taller versions
+        // are fine they are sharper"): THE TITLE BAR'S ROW AND THE TWO SHOW HANDLES ARE AN EVEN NUMBER OF REAL PIXELS.
+        // A 16 px line icon's box is an even number of real pixels at every scale Windows offers (16, 20, 24, 28, 32),
+        // so centred in a host that is even too it starts on a whole pixel, and the drawing made for that scale lands
+        // as drawn. `even-px` is the ONE place this arithmetic lives: `len` in real pixels, rounded UP to the next even
+        // number where it is odd or fractional, back in app px. At 100 % and 200 % every host's size is today's (all
+        // even there); at 150 % the chip's 34 x 26 px is 52 x 40 real pixels (34.67 x 26.67 px), the bottom handle 130
+        // wide, the left 46. (The 0.001 keeps a size that is already even, 84 x 1.5 = 126, from rounding up by a
+        // float's error.)
+        public pure function even-px(len: length) -> length {
+            Math.ceil(len * root.device-scale / 2px - 0.001) * 2px / root.device-scale
+        }
+        // B3 (18 and 19 November 2026; the owner: the Library icon's dots "consistent with the sketches design in any
+        // ratio", and the switch "40 for its height"): THE HOSTS OF THE PHOTO | LIBRARY ICONS ACROSS (a cell of the
+        // switch; the photo view's Library button). `view-odd` is the ONE place their parity is decided. The Library
+        // icon's squares are the sketch's 2 px with 2 px gaps at every scale (glyphs.slint): a group of 4 x 2 squares
+        // that is 14 x 6 real pixels at 100 %, 17.5 x 7.5 at 125 %, 21 x 9 at 150 %, 24.5 x 10.5 at 175 % and 28 x 12
+        // at 200 %. At 150 % it is ODD both ways, so it is sharp and exactly centred only about the middle of a real
+        // pixel: a host's width is an odd number of real pixels there. At every other scale the group is centred on a
+        // whole real pixel: the width is even. Down, the hosts are the title bar row's height (`even-px`, 40 at 150 %),
+        // and the icons stand by `view-y`.
+        out property <bool> view-odd: root.icon-step == 2;
+        // `len` in real pixels of `view-odd`'s parity, rounded UP (the Library button: 38 px is 57 real at 150 %).
+        public pure function view-px(len: length) -> length {
+            root.view-odd ? root.even-px(len - 1px / root.device-scale) + 1px / root.device-scale : root.even-px(len)
+        }
+        // ...and the NEAREST such number (a cell of the switch: 34 px is 42 real at 125 %, 51 at 150 %, 60 at 175 %).
+        public pure function view-near-px(len: length) -> length {
+            (Math.round((len * root.device-scale - (root.view-odd ? 1px : 0px)) / 2px) * 2px + (root.view-odd ? 1px : 0px)) / root.device-scale
+        }
+        // Where such an icon of height `box` stands down in a host of height `host` (both even real pixels at 150 %):
+        // exactly centred, except where `view-odd` holds, as its drawing there is made for the middle of a real pixel
+        // and the even host's middle is a whole one: half a real pixel above the middle (the room above one real pixel
+        // less than the room below; the owner's pick of 19 November 2026, "40 for its height").
+        public pure function view-y(host: length, box: length) -> length {
+            (host - box) / 2 - (root.view-odd ? 0.5px / root.device-scale : 0px)
+        }
+        // ...and where such a host sits: `pos`, a position in WINDOW app px (from the window's top-left), moved to the
+        // nearest whole real pixel. The hosts' even-grid snaps already land on whole real pixels at 100, 150 and
+        // 200 %, so nothing moves there; at 125 % and 175 % the even grid falls on half pixels, and this puts the host
+        // (and so its icon's box) back on whole ones.
+        public pure function on-px(pos: length) -> length {
+            Math.round(pos * root.device-scale / 1px) * 1px / root.device-scale
+        }
+        // A3d (PLAN-A3 section 10, ruling 5; SE22 B, "a 1 px line ... on whole pixels at every scale"): a plain line's
+        // thickness as a whole number of real pixels, the nearest to `len`, at least one: 1 px is one real pixel at
+        // 100 % and 125 %, two at 150 %, 175 % and 200 % (1.5 rounds up). With a start from `on-px`, the line covers
+        // whole real pixels only (no anti-aliased half column).
+        public pure function line-px(len: length) -> length {
+            max(1px, Math.round(len * root.device-scale / 1px) * 1px) / root.device-scale
+        }
+        // A title bar section button's width (filmstrip, grid; hud.slint `SectionChip`): 34 px, 26 px as glass, in even
+        // real pixels (`even-px`). The bar's centre group (toolbar.slint, `hudclip`) counts the buttons' room by it.
+        public pure function tb-section-w(glass: bool) -> length { root.even-px(glass ? 26px : 34px) }
+        // A title bar number chip's measures (the counter, picks, rejects; hud.slint `HudChip` draws by them, and the bar's
+        // centre group counts the room the three need by them): its side padding, the room between its mark and its
+        // number, its number's weight, and its width for a number `text` wide (`mark`: it has the 13 px picks or rejects
+        // mark), with the 4 px it keeps to spare (not counting the counter's order icon).
+        public pure function chip-pad(glass: bool) -> length { glass ? root.space-2h : root.space-2 }
+        public pure function chip-gap(glass: bool) -> length { glass ? root.space-1h : 5px }
+        public pure function chip-weight(glass: bool) -> int { glass ? 500 : 600 }
+        public pure function chip-w(text: length, glass: bool, mark: bool) -> length {
+            text + 2 * root.chip-pad(glass) + (mark ? 13px + root.chip-gap(glass) : 0px) + 4px
+        }
+        // A2c: the filmstrip and grid view icons carry one drawing for each scale the owner's Windows offers (100,
+        // 125, 150, 175, 200 %), each on whole real pixels in its even host; every other icon keeps `icon-scale`'s three (the menus' row icons: one).
+        out property <int> icon-step: root.device-scale >= 1.875 ? 4 : root.device-scale >= 1.625 ? 3
+            : root.device-scale >= 1.375 ? 2 : root.device-scale >= 1.125 ? 1 : 0;
+        // ── THE LOOK ──
+        // THE ONE PLACE THE LOOK IS CHOSEN (the head of this file): true = the new glass, false = legacy blur. The
+        // window's `glass-on` is this value under the window's name; a window that never sets it is legacy blur's.
+        in-out property <bool> new-glass: false;
+        // M3 (the owner, 22 November 2026): the filmstrip and grid view icons take M3's drawings (glyphs.slint,
+        // `FilmViewGlyph`, `GridViewGlyph`) with the new glass, the earlier drawings with legacy blur. A binding, so
+        // the icons change in the frame the look does.
+        out property <bool> view-m3: root.new-glass;
+        // THE MENUS' BODY: the distance from a menu's top and bottom edge to its rows, and between two rows. 2 px with
+        // the new glass (the owner's tighter rows: "rows 26 high, 2 px apart"), 3 px with legacy blur (the rule the
+        // user annotated: "3px all sides, not a huge spacing"). It follows the look as the rows' own heights do
+        // (menu.slint, `tight`), whether or not the menu's glass is drawn.
+        out property <length> menu-gap: root.new-glass ? 2px : 3px;
+        // THE INKS ON A BIG PANEL'S OR A DIALOG'S GLASS (the owner's picks Q7-G and K2b for Settings, the Review
+        // panel and the notifications panel, and "A3; S1" for the ten dialogs, 16 November 2026). `glass`: THAT
+        // surface's glass is drawn this frame: each host passes its OWN flag of `BigGlass` (structs.slint, set by Rust
+        // with the slots), never the look and never another surface's flag. On its glass: the grey words straight on
+        // the surface are the text white (they measured 1.3 to 1.9 : 1 in grey over the sketch's bright pictures); a
+        // block's descriptions and sub-labels are `text-dim` (`#cccccc`); a control's well in a block is dark glass
+        // 55; the list's soft end is 56 px deep (`ListFadeGlass`). Without its glass: the tokens, and 28 px.
+        public pure function on-mute(glass: bool) -> color { glass ? root.text : root.text-mute }    // a `text-mute` word on the surface
+        public pure function on-dim(glass: bool) -> color { glass ? root.text : root.text-dim }      // a `text-dim` word on the surface
+        public pure function in-mute(glass: bool) -> color { glass ? root.text-dim : root.text-mute } // a `text-mute` word in a block
+        public pure function well-on(glass: bool) -> color { glass ? root.dark-glass : root.well }    // a control's well in a block
+        public pure function list-fade(glass: bool) -> length { glass ? 56px : 28px }                // the list's soft end
         out property <duration> anim-fast: 100ms;    // handle / thumb slide
         out property <duration> anim: 120ms;
+        // Menu rows light up immediately on hover and fade out in 30 ms.
+        out property <duration> menu-appear: 0ms;
+        out property <duration> menu-fade: 30ms;
         out property <duration> anim-med: 200ms;
         out property <length> font-xs: 9px;          // over-image badges
         out property <length> font-sm: 11px;
@@ -206,7 +394,7 @@
         out property <length> space-4: 16px;         // panel / modal outer padding
         out property <length> space-5: 20px;
         out property <length> space-6: 24px;
-        // half-steps (P6, v0.8.7): the 6px / 10px paddings + gaps that recurred as literals — legitimized into the scale (values unchanged)
+        // half-steps: the 6px / 10px paddings and gaps that recur across the surfaces, named in the scale
         out property <length> space-1h: 6px;         // between space-1 (4) and space-2 (8) — snug intra-group gap
         out property <length> space-2h: 10px;        // between space-2 (8) and space-3 (12) — cozy row padding
         // v0.8.33 (M8): immersive reveal corner hot-zones (bottom-left RAW peek, bottom-right cull
@@ -239,28 +427,55 @@
     // `changed has-hover` (the observer-on-the-owner rule); ONE always-mounted layer at the window
     // root renders it after a dwell. "" = no tip. cx is in window coordinates — reported via the
     // host TouchArea's absolute-position (v0.8.45: NEVER the component root's — Slint 1.17.0
-    // double-counts a layout-positioned root's own x; rig-pinned in tipgeom_tests.rs).
+    // double-counts a layout-positioned root's own x; rig-pinned in tipgeom_title_bar_tests.rs).
     // The chips NEED the indirection: they live inside hudclip (clip: true), so an in-place tip
     // below the bar would be clipped — the window-root layer isn't.
-    // v0.8.84 — POSITIONED tips: cy is the pill's window-space TOP edge; 0 is a SENTINEL meaning
-    // "the title-bar tip" (the renderer pins y 47 exactly as before — every pre-v0.8.84 host writes
-    // text/cx only and never touches cy, so their output is unchanged by construction). A host that
-    // DOES write cy (today: the Selection panel's XMP-sync toggle, the sole positioned host) owns
-    // the channel and MUST reset cy to 0 on EVERY leave path — including unconditional reset on
+    // POSITIONED tips (v0.8.84): cy is the pill's window-space TOP edge; 0 is a SENTINEL meaning
+    // "the title-bar tip" (the renderer pins y 47; a title-bar host writes text/cx only and never
+    // touches cy). A host that DOES write cy (a positioned host, as the Selection panel's XMP-sync
+    // toggle) owns the channel and MUST reset cy to 0 on EVERY leave path — including unconditional reset on
     // unhover (an A→B move to a sentinel host keeps B's text via the equality guard in either
     // handler order, and a stale cy would re-anchor B's tip at the dead host's y), click-time
     // clears, host-unmount edges (panel close, immersive) — see the xmpta wiring + the
     // changed sel-open / changed immersive observers in main_window.slint.
+    // ABOVE (17 November 2026, for a control low in the window: the Library's size switch): with `above` true,
+    // `cy` is the pill's LOWER edge and the tooltip stands above it. Off by default, so every other host is as it
+    // was. It cannot go stale: the renderer (`tiplayer`, main_window.slint) turns it off whenever the text is
+    // cleared, and the host that sets it also resets it with `cy`.
     export global Tip {
         in-out property <string> text: "";
         in-out property <length> cx: 0px;
         in-out property <length> cy: 0px;
+        in-out property <bool> above: false;
+        // B3 (18 November 2026): the Library's hovered tile only (`roll-tip`, main_window.slint): `cx` is the tooltip's
+        // LEFT edge and it shows at once, with no dwell. Off by default: every other tooltip is centred and delayed.
+        in-out property <bool> left: false;
+        // The Sort menu's folder overview while its line is held (30 November 2026; `FolderOverview`, folder_parts.slint):
+        // the tooltip shows at once, with no dwell and no fade in, and stays centred on `cx`. Off by default. The
+        // renderer turns it off whenever the text is cleared, as it does `above` and `left`.
+        in-out property <bool> now: false;
+        // A long explanation (13 December 2026; the owner: "fold these additional explanations in the hover of that
+        // element instead to keep the interface clean for any non-settings panels, like the speed panel"): the text
+        // that wraps. While `Tip.text` is exactly this text, the tooltip wraps it at the width of the photo view's colour
+        // note (232 px, the hover in the owner's picture of that day); any other text stays on one line, so a host that
+        // does not write it, and a host that takes the tooltip after one that did, is as it was. The renderer clears it
+        // whenever the text is cleared, as it does `above`, `left` and `now`.
+        in-out property <string> wrapped: "";
     }
 
-    // v0.8.190 — THE v0.8.189 GLYPH-WEIGHT COMPARISON GLOBAL IS RETIRED (name deliberately not
-    // repeated: the identifier greps to zero across the MARKUP and the Rust sources; the only
-    // occurrences left in the tree are the rig's own absence-proof literals). It
-    // carried three DEVELOPER levers for one round; the owner judged them 08-15 and ruled 1px
-    // ANTI-ALIASED for both glyph lines with the frames left at 1px, so the values are fixed in the
-    // markup and the levers, their MainWindow aliases, their three Settings cards and their
-    // settings.json keys are all gone. The mechanism narrative lives at glyphs.slint `AaHairline`.
+    // 15 November 2026 (the drag-smoothness round): THE ONE WAY A POINTER GESTURE TELLS RUST IT IS HAPPENING.
+    // A gesture that lives wholly in the markup (the floating EXIF panel's drag, a list's scroll, the A/B
+    // Compare drag and wheel zoom, drag-to-compare, the grid's divider) calls `Gesture.input()` on each move.
+    // Rust answers by stamping the input clock (`inspection.rs`), and while that clock is fresh the publish
+    // gate holds back the photos being prepared ahead, whose uploads would cost the gesture its frames. It
+    // carries no arguments on purpose: the geometry stays in the markup, only the FACT of the gesture
+    // crosses. Call it from a pressed move, or from a scroll that really moved something; never from a hover,
+    // a notch that changed nothing, or a write the app made itself (those would hold work back for no hand).
+    // `drag_gate_tests.rs` walks every pointer arm in this folder and fails for one that neither calls it nor
+    // is listed there with its reason. One entry, named for what it is, so that no panel calls a callback
+    // named for another surface.
+    // (A global belongs to its window: the Mac title-bar toolbar window has its own, with no handler, and
+    // nothing in that window calls it.)
+    export global Gesture {
+        callback input();
+    }

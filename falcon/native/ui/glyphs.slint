@@ -1,190 +1,230 @@
-// v0.9.5 (ui.rs extraction series): the small Path/icon glyph primitives extracted
-// VERBATIM from the slint! macro in src/ui.rs. `export` added — they were
-// macro-file-local; importers (the macro + sibling ui/*.slint files) pull them by name.
+// The small Path / icon glyph primitives; importers (the interface crate's macro and the sibling
+// ui/*.slint files) pull them by name.
 
 import { Theme } from "theme.slint";
+
+    // ── A2 (15 November 2026): THE LINE ICONS, DRAWN 1:1 (SETTLED 5b; the owner: "the icon should always be
+    // perfectly centered, horizontally and vertically"). ─────────────────────────────────────────────────────────
+    // Slint fits a Path's viewbox into its size LESS its own stroke width (i-slint-core `fitted_path_events`), so a
+    // 16 px Path with the 1.4 px line drew its drawing at 91 % (14.6 / 16). A `LineIcon` is the icon's BOX (what a host
+    // sizes and centres); its Path is that box plus one line wide and high, pulled back by half a line, so the fit maps
+    // the viewbox exactly onto the box: one drawing unit per app pixel, the drawing's own size. (Exact at every scale
+    // since the vendored renderer applies the fit's half-line offset in physical pixels; FALCON-CHANGES.md.)
+    // Round ends and round joins, as the set is drawn (the menu's star: mitred). `d` is stroked; `fill-d` is filled
+    // in `fill-tint` with no line round it (a flagged pennant, the "i"'s dot, a rejected photo's lid). The stroked
+    // path is filled only by `body-fill` (the pin's body while it is on): FemtoVG fills an OPEN outline as if it were
+    // closed (`vendor/femtovg/src/path/cache.rs`, `expand_fill`), so a tint given to the stroked path would turn a
+    // ring into a disc and an unflagged flag's open pennant into a solid one (A2b, the review's findings 1 and 2).
+    // Each icon below carries the drawing whose straight lines land on whole screen pixels at 150 % (the owner's
+    // display: every point moved at most a third of a pixel, the ink centred on the box) and, where they differ, the
+    // same rule's drawing for 100 % and 200 % (`Theme.icon-scale`). Where centring and whole pixels cannot both hold,
+    // the icon stays centred, so a few are softer than before on some displays (logic.md, "The icons drawn sharp and
+    // centred", lists them). The numbers come from `agent_scratch/library_build/a2/icons_gen.py` and, for A2b's
+    // redrawings, `a2b/gen_a2b.py`; every drawing lives in this file once.
+    export component LineIcon inherits Rectangle {
+        in property <brush> tint: Theme.icon;
+        in property <brush> fill-tint: transparent;
+        in property <brush> body-fill: transparent;
+        in property <length> line: Theme.icon-stroke;
+        in property <float> vb: 16;
+        in property <LineJoin> join: LineJoin.round;
+        in property <string> d;
+        in property <string> fill-d;
+        width: 16px; height: 16px;
+        if root.d != "" : Path {
+            x: -root.line / 2; y: -root.line / 2;
+            width: root.width + root.line; height: root.height + root.line;
+            viewbox-width: root.vb; viewbox-height: root.vb;
+            stroke: root.tint; stroke-width: root.line; fill: root.body-fill;
+            stroke-line-cap: round; stroke-line-join: root.join;
+            commands: root.d;
+        }
+        if root.fill-d != "" : Path {
+            x: -root.line / 2; y: -root.line / 2;
+            width: root.width + root.line; height: root.height + root.line;
+            viewbox-width: root.vb; viewbox-height: root.vb;
+            fill: root.fill-tint; stroke: transparent; stroke-width: root.line;
+            commands: root.fill-d;
+        }
+    }
+
+    // The Settings asterisk (5b row 13 B: the set's drawing, `1029:830-832`).
+    export component AsteriskGlyph inherits LineIcon {
+        d: Theme.icon-scale == 2 ? "M 8 2.25 L 8 13.75 M 3.25 5.25 L 12.75 10.75 M 3.25 10.75 L 12.75 5.25" : Theme.icon-scale == 0 ? "M 8 2.7957 L 8 13.2043 M 3.4581 5.3978 L 12.5419 10.6022 M 3.4581 10.6022 L 12.5419 5.3978" : "M 8 2.6667 L 8 13.3333 M 3.3333 5.3333 L 12.6667 10.6667 M 3.3333 10.6667 L 12.6667 5.3333";
+    }
+
+    // Open... in the title bar: the set's folder (`1029:839`).
+    export component FolderGlyph inherits LineIcon {
+        d: Theme.icon-scale == 2 ? "M 1.75 3.75 L 5.75 3.75 L 7.25 5.25 L 14.25 5.25 L 14.25 12.25 L 1.75 12.25 Z" : Theme.icon-scale == 0 ? "M 1.7015 3.5386 L 5.9005 3.5386 L 7.4751 5.1132 L 14.2985 5.1132 L 14.2985 12.4614 L 1.7015 12.4614 Z" : "M 2 4 L 6 4 L 7.3333 5.3333 L 14 5.3333 L 14 12 L 2 12 Z";
+    }
+
+    // The empty start screen's big folder (5b row 15 A: the new shape; CL12 A: its quiet grey, set by the host): the
+    // same drawing in a 60 px box, in its 1.4 px line (the line of the old 60 px glyph; not scaled with the box). Headed
+    // "Couldn't read this folder", the screen draws the folder with an x in its place (`FolderBlockGlyph`, `crossed`).
+    export component FolderLargeGlyph inherits LineIcon {
+        vb: 60; width: 60px; height: 60px;
+        d: Theme.icon-scale == 2 ? "M 7.25 14.25 L 22.25 14.25 L 28.25 19.75 L 52.75 19.75 L 52.75 45.75 L 7.25 45.75 Z" : Theme.icon-scale == 0 ? "M 7.5 14.0625 L 22.5 14.0625 L 28.125 19.5 L 52.5 19.5 L 52.5 45.9375 L 7.5 45.9375 Z" : "M 7.3333 14 L 22.6667 14 L 28 20 L 52.6667 20 L 52.6667 46 L 7.3333 46 Z";
+    }
+
+    // The window buttons (`1029:860`, `1029:863`): minimise as wide as the square; the square 9.33 px between its
+    // line centres (5b row 3 B), its corners round as the line's joins (row 4 A); the restore mark grows with it
+    // (row 14 A).
+    export component MinimiseGlyph inherits LineIcon {
+        d: Theme.icon-scale == 2 ? "M 3.25 8 L 12.75 8" : Theme.icon-scale == 0 ? "M 3.5 8 L 12.5 8" : "M 3.3333 8 L 12.6667 8";
+    }
+    export component MaximiseGlyph inherits LineIcon {
+        d: Theme.icon-scale == 2 ? "M 3.25 3.25 L 12.75 3.25 L 12.75 12.75 L 3.25 12.75 Z" : Theme.icon-scale == 0 ? "M 3.5 3.5 L 12.5 3.5 L 12.5 12.5 L 3.5 12.5 Z" : "M 3.3333 3.3333 L 12.6667 3.3333 L 12.6667 12.6667 L 3.3333 12.6667 Z";
+    }
+    export component RestoreGlyph inherits LineIcon {
+        d: Theme.icon-scale == 2 ? "M 3.25 5.25 L 10.75 5.25 L 10.75 12.75 L 3.25 12.75 Z M 5.25 5.25 L 5.25 3.25 L 12.75 3.25 L 12.75 10.75 L 10.75 10.75" : Theme.icon-scale == 0 ? "M 3.5 5.5 L 10.5 5.5 L 10.5 12.5 L 3.5 12.5 Z M 5.5 5.5 L 5.5 3.5 L 12.5 3.5 L 12.5 10.5 L 10.5 10.5" : "M 3.3333 5.3333 L 10.6667 5.3333 L 10.6667 12.6667 L 3.3333 12.6667 Z M 5.3333 5.3333 L 5.3333 3.3333 L 12.6667 3.3333 L 12.6667 10.6667 L 10.6667 10.6667";
+    }
+
+    // The dropdown arrow (`1024:754`): a 12 px V in a 1.05 px line, pointing where the list will go.
+    export component DropdownGlyph inherits LineIcon {
+        in property <bool> points-down: true;
+        vb: 12; width: 12px; height: 12px; line: 1.05px;
+        d: root.points-down ? (Theme.icon-scale == 2 ? "M 3 4.5 L 6 7.5 L 9 4.5" : Theme.icon-scale == 0 ? "M 2.6667 4.6667 L 6 7.3333 L 9.3333 4.6667" : "M 2.7163 4.3582 L 6 7.6418 L 9.2837 4.3582") : (Theme.icon-scale == 2 ? "M 3 7.5 L 6 4.5 L 9 7.5" : Theme.icon-scale == 0 ? "M 2.6667 7.3333 L 6 4.6667 L 9.3333 7.3333" : "M 2.7163 7.6418 L 6 4.3582 L 9.2837 7.6418");
+    }
+
 
     // ══ v0.8.190 (OWNER RULING 08-15) — THE 1px ANTI-ALIASED HAIRLINE: THE APP'S ONE SPELLING. ══
     // The owner judged the three v0.8.189 comparison cells and ruled: *"I have tested these options,
     // and I prefer the '1px aa' option the best, so apply it to both the filmstrip underline and the
     // grid rule line. Though there is a weird bug with this mode where the length of the underline
-    // is shorter than other modes, so fix it"*. So the toggles are retired, BOTH glyph lines ship
-    // this drawing, the frames stay 1px — and the length bug is fixed here, geometrically.
+    // is shorter than other modes, so fix it"*. So BOTH glyph lines are this drawing, with no
+    // setting to choose another, the frames stay 1px — and the line's full length is drawn here, its
+    // slot's length exactly (the length bug he names).
     //
-    // THIS BANNER IS THE ONE NARRATIVE. Every other host — `MinimizeIcon`, `FilmFrameBlock`,
-    // `GridGlyph`, panels.slint's `HRule`, menu.slint's `MenuSep`, filmstrip.slint's `BriefSep`,
-    // hud.slint, edges.slint, theme.slint and the TEN mounts in main_window.slint (barrule,
-    // fsrule, dockdiv, cmpdiv1, cmpdiv2, evdiv and the four watermark guides) — carries a
-    // pointer line and nothing more: three copies of one story is how the v0.8.188/v0.8.189
-    // banners started disagreeing with each other.
+    // THIS BANNER IS THE ONE NARRATIVE. Every other host — `MinimizeIcon`, panels.slint's `HRule`,
+    // menu.slint's `MenuSep`, filmstrip.slint's `BriefSep`, toolbar.slint's `barrule` and the mounts
+    // in main_window.slint (fsrule, dockdiv, cmpdiv1, cmpdiv2, evdiv and the four watermark guides) —
+    // carries a pointer line and nothing more: one story, told once.
     //
-    // ── WHY A BORDERED RECT DRAWS A HAIRLINE AT ALL (read from the renderer, not assumed:
-    //    i-slint-renderer-femtovg 1.17.0 + femtovg 0.25.1, both on disk). ─────────────────────────
-    // A Rectangle with an OPAQUE border enters `draw_border_rectangle` (itemrenderer.rs:233) and is
-    // STROKED with anti-aliasing ON, where a plain fill goes through `draw_rectangle` and is filled
-    // `with_anti_alias(false)` (:229). `adjust_rect_and_border_for_inner_drawing` (:272 → :142) then
-    // clamps to `min(bw, WIDTH/2)` (:147 — WIDTH, on both axes) and moves the origin by bw/2 while
-    // shrinking the size by bw (:150-151), so a 1px-tall band becomes a ZERO-HEIGHT rect;
-    // `rounded_rect` emits a plain degenerate contour (radius 0 → the `< 0.1` branch) and
-    // `stroke_path` walks it at the border width. The covered span is the same 1.5 device rows a
-    // plain fill covers — anti-aliased instead of not, and therefore INVARIANT under the
-    // offscreen-texture Y flip a restored window renders through (L46). That flip is what made the
-    // plain 1px fill read ONE device row maximized and TWO restored: the report this family of
-    // rounds started from, and the reason this spelling is the one that ships.
+    // ── WHY A BORDERED RECTANGLE (read from the renderer in `falcon/vendor/i-slint-renderer-femtovg`,
+    //    with Falcon's changes R1 and R2 in its FALCON-CHANGES.md). ─────────────────────────────────
+    // A Rectangle with a background only is drawn by `draw_rectangle`, filled `with_anti_alias(false)`:
+    // a 1px line at 150% covers 1.5 device rows hard, and reads ONE device row maximized and TWO
+    // restored (the offscreen-texture Y flip a restored window renders through, L46) — the report
+    // this family of rounds started from. A Rectangle whose border (and background) is a plain colour
+    // or transparent is drawn by `draw_border_rectangle`, which hands it to femtovg's
+    // `Canvas::fill_rounded_rect_exact` (R2) whenever the canvas is a translation with a uniform
+    // scale: one quad, each pixel covered by exactly its share of the shape (the CSS border model),
+    // anti-aliased and therefore invariant under that flip. So the hairline is a band whose border
+    // fills it: the child's thickness IS the weight and its border width IS the weight.
     //
-    // ── THE LENGTH BUG, AND THE FIX (the owner's "shorter"). ─────────────────────────────────────
-    // The inset is written for a CLOSED outline, so it insets on both axes — including the LONG one.
-    // femtovg's `calculate_joins` (path/cache.rs) sees the degenerate contour's two ends as 180°
-    // reversals (dmpos = 0 ⇒ INNERBEVEL + BEVEL with dmr2 = 0, never LEFT), and `bevel_join`'s
-    // else-branch emits its vertices at p1's OWN position ± the orthogonal: THE INK IS HARD-CUT at
-    // the inset positions. A 22×1 logical line at 150% is 33 × 1.5 device with bw 1.5, so the walk
-    // ran device x [0.75, 32.25] where the frames span [0, 33]. THE END COLUMNS DID NOT VANISH —
-    // this is an anti-aliased stroke, so column 0 kept only the quarter of its area the walk still
-    // covered (~25% coverage against a full column) and column 32 the same, while the frames' own
-    // strokes paint both to full. Two columns of INK short, one at each end — which is why the
-    // owner read it as "shorter" rather than as two missing pixels.
-    // THE FIX IS ONE LINE OF INTENT: over-size the bordered child by exactly bw ALONG THE LONG AXIS
-    // so the all-round inset lands the hard cuts on the SLOT's edges — `x: -weight/2` with
-    // `width: parent.width + weight` gives device origin −0.75 and width 34.5, which insets to exactly
-    // [0, 33]. The SHORT axis is untouched: [39.0, 40.5] is the span the owner approved. No renderer
-    // change, no clamp involved (22px ≫ bw), no class change.
+    // ── THE INK IS THE SLOT, IN BOTH DIRECTIONS (A10, 17 November 2026). ──────────────────────────
+    // The exact route makes no inset: it covers a bordered rectangle's own box, its ends cut as it
+    // cuts any rectangle's edge (each pixel by its share). So each child is the slot's length and the
+    // weight thick, and its ink begins and ends where the slot does, at every scale and place
+    // (`stage_look_shapes.rs`, `hairline_length`: within 0.05 real px at 100 to 200 %). Across, the
+    // child lies along the slot's top edge; upright, it is centred across the slot. No child reaches
+    // outside its slot, so a hairline mounted flush against a layer host's edge does not move that
+    // layer's origin.
+    // THE ROUTE IT RELIES ON: a gradient tint, or a canvas that is rotated or scaled unevenly, takes
+    // the path route instead, which insets the outline by half the border and draws a band as thick
+    // as its border bw/2 short at each end. No mount has either (every tint is a plain colour, and
+    // nothing in the interface is rotated or scaled; checked on 17 November 2026): a mount that would
+    // needs its own measurement first.
     //
-    // ── WHY VERTICAL IS THE SAME ELEMENT ROTATED, NOT A 1px-WIDE TWIN. ───────────────────────────
-    // The clamp above is on WIDTH whichever way the ink runs, so a 1px-WIDE bordered rect clamps bw
-    // to 0.75 and is drawn as its own OUTLINE — two adjacent 0.75-device strokes: a different
-    // drawing from identical bytes (an L42 instance, and the reason v0.8.189 had no AA cell for the
-    // grid rule). The owner asked for the SAME line, so the rule is this element turned a quarter
-    // turn. Slint lowers `transform-rotation` into a `Transform` item whose render is
-    // translate(origin)·scale·rotate·translate(−origin) followed by ContinueRenderingChildren
-    // (i-slint-core items.rs) — NO layer, NO offscreen texture — and femtovg caches the path THROUGH
-    // the transform before expanding the stroke (itemrenderer's `rotate` is a canvas transform), so
-    // the walk, the hard cuts and the partial-column ramp all transpose exactly. cos(90°) in f32 is
-    // −4.4e-8: sub-1e-4-px error at any title-bar coordinate, and the direction of rotation is
-    // irrelevant (the band is symmetric about its centre). This matters to the EYE, not just to the
-    // argument: the double-walked contour carries a denser (~75%) partial column than the frames'
-    // single-fringe 50% edges, and the owner chose the denser one.
+    // ── TWO CONDITIONAL SIBLINGS, ONE PER DIRECTION. ─────────────────────────────────────────────────
+    // Each direction's geometry stays plain (no ternary on a size), and the rig finds either child by
+    // its id (`AaHairline::h`, `AaHairline::v`). L47: `resolve_native_classes.rs` builds its property
+    // set from `elem.bindings.keys()` — the PRESENCE of a binding, never its value — so neither child
+    // binds anything beyond its geometry and its border: no border-radius, no clip, no drop-shadow,
+    // no background.
     //
-    // ── L47, WHICH IS WHY THESE ARE TWO CONDITIONAL SIBLINGS AND NOT ONE ELEMENT. ────────────────
-    // `resolve_native_classes.rs` builds its property set from `elem.bindings.keys()` — the PRESENCE
-    // of a binding, never its value (its own unit test asserts `["border-width"] ->
-    // "BasicBorderRectangle"`), and that class's render is unconditional. A class-selecting ternary
-    // is therefore not a thing that exists in this language: `vertical` is a MOUNT GATE, and neither
-    // child carries any other class-selecting binding — no border-radius, no clip, no drop-shadow,
-    // no background. Both carry ids so the rig can find whichever one is alive.
+    // ── `weight` (v0.8.191). ───────────────────────────────────────────────────────────────────
+    // The dividers, rules and separators listed above draw this component at their own tint and
+    // one weight, and so does the minus mark, at the owner's 1.5px. The weight is an input: the
+    // child's thickness and its border width follow it.
     //
-    // ── v0.8.191: `weight`, AND WHY THE OVER-HANG HAS TO TRACK IT. ────────────────────────
-    // The 08-16 audit found the AA-off plain fill of the paragraph above on EVERY divider, rule
-    // and separator in the app — nine sites, one token (`Theme.divider`) drawn at three different
-    // weights — plus the minus mark, which is this same drawing at the owner's 1.5px. So the
-    // weight is an input now, and every derived number follows it: the child's thickness IS the
-    // weight, the border width IS the weight, and the over-hang is weight/2 at each end. That
-    // last one is not a tidiness: the renderer's inset is bw/2, so a hard-coded 0.5px over-hang
-    // would re-open the owner's length bug at every weight except 1 (at 1.5px it would leave the
-    // ink 0.375 logical px short at each end). Nothing else about the drawing changes.
-    //
-    // ── A HAZARD THIS SPELLING CARRIES, CONFIRMED BY THE v0.8.191 REVIEW AND CLEAN TODAY. ────
-    // The over-hanging child sticks OUT of its slot by weight/2, and a LAYER's origin is its
-    // children's bounding box — so an AaHairline mounted flush against the top or left edge of
-    // a clip+radius host would move that host's blit origin by half a border width, which is
-    // the H20 resampling mechanism, minted by a hairline. Every converted site is clean: each
-    // rule is inset from its host's children bbox by other content, and the two window-wide
-    // rules live under `winroot`, whose layer origin clamps to (0, 0). CHECK IT when mounting
-    // this component flush against a layer host's leading edge.
-    //
-    // THE SLOT is what the host sizes (w × 1 horizontal, 1 × h vertical); the child over-hangs it by
-    // bw/2 on the long axis. Every derived coordinate is pinned in tipgeom_tests.rs, never eyeballed.
+    // THE SLOT is what the host sizes (w × 1 horizontal, 1 × h vertical). Every derived coordinate is
+    // pinned in tipgeom_theme_pixels_tests.rs, never eyeballed.
     export component AaHairline inherits Rectangle {          // the SLOT — no background, no border
         // DEFAULTED like every sibling glyph in this file: an unset brush is TRANSPARENT, and a
         // transparent border colour makes the renderer take bw to 0 — a hairline that draws NOTHING,
         // silently. A host that forgets its tint gets the app's hairline grey instead of a hole.
         in property <brush> tint: Theme.text-mute;
         in property <bool> vertical: false;
-        in property <length> weight: 1px;   // the NOMINAL weight; the over-hang tracks it (v0.8.191)
+        in property <length> weight: 1px;   // the line's thickness and its border width
         if !root.vertical : h := Rectangle {
-            x: -root.weight / 2; y: 0px; width: parent.width + root.weight; height: root.weight;
+            x: 0px; y: 0px; width: parent.width; height: root.weight;
             border-width: root.weight; border-color: root.tint;
         }
         if root.vertical : v := Rectangle {
-            width: parent.height + root.weight; height: root.weight;
-            // centre the pre-rotation band on the slot's centre, then rotate about its OWN centre —
-            // the two coincide, so the rotated inset span is x [0, slot.w] and y [0, slot.h].
-            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-            transform-rotation: 90deg;
-            transform-origin: { x: self.width / 2, y: self.height / 2 };
+            x: (parent.width - root.weight) / 2; y: 0px; width: root.weight; height: parent.height;
             border-width: root.weight; border-color: root.tint;
         }
     }
 
-    // v0.8.107 (owner ruling D1): THE expand/collapse chevron. Extracted VERBATIM from the
-    // info/EXIF panel header's own inline Path (main_window.slint's `exbtn1`, which now draws
-    // THIS) so the per-display colour sections reuse the exact icon the info panel already uses —
-    // one drawing, two call sites, no second piece of art to drift.
+    // THE expand/collapse chevron (v0.8.107, owner ruling D1): ONE drawing for the info/EXIF panel
+    // header (main_window.slint's `exbtn1`), the per-display colour sections and the edge pills'
+    // hide arrows. A 16-viewbox, the stroke token, a 14 px box.
     //
-    // v0.8.143 (C3): THE VERTICAL PROPERTY IS `points-down`, AND IT IS NAMED AFTER WHAT IT DRAWS.
-    // It used to be `up`, and `up: true` drew a DOWNWARD V — Slint's y grows downward, so an apex
-    // at y 10 sits BELOW endpoints at y 6. The banner that stood here said the opposite ("`up` =
-    // the section is EXPANDED, the V points up"), and that sentence is where the trap came from:
-    // v0.8.138 took the name at face value and shipped the info panel's arrows backwards. The name
-    // now states the drawing, so there is nothing left to read at face value and get wrong. The
-    // rename was purely textual — every consumer's expression is byte-identical in VALUE.
+    // THE VERTICAL PROPERTY IS `points-down`, AND IT IS NAMED AFTER WHAT IT DRAWS (v0.8.143, C3).
+    // Slint's y grows downward, so an apex at y 10 sits BELOW endpoints at y 6: `points-down: true`
+    // draws a DOWNWARD V. (A property named for the section's state, not for the drawing, gets
+    // read at face value and the arrows ship backwards: keep the name stating the drawing.)
     //
     // THE OWNER'S DIRECTION RULE (2026-08-04), which is what the consumers' expressions encode:
     // THE ARROW POINTS WHERE THE CONTENT WILL MOVE. A section that extends downward shows DOWN
     // while collapsed ("it will grow down") and UP while expanded ("it will fold back up"); a
-    // bottom-anchored panel that extends UPWARD is the mirror of that. Same 16-viewbox, same
-    // stroke token, same 14 px box as the original.
+    // bottom-anchored panel that extends UPWARD is the mirror of that.
     //
-    // v0.8.119 (owner report, B1-29 (d)): + `left`, the HORIZONTAL direction, so the edge pills'
-    // hide chevrons stop being a third and fourth copy of this drawing. Both pills carried their own
-    // 36px inline Path: the BOTTOM one's coordinates were already byte-identical to the (then)
-    // `up: true` arm below, just drawn in a 36px box (rendered 18x9 instead of 7x3.5), and the LEFT one was the
-    // same polyline rotated 90 degrees. Its numbers (9.5,4 -> 5.5,8 -> 9.5,12) are what the `left`
-    // arm draws, so nothing about the shape is new here - it is the same icon, at the size every
-    // other chevron in the app renders at, which is what "same size like the title bar icons"
-    // asks for. `left` DEFAULTS FALSE, so the two existing call sites (the EXIF panel header's
-    // exbtn1 and the per-display colour sections) are byte-identical in behaviour and untouched.
-    // L41 / SYMMETRY (v0.8.143, C3): THE TWO VERTICAL ARMS ARE NOW EXACT MIRRORS. Both span
-    // y 6..10 about the viewbox centre, so toggling the property flips the ink and moves it
-    // nowhere. The points-down arm used to span 6.5..10.5 — half a viewbox unit low, ~0.44 px in
-    // the 14 px box — so the glyph JUMPED a fraction of a pixel on every expand/collapse, and at
-    // the owner's 150 % scale a .5 coordinate is a half-device-pixel edge for the AA to smear.
-    // All four vertical coordinates are even now, which is the rule the rest of this file keeps.
+    // `left` (v0.8.119, owner report, B1-29 (d)) is the HORIZONTAL direction, for the edge pills'
+    // hide chevrons: the same polyline rotated 90 degrees, at the size every other chevron in the
+    // app renders at ("same size like the title bar icons"). It DEFAULTS FALSE.
     //
-    // v0.8.191 (W7, the owner's title-bar centring report generalised): THE `left` ARM WAS THE
-    // ONE ARM NOT CENTRED ON ITS OWN VIEWBOX. Slint maps the viewbox centre onto the element
+    // `line` is the stroke's weight, `Theme.icon-stroke` unless a host asks for another: the title bar's folder row
+    // draws its folders' arrows with this chevron (`right`, the Back and Forward buttons' Forward arrow; the owner,
+    // 2 December 2026: "reuse the arrow icons you just created for the back and forward buttons") and, with the
+    // pointer on the folder, in a heavier line, 1.8 px (the owner, 1 December 2026: "heavier line for the arrow, if
+    // the other icons doesn't have a bolded state then draw a separate bolded version to transition to"; their pick
+    // of the weight the same day). Every other chevron draws at the one weight.
+    //
+    // L41 / SYMMETRY: THE THREE DIRECTIONS ARE ONE DRAWING ROTATED. The two vertical arms are exact
+    // mirrors (x 4..12, y 6..10 about the viewbox centre 8), so toggling the property flips the ink
+    // and moves it nowhere; every coordinate is even, because at the owner's 150 % scale a .5
+    // coordinate is a half-device-pixel edge for the AA to smear. The `left` arm is their exact
+    // TRANSPOSE (x 6..10, y 4..12), centred at 8: Slint maps the viewbox centre onto the element
     // box centre, so a polyline off-centre in its 16-viewbox draws off-centre in a perfectly
-    // centred mount — the class W7 corrected on the title bar's folder and bell. The `left`
-    // arm spanned x 5.5..9.5, centre 7.5 against the viewbox's 8: 0.5 units = 0.39 logical =
-    // 0.59 DEVICE px left at 150% (the box is 14px and Slint fits the viewbox into
-    // 14 − stroke = 12.6, so a unit is 0.7875 logical, not 0.875). Now 6..10, centred at 8 —
-    // and that is the exact TRANSPOSE of the vertical arms (x 4..12, y 6..10), so the three
-    // directions are one drawing rotated, which is what this component claims to be.
-    // The left edge pill's hide arrow moves 0.59 device px toward its own centre.
+    // centred mount (the box is 14px and Slint fits the viewbox into 14 − stroke = 12.6, so a unit
+    // is 0.7875 logical px, not 0.875).
     export component ChevronGlyph inherits Path {
-        in property <bool> points-down: false; // v0.8.143 (C3): was `up`, which drew the opposite
+        in property <bool> points-down: false; // true = a DOWNWARD V: named after what it draws (v0.8.143, C3)
         in property <bool> left: false; // v0.8.119: horizontal arm (points LEFT: "collapse me leftward")
-        in property <brush> tint: Theme.text-dim;
+        in property <bool> right: false; // the horizontal arm mirrored (points RIGHT: the Folders panel's folded row)
+        in property <brush> tint: Theme.icon; // IC13: the icon grey (hosts on glass pass `icon-glass`)
+        in property <length> line: Theme.icon-stroke; // the stroke's weight (the folder row's heavier arrow: 1.8 px)
         width: 14px; height: 14px; viewbox-width: 16; viewbox-height: 16;
-        stroke: root.tint; stroke-width: Theme.icon-stroke; fill: transparent;
-        MoveTo { x: root.left ? 10 : 4;  y: root.left ? 4  : (root.points-down ? 6 : 10); }
-        LineTo { x: root.left ? 6  : 8;  y: root.left ? 8  : (root.points-down ? 10 : 6); }
-        LineTo { x: root.left ? 10 : 12; y: root.left ? 12 : (root.points-down ? 6 : 10); }
+        stroke: root.tint; stroke-width: root.line; fill: transparent;
+        // Round ends and a corner rounded as much as the ends (half the line), as every icon of the set; the arms stay
+        // straight (the owner, 3 December 2026: "square ends is not" fine; then "make the corner match the roundedness
+        // of the ends").
+        stroke-line-cap: round; stroke-line-join: round;
+        MoveTo { x: root.left ? 10 : root.right ? 6 : 4;  y: root.left || root.right ? 4  : (root.points-down ? 6 : 10); }
+        LineTo { x: root.left ? 6  : root.right ? 10 : 8; y: root.left || root.right ? 8  : (root.points-down ? 10 : 6); }
+        LineTo { x: root.left ? 10 : root.right ? 6 : 12; y: root.left || root.right ? 12 : (root.points-down ? 6 : 10); }
     }
 
     // Shared magnifier glyph (lens circle + diagonal handle) — the minimised RAW/zoom panel and
     // the watermark large-preview button draw the SAME icon (W3b, user request: one icon everywhere).
     export component MagnifierIcon inherits Rectangle {
+        // IC13 (14 November 2026): the icon grey; brighter under the pointer on a solid surface; on the glass
+        // (`on-glass`) the text white at rest and under the pointer alike (the hover is the square behind it).
+        in property <bool> on-glass: false;
+        out property <color> ink: root.on-glass ? Theme.icon-glass : (root.hot ? Theme.icon-hot : Theme.icon);
         in property <bool> hot: false;
         width: 22px; height: 22px;
         Rectangle {
             width: 13px; height: 13px; border-radius: 6.5px;
             x: 2px; y: 2px;
-            border-width: 1.8px; border-color: root.hot ? Theme.text : Theme.text-dim;
+            border-width: 1.8px; border-color: root.ink;
         }
         // diagonal handle (Slint Rectangles can't rotate, so draw it as a Path line)
         Path {
             width: 22px; height: 22px; viewbox-width: 22; viewbox-height: 22;
-            stroke: root.hot ? Theme.text : Theme.text-dim; stroke-width: 1.9px;
+            stroke: root.ink; stroke-width: 1.9px;
             MoveTo { x: 13; y: 13; }
             LineTo { x: 19; y: 19; }
         }
@@ -197,23 +237,22 @@ import { Theme } from "theme.slint";
     // sits ON the baseline, so it would hang low in a centred 28px button), so this is drawn, like
     // every other mark in this file.
     //
-    // A GLYPH, NOT A TOKEN. It takes `tint` as a brush and defaults to `Theme.text-dim` — the
+    // A GLYPH, NOT A TOKEN. It takes `tint` as a brush and defaults to `Theme.icon` (IC13) — the
     // colour every other header glyph rests at. The palette is untouched by X3.
     //
-    // L41, WHICH IS WHY EVERY NUMBER HERE IS EVEN: dots 2x2px on 4px gaps -> pitch 6, so the three
-    // sit at x = 0, 6, 12 and the block is 2 + 4 + 2 + 4 + 2 = 14px. Every coordinate, every size
-    // and the pitch are even, so at the owner's 150% scale they land on device x = 0, 9, 18 with a
-    // 3-device-px dot each — the three dots rasterise IDENTICALLY, which is the whole lesson X4
-    // learned the hard way on the filmstrip block one screen down. 14px is also the `ChevronGlyph`
-    // box exactly, and the two sit side by side in the EXIF header, so they read as one family.
-    // The dots are ROUND (radius 1 on a 2px square = a circle); `GridDotBlock`'s are square because
-    // it is drawing a grid of PHOTOGRAPHS, and this is drawing punctuation.
-    export component EllipsisGlyph inherits HorizontalLayout {
-        in property <brush> tint: Theme.text-dim;
-        width: 14px; height: 2px; spacing: 4px;
-        Rectangle { width: 2px; height: 2px; border-radius: 1px; background: root.tint; }
-        Rectangle { width: 2px; height: 2px; border-radius: 1px; background: root.tint; }
-        Rectangle { width: 2px; height: 2px; border-radius: 1px; background: root.tint; }
+    // The dots are ROUND, in a 14 px wide box: the `ChevronGlyph` box exactly, and the two sit side
+    // by side in the EXIF header, so they read as one family.
+    // THE DESIGN REFRESH'S DOTS (the owner, 14 November 2026, "all six as drawn"): the sheet's three round dots
+    // are 2.4 px (kit `1029:915`), their centres 16/3 px (about 5.33 px) apart, 2 x 16/3 + 2.4 = about 13.07 px
+    // across. The glyph keeps its 14 x 2 box, so every host mounts it where it did, and the dots are centred in
+    // whatever box a host gives it: in 14 x 2 their centres are at x 7 - 16/3, 7 and 7 + 16/3 (about 1.67, 7
+    // and 12.33) and y 1. A 2.4 px dot cannot sit on whole pixels; the box does.
+    export component EllipsisGlyph inherits Rectangle {
+        in property <brush> tint: Theme.icon; // IC13
+        width: 14px; height: 2px;
+        Rectangle { x: root.width / 2 - 16px / 3 - 1.2px; y: (root.height - 2.4px) / 2; width: 2.4px; height: 2.4px; border-radius: 1.2px; background: root.tint; }
+        Rectangle { x: root.width / 2 - 1.2px; y: (root.height - 2.4px) / 2; width: 2.4px; height: 2.4px; border-radius: 1.2px; background: root.tint; }
+        Rectangle { x: root.width / 2 + 16px / 3 - 1.2px; y: (root.height - 2.4px) / 2; width: 2.4px; height: 2.4px; border-radius: 1.2px; background: root.tint; }
     }
 
     // Shared minimise mark (a drawn "−" bar, not a font glyph) — the EXIF fold, the RAW/zoom
@@ -245,25 +284,22 @@ import { Theme } from "theme.slint";
     // was the highest-contrast plain fill in the app (`text-dim` on the bar wash) and the owner has
     // reported this glyph twice.
     // SO IT IS THE SHARED `AaHairline` NOW, AT weight 1.5px: the same 11 × 1.5 box, the same floored
-    // mounts, the same nominal weight the owner ruled in v0.8.138 — drawn as an anti-aliased STROKE
-    // instead of an AA-off fill. It is flip-invariant BECAUSE it is a stroke (`draw_border_rectangle`
-    // is unconditional about that), not because of the floor; the floor stays because a fractional
-    // logical origin is still a defect of its own, and because it is what keeps the three mounts
-    // identical to each other. The over-hang is weight/2 = 0.75px at each end, so the 11px of ink
-    // the owner sees is 11px and not 10.25 — the length bug he reported on the filmstrip underline,
-    // avoided here by construction. `AaHairline`'s banner at the top of this file has the whole
-    // mechanism; nothing of it is restated here.
+    // mounts, the same nominal weight the owner ruled in v0.8.138 — drawn anti-aliased by its exact
+    // coverage instead of as an AA-off fill. It is flip-invariant BECAUSE it is anti-aliased (a
+    // bordered rectangle always is, `draw_border_rectangle`), not because of the floor; the floor
+    // stays because a fractional logical origin is still a defect of its own, and because it is what
+    // keeps the three mounts identical to each other. Its ink is its 11 × 1.5 slot exactly, so the
+    // owner sees 11px of mark, as designed. `AaHairline`'s banner at the top of this file has the
+    // whole mechanism; nothing of it is restated here.
     // The width stays 11px (odd) deliberately: it is the mark's LOOK, the owner has never
     // complained about it, and the floor at each mount is what L41 asks of an odd box.
     //
-    // AND THE CENTRING LIVES HERE, ONCE. Every mount used to repeat
-    // `x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2` at the call site,
-    // which is four places for one rule to be got wrong in and the reason two of them could differ
-    // at all. The component now centres ITSELF inside a declared square `box` (the button it sits
-    // in), so a mount says only which button it is — `MinimizeIcon { }` for the 28px IconBtns,
-    // `MinimizeIcon { box: 40px; }` for the watermark's 40px square — and there is exactly one
-    // floor expression in the codebase for exactly one minus mark.
+    // AND THE CENTRING LIVES HERE, ONCE. The component centres ITSELF inside a declared square
+    // `box` (the button it sits in), so a mount says only which button it is — `MinimizeIcon { }`
+    // for the 28px IconBtns, `MinimizeIcon { box: 40px; }` for the watermark's 40px square — and
+    // there is exactly one floor expression in the codebase for exactly one minus mark.
     export component MinimizeIcon inherits AaHairline {
+        in property <bool> on-glass: false; // IC13: on the glass the icon white, the hover is the square only
         in property <bool> hot: false;
         in property <length> box: Theme.hit-primary;  // the square button this mark centres inside
         weight: 1.5px;
@@ -272,81 +308,28 @@ import { Theme } from "theme.slint";
         //             40px box → x = floor(14.5) = 14, y = floor(19.25) = 19.
         x: Math.floor((root.box - self.width) / 2 / 1px) * 1px;
         y: Math.floor((root.box - self.height) / 2 / 1px) * 1px;
-        tint: root.hot ? Theme.text : Theme.text-dim;
+        tint: root.on-glass ? Theme.icon-glass : (root.hot ? Theme.icon-hot : Theme.icon); // IC13: on the glass the hover is the square only
     }
 
     // ONE canonical dismiss X (16-viewbox, drawn Path — the "×"/"✕" TEXT glyphs are tofu-risk in
     // Inter and sat off-baseline). PanelHeader draws it 16px-in-28 (v0.8.138 / X2 — was 12, and the
     // owner's users found it "too small… match the title text"); the toast / event-row 26px dismiss
     // squares draw it 11px (their own ~0.43 glyph:button ratio, deliberately NOT swept). G7, v0.8.44.
-    export component CloseGlyph inherits Path {
-        in property <color> tint: Theme.text-dim;
-        viewbox-width: 16; viewbox-height: 16;
-        stroke: root.tint; stroke-width: Theme.icon-stroke; fill: transparent;
-        MoveTo { x: 4; y: 4; } LineTo { x: 12; y: 12; }
-        MoveTo { x: 12; y: 4; } LineTo { x: 4; y: 12; }
+    export component CloseGlyph inherits LineIcon {
+        // A2: the set's X (`1024:656`), 1:1 with round ends; 16 px, or 11 px in the toasts' and event rows' squares,
+        // or 9 px on a Settings chip (A2b, the review's finding 13: drawn for its size, its arms 7 screen px across
+        // at 150 %).
+        property <int> size: root.width >= 13.5px ? 16 : root.width >= 10px ? 11 : 9;
+        vb: root.size;
+        d: root.size == 16 ? (Theme.icon-scale == 2 ? "M 4.1596 4.1596 L 11.8404 11.8404 M 11.8404 4.1596 L 4.1596 11.8404" : Theme.icon-scale == 0 ? "M 4 4 L 12 12 M 12 4 L 4 12" : "M 4 4 L 12 12 M 12 4 L 4 12") : root.size == 11 ? (Theme.icon-scale == 2 ? "M 2.6504 2.6504 L 8.3496 8.3496 M 8.3496 2.6504 L 2.6504 8.3496" : Theme.icon-scale == 0 ? "M 2.6504 2.6504 L 8.3496 8.3496 M 8.3496 2.6504 L 2.6504 8.3496" : "M 2.5175 2.5175 L 8.4825 8.4825 M 8.4825 2.5175 L 2.5175 8.4825") : (Theme.icon-scale == 2 ? "M 2.25 2.25 L 6.75 6.75 M 6.75 2.25 L 2.25 6.75" : Theme.icon-scale == 0 ? "M 2.5 2.5 L 6.5 6.5 M 6.5 2.5 L 2.5 6.5" : "M 2.1667 2.1667 L 6.8333 6.8333 M 6.8333 2.1667 L 2.1667 6.8333");
     }
 
-    // v0.8.4: rotate glyph redrawn as a smooth circular ARC (user reference: the classic
-    // redo icon — an open ring sweeping ~275° with a clean FILLED arrowhead at the top-right
-    // gap). The v0.8.0 MoveTo/LineTo polyline rendered as an angular, crunchy "C" at 13–14px
-    // (the ctx-menu pixelation the user photographed). Structure: a Rectangle wrapper holding
-    // TWO Paths, because one Path = one paint — the ring must be STROKED while the head is
-    // FILLED (filling an open arc would paint its chord like a pie slice). Stroke 1.3 → 1.6px
-    // (femtovg stroke-width is LOGICAL px × window scale, NOT viewbox-scaled — the geometry
-    // fits to width/height but the stroke weight stays as written).
-    // Geometry (16-viewbox, circle c=(8,8) r=5.2, screen y-down): gap centred at 315° spanning
-    // 85°; the CW ring runs 357.5° → 272.5° (large-arc=1 because 275° > 180°; sweep=1 =
-    // clockwise in y-down SVG coords); the head sits at the arc end (top) pointing along the
-    // CW travel tangent (+x, into the gap), its base covering the stroke butt.
-    export component RotateGlyph inherits Rectangle {
-        in property <color> tint: Theme.text;
-        Path {
-            width: 100%; height: 100%;
-            viewbox-width: 16; viewbox-height: 16;
-            stroke: root.tint; stroke-width: Theme.icon-stroke; fill: transparent;
-            commands: "M 13.2 7.77 A 5.2 5.2 0 1 1 8.23 2.8";
-        }
-        Path {
-            width: 100%; height: 100%;
-            viewbox-width: 16; viewbox-height: 16;
-            // v0.8.5: stroke-width MATCHES the ring even though the stroke is invisible -
-            // Slint fits each Path into (size - its OWN stroke-width) offset by stroke/2
-            // (i-slint-core items/path.rs fitted_path_events), so a 0-width head lived in a
-            // 13x13 box while the 1.6-width ring lived in 11.4x11.4 @ +0.8: the head drew
-            // +14% large and 0.52px above the arc end, mirrored L/R between CW and CCW -
-            // the pair read as two DIFFERENT designs. One shared transform = true mirror twins.
-            fill: root.tint; stroke: transparent; stroke-width: Theme.icon-stroke;
-            commands: "M 8 0.7 L 11.7 2.8 L 8 4.9 Z";
-        }
-    }
-
-    // v0.8.4: CCW = x-reflection about the viewbox midline (x' = 16 − x) — and UNLIKE the old
-    // polyline mirror (v0.8.1: "no sweep flags to flip"), an SVG arc carries its orientation
-    // IN the sweep flag: reflection reverses chirality, so sweep flips 1 → 0 (an endpoint-only
-    // mirror keeps turning CW and draws the ring bulging through the WRONG side). large-arc is
-    // metric (275° > 180°), reflection-invariant, stays 1. The head's winding reverses too —
-    // harmless for a single closed subpath under nonzero fill.
-    export component RotateGlyphCCW inherits Rectangle {
-        in property <color> tint: Theme.text;
-        Path {
-            width: 100%; height: 100%;
-            viewbox-width: 16; viewbox-height: 16;
-            stroke: root.tint; stroke-width: Theme.icon-stroke; fill: transparent;
-            commands: "M 2.8 7.77 A 5.2 5.2 0 1 0 7.77 2.8";
-        }
-        Path {
-            width: 100%; height: 100%;
-            viewbox-width: 16; viewbox-height: 16;
-            // v0.8.5: stroke-width MATCHES the ring even though the stroke is invisible -
-            // Slint fits each Path into (size - its OWN stroke-width) offset by stroke/2
-            // (i-slint-core items/path.rs fitted_path_events), so a 0-width head lived in a
-            // 13x13 box while the 1.6-width ring lived in 11.4x11.4 @ +0.8: the head drew
-            // +14% large and 0.52px above the arc end, mirrored L/R between CW and CCW -
-            // the pair read as two DIFFERENT designs. One shared transform = true mirror twins.
-            fill: root.tint; stroke: transparent; stroke-width: Theme.icon-stroke;
-            commands: "M 8 0.7 L 4.3 2.8 L 8 4.9 Z";
-        }
+    // A2 (15 November 2026; 5b "every place still drawing an old icon"): the rotate mark on a Review tile and on the
+    // Review panel's Rotated tab is the menus' rotate (option 1, `1062:6`), drawn for its 13 px box (its 1.4 px line
+    // scaled with it: 1.3).
+    export component RotateGlyph inherits LineIcon {
+        vb: 13; width: 13px; height: 13px; line: 1.3px; tint: Theme.text;
+        d: "M 10.6786 6.5 C 10.6786 7.3264 10.4335 8.1343 9.9743 8.8215 C 9.5152 9.5087 8.8626 10.0443 8.0991 10.3605 C 7.3355 10.6768 6.4954 10.7595 5.6848 10.5983 C 4.8742 10.4371 4.1297 10.0391 3.5453 9.4547 C 2.9609 8.8703 2.563 8.1258 2.4017 7.3152 C 2.2405 6.5046 2.3232 5.6645 2.6395 4.9009 C 2.9558 4.1374 3.4913 3.4848 4.1785 3.0256 C 4.8657 2.5665 5.6736 2.3214 6.5 2.3214 C 7.67 2.3214 8.7889 2.7857 9.6293 3.5936 L 10.6786 4.6429 M 10.6786 2.3214 L 10.6786 4.6429 L 8.3571 4.6429";
     }
 
     // Cull glyphs (vector, 16×16 viewbox) — a FLAG for pick (matches the title-bar Selection button)
@@ -410,30 +393,57 @@ import { Theme } from "theme.slint";
         }
     }
 
-    export component FlagGlyph inherits Path {
-        in property <color> tint: Theme.text;
-        viewbox-width: 16; viewbox-height: 16;
-        stroke: root.tint; stroke-width: Theme.icon-stroke; fill: transparent;
-        MoveTo { x: 4; y: 2.5; } LineTo { x: 4; y: 14; }
-        MoveTo { x: 4; y: 3; } LineTo { x: 13; y: 3; } LineTo { x: 10.5; y: 6; } LineTo { x: 13; y: 9; } LineTo { x: 4; y: 9; }
+    // A2: the set's flag (`1029:842/843`; the 14 and 13 px marks drawn for their size, 5b row 11 B), its drawing
+    // picked by its box (16, 14 or 13 px) with the line of that size (1.4 / 1.225 / 1.1375). `filled` (the photo is
+    // flagged): the pennant filled in `fill-tint` with no line round it, the pole as before (5b: "flags with round
+    // ends and no outline when filled").
+    export component FlagGlyph inherits LineIcon {
+        in property <bool> filled: false;
+        property <int> size: root.width >= 15.5px ? 16 : root.width >= 13.5px ? 14 : 13;
+        tint: Theme.text;
+        vb: root.size;
+        line: root.size == 16 ? 1.4px : root.size == 14 ? 1.225px : 1.1375px;
+        d: root.filled ? (root.size == 16 ? (Theme.icon-scale == 2 ? "M 3.25 2.25 L 3.25 13.75" : Theme.icon-scale == 0 ? "M 3.5 2.5 L 3.5 13.5" : "M 3.3333 2 L 3.3333 14") : root.size == 14 ? (Theme.icon-scale == 2 ? "M 3 2 L 3 12" : Theme.icon-scale == 0 ? "M 3 2 L 3 12" : "M 2.6667 2 L 2.6667 12") : (Theme.icon-scale == 2 ? "M 3 2 L 3 11" : Theme.icon-scale == 0 ? "M 3.0763 2.1253 L 3.0763 10.8747" : "M 2.6667 1.8281 L 2.6667 11.1719")) : (root.size == 16 ? (Theme.icon-scale == 2 ? "M 3.25 2.25 L 3.25 13.75 M 3.25 2.75 L 12.75 2.75 L 10.25 5.75 L 12.75 8.75 L 3.25 8.75" : Theme.icon-scale == 0 ? "M 3.5 2.5 L 3.5 13.5 M 3.5 2.5 L 12.5 2.5 L 10 5.5 L 12.5 8.5 L 3.5 8.5" : "M 3.3333 2 L 3.3333 14 M 3.3333 2.6667 L 12.6667 2.6667 L 10 6 L 12.6667 8.6667 L 3.3333 8.6667") : root.size == 14 ? (Theme.icon-scale == 2 ? "M 3 2 L 3 12 M 3 2.5 L 11 2.5 L 9 5 L 11 7.5 L 3 7.5" : Theme.icon-scale == 0 ? "M 3 2 L 3 12 M 3 2.5 L 11 2.5 L 9 5 L 11 7.5 L 3 7.5" : "M 2.6667 2 L 2.6667 12 M 2.6667 2.6667 L 11.3333 2.6667 L 9.3333 4.6667 L 11.3333 8 L 2.6667 8") : (Theme.icon-scale == 2 ? "M 3 2 L 3 11 M 3 2 L 10 2 L 8 4.5 L 10 7 L 3 7" : Theme.icon-scale == 0 ? "M 3.0763 2.1253 L 3.0763 10.8747 M 3.0763 2.5057 L 9.9237 2.5057 L 8.0216 4.7882 L 9.9237 7.0706 L 3.0763 7.0706" : "M 2.6667 1.8281 L 2.6667 11.1719 M 2.6667 2 L 10.3333 2 L 8.125 4.6719 L 10.3333 7.3333 L 2.6667 7.3333"));
+        fill-d: root.filled ? (root.size == 16 ? (Theme.icon-scale == 2 ? "M 3.25 2.75 L 12.75 2.75 L 10.25 5.75 L 12.75 8.75 L 3.25 8.75 Z" : Theme.icon-scale == 0 ? "M 3.5 2.5 L 12.5 2.5 L 10 5.5 L 12.5 8.5 L 3.5 8.5 Z" : "M 3.3333 2.6667 L 12.6667 2.6667 L 10 6 L 12.6667 8.6667 L 3.3333 8.6667 Z") : root.size == 14 ? (Theme.icon-scale == 2 ? "M 3 2.5 L 11 2.5 L 9 5 L 11 7.5 L 3 7.5 Z" : Theme.icon-scale == 0 ? "M 3 2.5 L 11 2.5 L 9 5 L 11 7.5 L 3 7.5 Z" : "M 2.6667 2.6667 L 11.3333 2.6667 L 9.3333 4.6667 L 11.3333 8 L 2.6667 8 Z") : (Theme.icon-scale == 2 ? "M 3 2 L 10 2 L 8 4.5 L 10 7 L 3 7 Z" : Theme.icon-scale == 0 ? "M 3.0763 2.5057 L 9.9237 2.5057 L 8.0216 4.7882 L 9.9237 7.0706 L 3.0763 7.0706 Z" : "M 2.6667 2 L 10.3333 2 L 8.125 4.6719 L 10.3333 7.3333 L 2.6667 7.3333 Z")) : "";
     }
 
-    export component ArchiveGlyph inherits Path {
+    // A2: the set's upright pin (`1024:529`), 1:1 with round ends; 16 px (the right pill, the fullscreen line, the
+    // floating EXIF panel) or 13 px (the A/B Compare labels, beside their 13 px flag and reject marks). The body is
+    // filled in `fill-tint` while the pin is on (the cap and the needle are lines): the one icon whose stroked path is
+    // filled (`body-fill`), its body being the outline it fills.
+    export component PinGlyph inherits LineIcon {
+        body-fill: root.fill-tint;
+        property <int> size: root.width >= 14.5px ? 16 : 13;
+        vb: root.size;
+        line: root.size == 16 ? 1.4px : 1.1375px;
+        d: root.size == 16 ? (Theme.icon-scale == 2 ? "M 5.25 2.25 L 10.75 2.25 M 6.25 2.25 L 6.25 6.25 L 4.25 9.25 L 11.75 9.25 L 9.75 6.25 L 9.75 2.25 M 8 9.25 L 8 13.75" : Theme.icon-scale == 0 ? "M 5.5 2.5 L 10.5 2.5 M 6.5 2.5 L 6.5 6.5 L 4.5 9.5 L 11.5 9.5 L 9.5 6.5 L 9.5 2.5 M 8 9.5 L 8 13.5" : "M 5.3333 2 L 10.6667 2 M 6.6667 2 L 6.6667 6 L 4.6667 9.3333 L 11.3333 9.3333 L 9.3333 6 L 9.3333 2 M 8 9.3333 L 8 14") : (Theme.icon-scale == 2 ? "M 4.5 2 L 8.5 2 M 5.5 2 L 5.5 5 L 3.5 7.5 L 9.5 7.5 L 7.5 5 L 7.5 2 M 6.5 7.5 L 6.5 11" : Theme.icon-scale == 0 ? "M 4.4688 1.8281 L 8.5312 1.8281 M 5.2812 1.8281 L 5.2812 5.0781 L 3.6562 7.5157 L 9.3438 7.5157 L 7.7188 5.0781 L 7.7188 1.8281 M 6.5 7.5157 L 6.5 11.1719" : "M 4.4688 2 L 8.5312 2 M 5.1667 2 L 5.1667 5.0781 L 3.6562 7.3333 L 9.3438 7.3333 L 7.8333 5.0781 L 7.8333 2 M 6.5 7.3333 L 6.5 11");
+    }
+
+    // Glass trial, brief 6 (branch `claude/glass-trial-ui`): CHECK, the fullscreen line's mark for "this
+    // photo is in the selection" (the owner: "the white rim and tick for selected is fine"), drawn as the
+    // sketch draws it (`fullscreen-marks/adaptive_ink.py`, `m_check`): a rim with 3 px corners from 1 to
+    // 15, and a tick, both in the line's icon stroke. The host sets the ink (FLIP-EACH).
+    export component CheckGlyph inherits Path {
         in property <color> tint: Theme.text;
         viewbox-width: 16; viewbox-height: 16;
         stroke: root.tint; stroke-width: Theme.icon-stroke; fill: transparent;
-        // lid
-        MoveTo { x: 2.6; y: 3.4; } LineTo { x: 13.4; y: 3.4; } LineTo { x: 13.4; y: 6.4; } LineTo { x: 2.6; y: 6.4; } LineTo { x: 2.6; y: 3.4; }
-        // body (under the lid)
-        MoveTo { x: 3.7; y: 6.4; } LineTo { x: 3.7; y: 13; } LineTo { x: 12.3; y: 13; } LineTo { x: 12.3; y: 6.4; }
-        // drawer handle
-        MoveTo { x: 6.4; y: 9.3; } LineTo { x: 9.6; y: 9.3; }
+        commands: "M 4 1 L 12 1 A 3 3 0 0 1 15 4 L 15 12 A 3 3 0 0 1 12 15 L 4 15 A 3 3 0 0 1 1 12 L 1 4 A 3 3 0 0 1 4 1 Z M 4.4 8.3 L 7 10.9 L 11.7 5.3";
+    }
+
+    // A2: the set's reject box (`1024:449`; the 14 and 13 px marks drawn for their size, 5b row 11 B), picked by its
+    // box like the flag.
+    export component ArchiveGlyph inherits LineIcon {
+        property <int> size: root.width >= 15.5px ? 16 : root.width >= 13.5px ? 14 : 13;
+        tint: Theme.text;
+        vb: root.size;
+        line: root.size == 16 ? 1.4px : root.size == 14 ? 1.225px : 1.1375px;
+        d: root.size == 16 ? (Theme.icon-scale == 2 ? "M 2.75 3.25 L 13.25 3.25 L 13.25 6.25 L 2.75 6.25 Z M 3.75 6.25 L 3.75 12.75 L 12.25 12.75 L 12.25 6.25 M 6.25 9.25 L 9.75 9.25" : Theme.icon-scale == 0 ? "M 2.5 3.5 L 13.5 3.5 L 13.5 6.5 L 2.5 6.5 Z M 3.5 6.5 L 3.5 12.5 L 12.5 12.5 L 12.5 6.5 M 6.5 9.1 L 9.5 9.1" : "M 2.6667 3.3333 L 13.3333 3.3333 L 13.3333 6 L 2.6667 6 Z M 4 6 L 4 12.6667 L 12 12.6667 L 12 6 M 6.6667 9.3333 L 9.3333 9.3333") : root.size == 14 ? (Theme.icon-scale == 2 ? "M 2 2.5 L 12 2.5 L 12 5.5 L 2 5.5 Z M 3.5 5.5 L 3.5 11.5 L 10.5 11.5 L 10.5 5.5 M 5.5 8 L 8.5 8" : Theme.icon-scale == 0 ? "M 2 2.5 L 12 2.5 L 12 5.5 L 2 5.5 Z M 3.5 5.5 L 3.5 11.5 L 10.5 11.5 L 10.5 5.5 M 5.5 8 L 8.5 8" : "M 2 2.6667 L 12 2.6667 L 12 5.3333 L 2 5.3333 Z M 3.3333 5.3333 L 3.3333 11.3333 L 10.6667 11.3333 L 10.6667 5.3333 M 6 8 L 8 8") : (Theme.icon-scale == 2 ? "M 2 2.5 L 11 2.5 L 11 5 L 2 5 Z M 3 5 L 3 10.5 L 10 10.5 L 10 5 M 5 7.5 L 8 7.5" : Theme.icon-scale == 0 ? "M 2 2.5 L 11 2.5 L 11 5.0375 L 2 5.0375 Z M 3 5.0375 L 3 10.5 L 10 10.5 L 10 5.0375 M 5.2028 7.5 L 7.8029 7.5" : "M 2.1667 2.5 L 10.8333 2.5 L 10.8333 5.3333 L 2.1667 5.3333 Z M 3.1667 5.3333 L 3.1667 10.5 L 9.8333 10.5 L 9.8333 5.3333 M 5.2028 7.3333 L 7.8029 7.3333");
     }
 
     // Broken-image glyph — a picture frame + mountain with a "not available" slash. Shown on a tile
     // (filmstrip / Selection) and the stage for a recognised-but-undecodable source (unsupported badge).
     export component UnsupportedGlyph inherits Path {
-        in property <color> tint: Theme.text-mute;
+        in property <color> tint: Theme.icon; // IC13
         viewbox-width: 16; viewbox-height: 16;
         stroke: root.tint; stroke-width: Theme.icon-stroke; fill: transparent;
         // picture frame
@@ -444,158 +454,360 @@ import { Theme } from "theme.slint";
         MoveTo { x: 3; y: 13.5; } LineTo { x: 13.5; y: 2.5; }
     }
 
-    // v0.8.44 (G9): cloud outline (the Feather "cloud" path, scaled 24→16 viewbox) — the CALM glyph
-    // for a cloud-placeholder shot that simply hasn't downloaded yet (a transient, self-healing
-    // state; the broken-image glyph + amber stay reserved for genuine decode failures).
+    // A dashed outline drawn in its own px: `dashes`, the path commands of each dash (Rust's, as the start screen's "+"
+    // card's `front_page_view::plus_dashes`: Slint's paths have no dash pattern), each stroked with flat ends.
+    export component DashedOutline inherits Path {
+        in property <string> dashes;
+        in property <length> line: 1.5px;
+        in property <brush> ink: #ffffff47;
+        viewbox-width: self.width / 1px; viewbox-height: self.height / 1px;
+        stroke: root.ink; stroke-width: root.line; fill: transparent;
+        stroke-line-cap: butt;
+        commands: root.dashes;
+    }
+
+    // The cloud outline: the CALM glyph for a cloud-placeholder shot that simply hasn't downloaded yet (a transient,
+    // self-healing state; the broken-image glyph + amber stay reserved for genuine decode failures; v0.8.44, G9).
+    // FALCON'S OWN DRAWING since 16 December 2026 (the owner, before the public release: "use a custom icon that is
+    // very similar yet not 100% same"; until then it was the Feather icon set's cloud, whose licence notice the
+    // package did not carry). Built from two circles and a flat base: a dome (centre 6.3, 8.2, radius 5.05) and a
+    // lobe at its right (centre 11.7, 9.95, radius 3.3), joined where the circles cross, the base at y 13.25.
     export component CloudGlyph inherits Path {
-        in property <color> tint: Theme.text-dim;
+        in property <color> tint: Theme.icon; // IC13
+        // The line: the icons' own, or scaled with its host (a pinned folder's card at two thirds, front_page.slint).
+        in property <length> line: Theme.icon-stroke;
         viewbox-width: 16; viewbox-height: 16;
-        stroke: root.tint; stroke-width: Theme.icon-stroke; fill: transparent;
-        commands: "M 12 6.67 L 11.16 6.67 A 5.33 5.33 0 1 0 6 13.33 L 12 13.33 A 3.33 3.33 0 0 0 12 6.67 Z";
+        stroke: root.tint; stroke-width: root.line; fill: transparent;
+        commands: "M 6.3 13.25 A 5.05 5.05 0 1 1 11.12 6.7 A 3.3 3.3 0 1 1 11.7 13.25 Z";
     }
 
-    // ── v1.0 MERGE [A-4] / owner default L3: THE SECOND LeafGlyph RETIRED HERE. ───────────────
-    // v0.9.60 (W2-4) drew a 14 px STROKED leaf outline for the branch's boot-latched battery-saver
-    // indicator. Both branches added a component with this exact name, so the union merge produced
-    // two `export component LeafGlyph` and the .slint compiler refused the file outright — the one
-    // hunk in this merge that a clean auto-merge made LOUDER rather than silent.
-    // The owner ruled ONE leaf, and it is the wave-2 one above: FILLED rather than stroked, because
-    // at the 0.75 viewbox scale a 12 px mount imposes, three 1.4 px strokes 0.72 px apart merge under
-    // AA into a green slash (v0.8.196 fix tail, skeptic B O1 — the same defect this stroked outline
-    // would have had at 14 px). Nothing mounts this one any more: its host cell retired with the
-    // boot latch, and `CacheMeter` mounts the survivor.
 
-    // v0.8.119 (owner report, B1-29): THE grid dot block - 3x3 filled 2px squares on 2px gaps
-    // (a 10px square). It existed as two hand-written copies, the title-bar SectionChip's (icon 2,
-    // hud.slint) and the left edge pill's (edges.slint), and the v0.8.55 dot shrink updated them
-    // INCONSISTENTLY: the chip went to 2px gaps / a 10px block, the pill kept 3px gaps / a 12px
-    // block, so the same control rendered a visibly chunkier icon at the screen edge than in the
-    // title bar. The owner caught the pair side by side. ONE component now, instantiated twice, so
-    // the two can no longer diverge - the only per-site input is the tint (the chip tracks its
-    // accent/dim `tone`; the pill is always text-mute).
-    export component GridDotBlock inherits VerticalLayout {
-        in property <brush> tint: Theme.text-mute;
-        spacing: 2px; width: 10px;
-        HorizontalLayout { spacing: 2px;
-            Rectangle { width: 2px; height: 2px; background: root.tint; }
-            Rectangle { width: 2px; height: 2px; background: root.tint; }
-            Rectangle { width: 2px; height: 2px; background: root.tint; }
+    // ── IC1 / IC9 (the owner, 13 and 14 November 2026) and A2 (15 November): the design refresh's title-bar icons,
+    // drawn 1:1 (`LineIcon`), centred, on whole screen pixels at 150 % (the speed button's: A9, below).
+    // The speed button (A9, 16 November 2026; the owner: "revert the speed panel icon to the old one the new one feels
+    // weird and not centered (slightly soften its sharp edges to match the new style)"): THE DOUBLE CHEVRON, two
+    // chevrons drawn 1:1 as every icon since A2 (the shape 3,3 8,8 3,13 and 8,3 13,8 8,13 of a 16 viewbox, scaled
+    // 0.875 about the centre of this 16 px box: ink 10.15 px square). Its ends and joins are round (the softening).
+    // Symmetric about the box's centre, so its ink is centred on the button at every scale. One drawing for every
+    // scale: its 45-degree strokes are left soft, not forced onto whole pixels.
+    export component SpeedGlyph inherits LineIcon {
+        d: "M 3.625 3.625 L 8 8 L 3.625 12.375 M 8 3.625 L 12.375 8 L 8 12.375";
+    }
+    // Compare A/B: two panes 4.67 px wide with a 2.67 px gap (5b row 5 B).
+    export component CompareGlyph inherits LineIcon {
+        d: Theme.icon-scale == 2 ? "M 1.75 3.25 L 6.75 3.25 L 6.75 12.75 L 1.75 12.75 Z M 9.25 3.25 L 14.25 3.25 L 14.25 12.75 L 9.25 12.75 Z" : Theme.icon-scale == 0 ? "M 2 3.5 L 6.5 3.5 L 6.5 12.5 L 2 12.5 Z M 9.5 3.5 L 14 3.5 L 14 12.5 L 9.5 12.5 Z" : "M 2 3.3333 L 6.6667 3.3333 L 6.6667 12.6667 L 2 12.6667 Z M 9.3333 3.3333 L 14 3.3333 L 14 12.6667 L 9.3333 12.6667 Z";
+    }
+    export component BellGlyph inherits LineIcon {
+        d: Theme.icon-scale == 2 ? "M 3.75 10.25 L 3.75 6.75 C 3.75 5.6891 4.4999 5.0001 5.25 4.25 C 6.0001 3.4999 6.9391 2.75 8 2.75 C 9.0609 2.75 9.9999 3.4999 10.75 4.25 C 11.5002 5.0001 12.25 5.6891 12.25 6.75 L 12.25 10.25 L 13.25 11.25 L 2.75 11.25 L 3.75 10.25 Z M 6.25 13.25 L 9.75 13.25" : Theme.icon-scale == 0 ? "M 3.7721 10.4835 L 3.7721 6.7841 C 3.7721 5.6627 4.2175 4.5874 5.0104 3.7945 C 5.8033 3.0016 6.8787 2.5561 8 2.5561 C 9.1213 2.5561 10.1967 3.0016 10.9896 3.7945 C 11.7825 4.5874 12.2279 5.6627 12.2279 6.7841 L 12.2279 10.4835 L 13.2849 11.5404 L 2.7151 11.5404 L 3.7721 10.4835 Z M 6.4145 13.4439 L 9.5855 13.4439" : "M 4 10.6667 L 4 6.6667 C 4 5.6058 4.5832 4.7501 5.3333 4 C 6.0835 3.2499 6.9391 2.6667 8 2.6667 C 9.0609 2.6667 9.9166 3.2499 10.6667 4 C 11.4169 4.7501 12 5.6058 12 6.6667 L 12 10.6667 L 13.3333 11.3333 L 2.6667 11.3333 L 4 10.6667 Z M 6.6667 13.3333 L 9.3333 13.3333";
+    }
+    // The filmstrip view icon (5b row 6 A with the owner's demand, the four small squares EXACTLY equal) and the grid
+    // view icon, number 2 (IC9; `1327:371` B, its squares exactly equal): the title bar's chips and the two show
+    // handles (5b row 17 B). A2c (15 November 2026): every host of theirs is an even number of real pixels
+    // (`Theme.even-px`), so each icon's box starts on a whole pixel and ONE drawing per scale serves the chip and the
+    // handle alike (`Theme.icon-step`). At 150 % they are the owner's own drawings, EXACTLY: C (`1320:697` row 2,
+    // the frame 13.33 x 9.33 px, uprights 5 real pixels apart) and B (the frame 12 px wide, dividers at 5.33 and 8.67,
+    // the half line at 8), the sheet's column 3 ("the #3 1px wider/taller versions are fine they are sharper"). At
+    // 100 % and 200 % A2b's drawings, unchanged (pitch 3 px; 3.5 px = 7 real pixels). At 125 % and 175 % (the main
+    // session's default; the owner's display cannot show them) the same rule's drawings: each line on a whole real
+    // pixel, the squares a whole number of real pixels (4 at 125 %, 6 at 175 %), the frame the nearest even size to
+    // C's and B's (film 12.8 x 9.6 and 13.71 x 9.14 px; grid 11.2 x 9.6 and 12.57 x 9.14 px, its small squares and
+    // window part in B's proportion as near as whole pixels allow).
+    // M3 (the owner, 22 November 2026: "M3 for the icons"; round 3 of the view icons, `NOTES-view-icons.md`): IN THE NEW
+    // GLASS ONLY (`Theme.view-m3`, set from the window's Look) the filmstrip is three outlined squares with a line under
+    // them and the grid a vertical line with 2 x 2 outlined squares beside it; the squares-to-line gap is 2, 2, 3, 4, 4
+    // real pixels at 100, 125, 150, 175, 200 %. Each scale's drawing is the sketch's own, unchanged: where its ink is an
+    // odd number of real pixels in the even host (the filmstrip down at 100, 150, 200 %; the grid across at 100, 150,
+    // 200 %) it is sharp and half a real pixel off centre, as the owner saw it (D1 (a), the main session's answer).
+    // Legacy blur keeps the drawings below the `:`, byte for byte.
+    export component FilmViewGlyph inherits LineIcon {
+        d: Theme.view-m3 ? (Theme.icon-step == 4 ? "M 1.75 10.75 L 14.25 10.75 M 1.75 4.75 L 4.25 4.75 L 4.25 7.25 L 1.75 7.25 Z M 6.75 4.75 L 9.25 4.75 L 9.25 7.25 L 6.75 7.25 Z M 11.75 4.75 L 14.25 4.75 L 14.25 7.25 L 11.75 7.25 Z" : Theme.icon-step == 3 ? "M 1.7143 10.8571 L 14.2857 10.8571 M 1.7143 5.1429 L 4 5.1429 L 4 7.4286 L 1.7143 7.4286 Z M 6.8571 5.1429 L 9.1429 5.1429 L 9.1429 7.4286 L 6.8571 7.4286 Z M 12 5.1429 L 14.2857 5.1429 L 14.2857 7.4286 L 12 7.4286 Z" : Theme.icon-step == 2 ? "M 1.3333 10.6667 L 14.6667 10.6667 M 1.3333 4.6667 L 4 4.6667 L 4 7.3333 L 1.3333 7.3333 Z M 6.6667 4.6667 L 9.3333 4.6667 L 9.3333 7.3333 L 6.6667 7.3333 Z M 12 4.6667 L 14.6667 4.6667 L 14.6667 7.3333 L 12 7.3333 Z" : Theme.icon-step == 1 ? "M 0.8 11.2 L 15.2 11.2 M 0.8 4.8 L 4 4.8 L 4 8 L 0.8 8 Z M 6.4 4.8 L 9.6 4.8 L 9.6 8 L 6.4 8 Z M 12 4.8 L 15.2 4.8 L 15.2 8 L 12 8 Z" : "M 1.5 10.5 L 14.5 10.5 M 1.5 4.5 L 4.5 4.5 L 4.5 7.5 L 1.5 7.5 Z M 6.5 4.5 L 9.5 4.5 L 9.5 7.5 L 6.5 7.5 Z M 11.5 4.5 L 14.5 4.5 L 14.5 7.5 L 11.5 7.5 Z")
+            : (Theme.icon-step == 4 ? "M 1 3.75 L 15 3.75 L 15 12.25 L 1 12.25 Z M 1 8.75 L 15 8.75 M 4.5 8.75 L 4.5 12.25 M 8 8.75 L 8 12.25 M 11.5 8.75 L 11.5 12.25" : Theme.icon-step == 3 ? "M 1.1429 3.4286 L 14.8571 3.4286 L 14.8571 12.5714 L 1.1429 12.5714 Z M 1.1429 9.1429 L 14.8571 9.1429 M 4.5714 9.1429 L 4.5714 12.5714 M 8 9.1429 L 8 12.5714 M 11.4286 9.1429 L 11.4286 12.5714" : Theme.icon-step == 2 ? "M 1.3333 3.3333 L 14.6667 3.3333 L 14.6667 12.6667 L 1.3333 12.6667 Z M 1.3333 9.3333 L 14.6667 9.3333 M 4.6667 9.3333 L 4.6667 12.6667 M 8 9.3333 L 8 12.6667 M 11.3333 9.3333 L 11.3333 12.6667" : Theme.icon-step == 1 ? "M 1.6 3.2 L 14.4 3.2 L 14.4 12.8 L 1.6 12.8 Z M 1.6 9.6 L 14.4 9.6 M 4.8 9.6 L 4.8 12.8 M 8 9.6 L 8 12.8 M 11.2 9.6 L 11.2 12.8" : "M 2 3.5 L 14 3.5 L 14 12.5 L 2 12.5 Z M 2 9.5 L 14 9.5 M 5 9.5 L 5 12.5 M 8 9.5 L 8 12.5 M 11 9.5 L 11 12.5");
+    }
+    export component GridViewGlyph inherits LineIcon {
+        d: Theme.view-m3 ? (Theme.icon-step == 4 ? "M 1.25 3.2 L 1.25 12.8 M 4.75 3.25 L 8.25 3.25 L 8.25 6.75 L 4.75 6.75 Z M 4.75 9.25 L 8.25 9.25 L 8.25 12.75 L 4.75 12.75 Z M 10.75 3.25 L 14.25 3.25 L 14.25 6.75 L 10.75 6.75 Z M 10.75 9.25 L 14.25 9.25 L 14.25 12.75 L 10.75 12.75 Z" : Theme.icon-step == 3 ? "M 1.7143 3.5571 L 1.7143 12.4429 M 5.1429 3.4286 L 8.5714 3.4286 L 8.5714 6.8571 L 5.1429 6.8571 Z M 5.1429 9.1429 L 8.5714 9.1429 L 8.5714 12.5714 L 5.1429 12.5714 Z M 10.8571 3.4286 L 14.2857 3.4286 L 14.2857 6.8571 L 10.8571 6.8571 Z M 10.8571 9.1429 L 14.2857 9.1429 L 14.2857 12.5714 L 10.8571 12.5714 Z" : Theme.icon-step == 2 ? "M 1.3333 3.3667 L 1.3333 12.6333 M 4.6667 3.3333 L 8 3.3333 L 8 6.6667 L 4.6667 6.6667 Z M 4.6667 9.3333 L 8 9.3333 L 8 12.6667 L 4.6667 12.6667 Z M 10.6667 3.3333 L 14 3.3333 L 14 6.6667 L 10.6667 6.6667 Z M 10.6667 9.3333 L 14 9.3333 L 14 12.6667 L 10.6667 12.6667 Z" : Theme.icon-step == 1 ? "M 1.6 3.1 L 1.6 12.9 M 4.8 3.2 L 8 3.2 L 8 6.4 L 4.8 6.4 Z M 4.8 9.6 L 8 9.6 L 8 12.8 L 4.8 12.8 Z M 11.2 3.2 L 14.4 3.2 L 14.4 6.4 L 11.2 6.4 Z M 11.2 9.6 L 14.4 9.6 L 14.4 12.8 L 11.2 12.8 Z" : "M 1.5 3.7 L 1.5 12.3 M 4.5 3.5 L 7.5 3.5 L 7.5 6.5 L 4.5 6.5 Z M 4.5 9.5 L 7.5 9.5 L 7.5 12.5 L 4.5 12.5 Z M 10.5 3.5 L 13.5 3.5 L 13.5 6.5 L 10.5 6.5 Z M 10.5 9.5 L 13.5 9.5 L 13.5 12.5 L 10.5 12.5 Z")
+            : (Theme.icon-step == 4 ? "M 14.5 3.25 L 1.5 3.25 L 1.5 12.75 L 14.5 12.75 Z M 8.5 3.25 L 8.5 12.75 M 5 3.25 L 5 12.75 M 1.5 8 L 8.5 8" : Theme.icon-step == 3 ? "M 14.2857 3.4286 L 1.7143 3.4286 L 1.7143 12.5714 L 14.2857 12.5714 Z M 8.5714 3.4286 L 8.5714 12.5714 M 5.1429 3.4286 L 5.1429 12.5714 M 1.7143 8 L 8.5714 8" : Theme.icon-step == 2 ? "M 14 3.3333 L 2 3.3333 L 2 12.6667 L 14 12.6667 Z M 8.6667 3.3333 L 8.6667 12.6667 M 5.3333 3.3333 L 5.3333 12.6667 M 2 8 L 8.6667 8" : Theme.icon-step == 1 ? "M 13.6 3.2 L 2.4 3.2 L 2.4 12.8 L 13.6 12.8 Z M 8.8 3.2 L 8.8 12.8 M 5.6 3.2 L 5.6 12.8 M 2.4 8 L 8.8 8" : "M 14.3333 3.3333 L 1.6667 3.3333 L 1.6667 12.6667 L 14.3333 12.6667 Z M 8.3333 3.3333 L 8.3333 12.6667 M 5 3.3333 L 5 12.6667 M 1.6667 8 L 8.3333 8");
+    }
+    // ── The order of a Library's photos (18 November 2026; the owner's menu A1, Figma `1488:420`, `1488:428`, `1488:411`,
+    // `1490:745`): the photo counter's icon after its number and the Sort menu's two order rows. The title bar's family:
+    // a 16 x 16 drawing, line 1.4, round ends and joins, drawn in a 14 px box (every measure times 14/16, the line
+    // 1.225 px). The dots (2.6 across) are filled in the line's ink; the host sets that ink to its words' ink. Folder by
+    // folder: two lanes that stay apart, each ending in a dot. Merged: two strands running into one line that
+    // ends in a dot.
+    export component OrderLanesGlyph inherits LineIcon {
+        width: 14px; height: 14px;
+        line: 1.225px;
+        fill-tint: root.tint;
+        d: "M 2 4.5 L 12.5 4.5 M 2 11.5 L 12.5 11.5";
+        fill-d: "M 14.9 4.5 C 14.9 5.218 14.318 5.8 13.6 5.8 C 12.882 5.8 12.3 5.218 12.3 4.5 C 12.3 3.782 12.882 3.2 13.6 3.2 C 14.318 3.2 14.9 3.782 14.9 4.5 Z M 14.9 11.5 C 14.9 12.218 14.318 12.8 13.6 12.8 C 12.882 12.8 12.3 12.218 12.3 11.5 C 12.3 10.782 12.882 10.2 13.6 10.2 C 14.318 10.2 14.9 10.782 14.9 11.5 Z";
+    }
+    export component OrderMergedGlyph inherits LineIcon {
+        width: 14px; height: 14px;
+        line: 1.225px;
+        fill-tint: root.tint;
+        d: "M 2 3.5 C 5.5 3.5 6 8 9 8 L 12.5 8 M 2 12.5 C 5.5 12.5 6 8 9 8";
+        fill-d: "M 14.9 8 C 14.9 8.718 14.318 9.3 13.6 9.3 C 12.882 9.3 12.3 8.718 12.3 8 C 12.3 7.282 12.882 6.7 13.6 6.7 C 14.318 6.7 14.9 7.282 14.9 8 Z";
+    }
+
+    // ── The Library's way on the title bar (17 November 2026; SPEC-B3-step6bc, ruling 2): the two icons of the
+    // Photo | Library switch; the Library one is also the photo view's Library button's. Both from the node data of
+    // the owner's drawings, one drawing for each scale (`Theme.icon-step`), each symmetric about its box's centre, so
+    // it is exactly centred wherever its box is. Each drawing lands as listed with its box's centre on a whole real
+    // pixel at 100, 125, 175 and 200 % and on the middle of one at 150 %, each way. Their hosts give that: across, a
+    // cell of the switch (`ViewSwitch`) and the photo view's Library button are an even number of real pixels wide,
+    // odd at 150 % (`Theme.view-near-px`, `Theme.view-px`), and the icon is centred; down, the hosts are the title
+    // bar row's even height and the icon stands by `Theme.view-y` (centred; at 150 % half a real pixel above the
+    // middle). The numbers come from `agent_scratch/b3dots/gen/icons_dots.py`; every drawing lives in this file once.
+    //
+    // LIBRARY (Figma `1353:2641` to `1353:2649`; the same drawing at 1:1 in `1153:99`): a THIN rounded frame, 22 x 14 px
+    // with corner 2 and a 1 px line inside it, and 4 x 2 squares of 2 px, 2 px apart, at x 4, 8, 12, 16 and y 8, 12, in
+    // a 22 px box (the frame is centred in its height): from the frame's inner edge to the squares 3 px on every side.
+    // The line is the drawing's 1 px (`line: 1px`), not the set's 1.4 px: the owner's new Library icon is the thin
+    // frame (the heavy frame with 3 x 2 squares was the old one). The path runs on the line's centre (the node: 21 x
+    // 13 px, corner 1.5). THE SQUARES ARE THE SKETCH'S AT EVERY SCALE (the owner, 18 November 2026: "make sure they
+    // are consistent with the sketches design in any ratio"): one drawing, so all eight are identical and every gap
+    // equals the square, across and down. In real pixels per scale, the square and gap, the frame's OUTER size and
+    // line, the margin from its inner edge to the squares (across, down):
+    //   100 %  2, 2;  22 x 14, 1 (the node exactly);  3, 3.  Sharp.
+    //   125 %  2.5, 2.5;  28 x 18, 1.25 (the outer edge on whole pixels);  4, 4.  Each square covers three pixels
+    //          each way, 0.75, 1, 0.75: the group is centred on a whole pixel, exactly in the frame and its host.
+    //   150 %  3, 3;  34 x 22, 1.5 (its inner edge on whole pixels: 31 x 19 clear inside, the node's 30 x 18 one real
+    //          pixel wider and taller, so the odd group of 21 x 9 has whole margins);  5, 5.  Sharp, its centre on
+    //          the middle of a real pixel.
+    //   175 %  3.5, 3.5;  38 x 24, 1.75 (the outer edge on whole pixels);  5, 5.  Each square covers five pixels
+    //          each way, 0.25, 1, 1, 1, 0.25: centred on a whole pixel, as at 125 %.
+    //   200 %  4, 4;  44 x 28, 2 (the node exactly);  6, 6.  Sharp.
+    export component LibraryViewGlyph inherits LineIcon {
+        vb: 22; width: 22px; height: 22px;
+        line: 1px;
+        fill-tint: self.tint;
+        d: Theme.icon-step == 4 ? "M 2 4.5 L 20 4.5 C 20.8284 4.5 21.5 5.1716 21.5 6 L 21.5 16 C 21.5 16.8284 20.8284 17.5 20 17.5 L 2 17.5 C 1.1716 17.5 0.5 16.8284 0.5 16 L 0.5 6 C 0.5 5.1716 1.1716 4.5 2 4.5 Z" : Theme.icon-step == 3 ? "M 2.1429 4.6429 L 19.8571 4.6429 C 20.6856 4.6429 21.3571 5.3144 21.3571 6.1429 L 21.3571 15.8571 C 21.3571 16.6856 20.6856 17.3571 19.8571 17.3571 L 2.1429 17.3571 C 1.3144 17.3571 0.6429 16.6856 0.6429 15.8571 L 0.6429 6.1429 C 0.6429 5.3144 1.3144 4.6429 2.1429 4.6429 Z" : Theme.icon-step == 2 ? "M 1.6667 4.1667 L 20.3333 4.1667 C 21.1618 4.1667 21.8333 4.8382 21.8333 5.6667 L 21.8333 16.3333 C 21.8333 17.1618 21.1618 17.8333 20.3333 17.8333 L 1.6667 17.8333 C 0.8382 17.8333 0.1667 17.1618 0.1667 16.3333 L 0.1667 5.6667 C 0.1667 4.8382 0.8382 4.1667 1.6667 4.1667 Z" : Theme.icon-step == 1 ? "M 1.8 4.3 L 20.2 4.3 C 21.0284 4.3 21.7 4.9716 21.7 5.8 L 21.7 16.2 C 21.7 17.0284 21.0284 17.7 20.2 17.7 L 1.8 17.7 C 0.9716 17.7 0.3 17.0284 0.3 16.2 L 0.3 5.8 C 0.3 4.9716 0.9716 4.3 1.8 4.3 Z" : "M 2 4.5 L 20 4.5 C 20.8284 4.5 21.5 5.1716 21.5 6 L 21.5 16 C 21.5 16.8284 20.8284 17.5 20 17.5 L 2 17.5 C 1.1716 17.5 0.5 16.8284 0.5 16 L 0.5 6 C 0.5 5.1716 1.1716 4.5 2 4.5 Z";
+        fill-d: "M 4 8 L 6 8 L 6 10 L 4 10 Z M 4 12 L 6 12 L 6 14 L 4 14 Z M 8 8 L 10 8 L 10 10 L 8 10 Z M 8 12 L 10 12 L 10 14 L 8 14 Z M 12 8 L 14 8 L 14 10 L 12 10 Z M 12 12 L 14 12 L 14 14 L 12 14 Z M 16 8 L 18 8 L 18 10 L 16 10 Z M 16 12 L 18 12 L 18 14 L 16 14 Z";
+    }
+    // ── The size switch's three icons (17 November 2026; SPEC-B3-step6bc section 9; the Library's bottom bar,
+    // `SizeSwitch` in library_bar.slint). Plain filled rectangles, no line: `n` 3 is Small (3 x 3 tiles), 2 is Medium
+    // (2 x 2), 1 is Large (one). As drawn: Small nine of 3 x 2 at pitch 5 x 4 (13 x 10 in all), Medium four of 6 x 4
+    // at pitch 8 x 6 (14 x 10), Large one of 14 x 10. One drawing for each scale (`Theme.icon-step`), symmetric about
+    // its own centre; the switch centres it on its step and puts it on the nearest whole real pixel (`SizeSwitch`'s
+    // `icon-x` and `icon-y`). The rule at every scale (the main session's ruling for the owner, on their precedent "the
+    // 1px wider/taller versions are fine they are sharper"; at 125 and 175 % too, as the photo view's view symbols,
+    // `FilmViewGlyph` and `GridViewGlyph`): SHARP AND EXACTLY CENTRED, both; where the drawing cannot do both it
+    // changes by one real pixel, the tiles stay identical and the horizontal gap takes the difference. The bar starts
+    // on a whole real pixel (`Theme.on-px`, roll.slint), and from its left the steps' centres are 188, 227 and 266 px,
+    // from its top 23 px. In REAL pixels, each icon as tile, gap, ... across by the same down, with its whole size and
+    // the centre it sits on (x, y from the bar's corner):
+    //   100 %  Small  4+1+4+1+4 by 2+2+2+2+2 = 14 x 10 on (188, 23)   (one pixel wider than drawn: 13 cannot be
+    //                                                                  centred on a whole pixel)
+    //          Medium 6+2+6 by 4+2+4 = 14 x 10 on (227, 23)           (the drawing)
+    //          Large  14 x 10 on (266, 23)                            (the drawing)
+    //   150 %  Small  5+2+5+2+5 by 3+3+3+3+3 = 19 x 15 on (283.5, 34.5)  (drawn 4.5+3+4.5+3+4.5 = 19.5 wide)
+    //          Medium 9+2+9 by 6+3+6 = 20 x 15 on (342, 34.5)         (the gap one pixel less than drawn: this
+    //                                                                  step's centre is a whole pixel across)
+    //          Large  21 x 15 on (400.5, 34.5)                        (the drawing)
+    //   200 %  Small  6+4+6+4+6 by 4+4+4+4+4 = 26 x 20 on (376, 46); Medium 12+4+12 by 8+4+8 = 28 x 20 on (454, 46);
+    //          Large 28 x 20 on (532, 46)                             (the drawings)
+    //   At 125 % and 175 % the steps' centres are on quarter and half real pixels (the bar's 6 px padding is 7.5 and
+    //   10.5 real pixels), and the steps stay there: an icon cannot be exactly centred where its step's centre is a
+    //   quarter of a pixel, so it stands on the whole real pixel nearest to it, at most a quarter of a real pixel off.
+    //   Medium's centre across is the middle of a real pixel, so Medium is odd and exactly centred across. Down, all
+    //   three are one height, as at the other scales (the drawn 12.5 and 17.5 real pixels: the one pixel taller of the
+    //   two, the tiles one pixel taller than the gaps):
+    //   125 %  Small  4+2+4+2+4 by 3+2+3+2+3 = 16 x 13 on (235.75, 28.75)  (drawn 16.25 x 12.5)
+    //          Medium 7+3+7 by 5+3+5 = 17 x 13 on (284.5, 28.75)          (drawn 17.5 x 12.5; exactly centred across)
+    //          Large  17 x 13 on (333.25, 28.75)                          (drawn 17.5 x 12.5; Medium's width, as drawn)
+    //   175 %  Small  5+4+5+4+5 by 4+3+4+3+4 = 23 x 18 on (328.25, 40.25)  (drawn 22.75 x 17.5)
+    //          Medium 11+3+11 by 7+4+7 = 25 x 18 on (396.5, 40.25)        (drawn 24.5 x 17.5; exactly centred across)
+    //          Large  25 x 18 on (464.75, 40.25)                          (drawn 24.5 x 17.5; Medium's width, as drawn)
+    //   (These centres are the switch's at the bar's two controls of today; the icons' places follow the switch
+    //   wherever it stands, the sizes do not.)
+    export component SizeGlyph inherits Rectangle {
+        in property <int> n: 3;
+        in property <brush> tint: Theme.text-dim;
+        // One real pixel in app px (for the drawings at 125 and 175 %, made in real pixels).
+        property <length> rp: 1px / Theme.device-scale;
+        property <length> cw: root.n == 3 ? (Theme.icon-step == 0 ? 4px : Theme.icon-step == 1 ? 4 * root.rp : Theme.icon-step == 2 ? 5px / 1.5 : Theme.icon-step == 3 ? 5 * root.rp : 3px)
+            : root.n == 2 ? (Theme.icon-step == 1 ? 7 * root.rp : Theme.icon-step == 3 ? 11 * root.rp : 6px)
+            : (Theme.icon-step == 1 ? 17 * root.rp : Theme.icon-step == 3 ? 25 * root.rp : 14px);
+        property <length> gx: root.n == 3 ? (Theme.icon-step == 0 ? 1px : Theme.icon-step == 1 ? 2 * root.rp : Theme.icon-step == 2 ? 2px / 1.5 : Theme.icon-step == 3 ? 4 * root.rp : 2px)
+            : (Theme.icon-step == 1 ? 3 * root.rp : Theme.icon-step == 2 ? 2px / 1.5 : Theme.icon-step == 3 ? 3 * root.rp : 2px);
+        property <length> ch: root.n == 3 ? (Theme.icon-step == 1 ? 3 * root.rp : Theme.icon-step == 3 ? 4 * root.rp : 2px)
+            : root.n == 2 ? (Theme.icon-step == 1 ? 5 * root.rp : Theme.icon-step == 3 ? 7 * root.rp : 4px)
+            : (Theme.icon-step == 1 ? 13 * root.rp : Theme.icon-step == 3 ? 18 * root.rp : 10px);
+        property <length> gy: Theme.icon-step == 1 ? (root.n == 3 ? 2 : 3) * root.rp : Theme.icon-step == 3 ? (root.n == 3 ? 3 : 4) * root.rp : 2px;
+        width: root.n * root.cw + (root.n - 1) * root.gx;
+        height: root.n * root.ch + (root.n - 1) * root.gy;
+        for i in root.n * root.n : cell := Rectangle {
+            x: (i - Math.floor(i / root.n) * root.n) * (root.cw + root.gx);
+            y: Math.floor(i / root.n) * (root.ch + root.gy);
+            width: root.cw; height: root.ch;
+            background: root.tint;
         }
-        HorizontalLayout { spacing: 2px;
-            Rectangle { width: 2px; height: 2px; background: root.tint; }
-            Rectangle { width: 2px; height: 2px; background: root.tint; }
-            Rectangle { width: 2px; height: 2px; background: root.tint; }
+    }
+    // UP (the owner's NV5 B, 15 November 2026: "the arrow up to a bar"; the sketch "an arrow up to a bar", `1319:2993`,
+    // "up icon (16 box, 1.4 line, round)"): the Library's Up button (`UpButton`, library_bar.slint). A bar across the
+    // top, 9.33 px long, and under it an arrow pointing up to it: its shaft down the box's middle from 6 to 13.33 px, its
+    // head two arms of 45 degrees, 3.33 px across and down from the tip. The set's line, round ends and joins. One
+    // drawing per scale by the set's rule: the 150 % drawing is the sketch's own (every point on a third of a pixel, the
+    // bar and the shaft on whole real pixels); at 100 % the bar's line on the middle of a real pixel; at 200 % the set's
+    // quarter steps. The shaft stays on the box's middle at every scale (as the Settings asterisk's), so the icon is
+    // centred, and soft across where that middle is a pixel edge.
+    export component UpGlyph inherits LineIcon {
+        d: Theme.icon-scale == 2 ? "M 3.25 2.75 L 12.75 2.75 M 8 13.25 L 8 6 M 4.75 9.25 L 8 6 L 11.25 9.25" : Theme.icon-scale == 0 ? "M 3.5 2.5 L 12.5 2.5 M 8 13.5 L 8 6 M 4.5 9.5 L 8 6 L 11.5 9.5" : "M 3.3333 2.6667 L 12.6667 2.6667 M 8 13.3333 L 8 6 M 4.6667 9.3333 L 8 6 L 11.3333 9.3333";
+    }
+    // PHOTO (the owner's pick IC11 B, "1 · a little softer": Figma `1153:302` in `1153:82`): in an 18 px box, a frame
+    // of 12.45 x 10.375 px with its corners rounded to 2 px, a mountain line (45 degrees: up a third of the width,
+    // down to 7/12, up to 3/4, down to the right side) and the sun, a dot 2.2 px across over the second peak; the
+    // set's 1.4 px line with round ends and joins. (The photo glyph on the switch's own board, `1353:2638`, is a clone
+    // of the earlier drawing with square corners: not the pick.) In real pixels per scale, the frame's line: 100 %
+    // 12 x 10; 125 % 15 x 13; 150 % 19 x 17 (odd, with the box's centre on the middle of a real pixel, so the line's
+    // centre lies on a pixel boundary and it covers two whole pixels, as the even 18 x 16 would with the centre on a
+    // whole one; the node is 18.7 x 15.6); 175 % 22 x 18; 200 % 24 x 20; the mountain and the sun keep the node's
+    // proportions inside it (its sloped strokes are left soft, as the speed button's are).
+    export component PhotoViewGlyph inherits LineIcon {
+        vb: 18; width: 18px; height: 18px;
+        fill-tint: self.tint;
+        d: Theme.icon-step == 4 ? "M 3 12 L 7 8 L 10 11 L 12 9 L 15 12 M 5 4 L 13 4 C 14.1046 4 15 4.8954 15 6 L 15 12 C 15 13.1046 14.1046 14 13 14 L 5 14 C 3.8954 14 3 13.1046 3 12 L 3 6 C 3 4.8954 3.8954 4 5 4 Z" : Theme.icon-step == 3 ? "M 2.7143 12.0476 L 6.9048 7.8571 L 10.0476 11 L 12.1429 8.9048 L 15.2857 12.0476 M 4.7143 3.8571 L 13.2857 3.8571 C 14.3903 3.8571 15.2857 4.7526 15.2857 5.8571 L 15.2857 12.1429 C 15.2857 13.2474 14.3903 14.1429 13.2857 14.1429 L 4.7143 14.1429 C 3.6097 14.1429 2.7143 13.2474 2.7143 12.1429 L 2.7143 5.8571 C 2.7143 4.7526 3.6097 3.8571 4.7143 3.8571 Z" : Theme.icon-step == 2 ? "M 2.6667 12.5556 L 6.8889 8.3333 L 10.0556 11.5 L 12.1667 9.3889 L 15.3333 12.5556 M 4.6667 3.3333 L 13.3333 3.3333 C 14.4379 3.3333 15.3333 4.2288 15.3333 5.3333 L 15.3333 12.6667 C 15.3333 13.7712 14.4379 14.6667 13.3333 14.6667 L 4.6667 14.6667 C 3.5621 14.6667 2.6667 13.7712 2.6667 12.6667 L 2.6667 5.3333 C 2.6667 4.2288 3.5621 3.3333 4.6667 3.3333 Z" : Theme.icon-step == 1 ? "M 3 12.2 L 7 8.2 L 10 11.2 L 12 9.2 L 15 12.2 M 5 3.8 L 13 3.8 C 14.1046 3.8 15 4.6954 15 5.8 L 15 12.2 C 15 13.3046 14.1046 14.2 13 14.2 L 5 14.2 C 3.8954 14.2 3 13.3046 3 12.2 L 3 5.8 C 3 4.6954 3.8954 3.8 5 3.8 Z" : "M 3 12 L 7 8 L 10 11 L 12 9 L 15 12 M 5 4 L 13 4 C 14.1046 4 15 4.8954 15 6 L 15 12 C 15 13.1046 14.1046 14 13 14 L 5 14 C 3.8954 14 3 13.1046 3 12 L 3 6 C 3 4.8954 3.8954 4 5 4 Z";
+        fill-d: Theme.icon-step == 4 ? "M 13.0643 6.9997 C 13.0643 7.5853 12.5896 8.06 12.004 8.06 C 11.4185 8.06 10.9438 7.5853 10.9438 6.9997 C 10.9438 6.4142 11.4185 5.9395 12.004 5.9395 C 12.5896 5.9395 13.0643 6.4142 13.0643 6.9997 Z" : Theme.icon-step == 3 ? "M 13.2578 6.9426 C 13.2578 7.556 12.7605 8.0533 12.1471 8.0533 C 11.5337 8.0533 11.0364 7.556 11.0364 6.9426 C 11.0364 6.3291 11.5337 5.8318 12.1471 5.8318 C 12.7605 5.8318 13.2578 6.3291 13.2578 6.9426 Z" : Theme.icon-step == 2 ? "M 13.2901 6.733 C 13.2901 7.3511 12.789 7.8521 12.1709 7.8521 C 11.5529 7.8521 11.0518 7.3511 11.0518 6.733 C 11.0518 6.1149 11.5529 5.6139 12.1709 5.6139 C 12.789 5.6139 13.2901 6.1149 13.2901 6.733 Z" : Theme.icon-step == 1 ? "M 13.0643 6.9197 C 13.0643 7.5053 12.5896 7.9799 12.004 7.9799 C 11.4185 7.9799 10.9438 7.5053 10.9438 6.9197 C 10.9438 6.3341 11.4185 5.8595 12.004 5.8595 C 12.5896 5.8595 13.0643 6.3341 13.0643 6.9197 Z" : "M 13.0643 6.9997 C 13.0643 7.5853 12.5896 8.06 12.004 8.06 C 11.4185 8.06 10.9438 7.5853 10.9438 6.9997 C 10.9438 6.4142 11.4185 5.9395 12.004 5.9395 C 12.5896 5.9395 13.0643 6.4142 13.0643 6.9997 Z";
+    }
+
+    // ── THE ROW ICONS OF EVERY LIST-LIKE MENU: the set "E" (the owner, 16 November 2026: "E for context menu", then "applies
+    // to all list-like menus including the ones that will be built in the upcoming library view and not the title bar's
+    // big icons"). `MenuGlyph` is THE ONE row-icon component: a menu that is a list of rows takes E by using it
+    // (`MenuItem`'s `icon`, or directly, as the rating rows do); nothing else is to be remembered.
+    // E: a line of 1.0 px of the interface (1.5 real pixels at 150 %; the flag, the reject box and the folder 0.875 px,
+    // the star 0.876 px, mitred, as it was drawn), round ends and joins, the softer drawing. ONE drawing per icon, in its
+    // 14 px box, the ink centred, nothing snapped and every corner square: the vendored renderer fits it to the pixel
+    // grid where it is drawn, at any scale, as a font's hinting fits a letter (long straight strokes crisp across, then
+    // the square corners rounded by 0.6 px; `vendor/i-slint-renderer-femtovg/exact_paths.rs`, `fit`). The paths ask for
+    // that with `fit-signal`: a miter limit, which means nothing to their round joins, equal to that file's `FIT_MITER`.
+    // The star (21) is mitred and so not fitted; the sparkle (11) has no long straight stroke. The numbers come from
+    // `agent_scratch/a10b/e_gen.py` (the sources of A2's `icons_gen.py`, centred); every drawing lives here once.
+    // `kind` numbers (MenuItem's `icon`): 1 rotate right · 2 rotate left · 3 flag · 4 reject · 5 unmark · 6 undo · 7 redo
+    // · 8 select · 9 select all · 10 clear selection · 11 select new / edited · 12 Compare to A · 13 Compare to B
+    // · 14 copy the finished file · 15 copy the RAW · 16 copy both · 17 immersive · 18 View EXIF · 19 reveal in the file
+    // manager · 20 delete · 21 the rating star · 22 Zoom to fit · 23 minimise the EXIF panel · 24 Open in Photo View (the Photo half
+    // of the title bar's Photo | Library switch, `PhotoViewGlyph`'s drawing in this 14 px box: its frame and mountain line
+    // scaled by 10 / 12 about the centre, its sun a ring of radius 0.38 under the 1.0 line, as the "i"'s dot)
+    // · 25 pin and 26 the folder tree (the title bar's folder menu's "Pin this folder to start screen" and "Folders
+    // panel"): the owner's board's own drawings (page "Design decisions", frame 1566:504, read on 29 November 2026;
+    // each already in a 14 px box there), drawn with THIS component's line and round caps as every other kind is (the
+    // board's own lines are 1.2 and 1.4 px, the tree's with square ends) · 27 copy path (the folder menu's and the photo
+    // menus' "Copy path"): the owner's board's "two pages with a path stroke" (IC8 / LB18 B, 15 November 2026; read from
+    // the decided board on 30 November 2026 and brought to this 14 px box: the back page's top and right edges, the front
+    // page a rounded square 6.5 px across, corner 1.5, as Select all's, and the path stroke a slash inside it), drawn
+    // with THIS component's line as 25 and 26 are (the board's line is 1.4 px).
+    // · 28 search (the folder menu's "Go to folder…" and the lead of the Folders panel's search field): the owner's
+    // board's drawing (page "Design decisions", field `1627:1082`, read on 30 November 2026: a ring 8.5 px across with
+    // its handle to the lower right, already in a 14 px box), in THIS component's line in a menu's row and in the
+    // board's own 1.5 px line in the field (`weight`).
+    // `filled`: the Flag row while the photo is flagged: the pennant filled with no line round it (the owner on the
+    // sheet with an outline: "use the without outline version"); the Reject row while the photo is rejected: the same box
+    // (lid, body, handle line) with its lid filled; the pin row while the menu's folder is pinned: the pin with its head
+    // filled (the owner's board PIN2 A, "Unpin this folder": the head filled `#3f8cff`). The "i"'s dot (18) is a ring of radius 0.3 in the stroked path (a
+    // disc of 0.8 under the 1.0 line), so it is fitted with its stem. The fills are their own path: FemtoVG and the
+    // masks fill an open outline as if it were closed, so the stroked path is never filled.
+    export component MenuGlyph inherits Rectangle {
+        in property <int> kind: 0;
+        in property <color> tint: Theme.icon;
+        in property <brush> fill-tint: transparent;
+        in property <bool> filled: false;
+        width: 14px; height: 14px;
+        // The renderer's `FIT_MITER` (see above). Set here and nowhere else.
+        property <float> fit-signal: -2;
+        // The line's width where a host draws the kind at another weight than the menus' (0: the kind's own).
+        in property <length> weight: 0px;
+        property <length> line: root.weight > 0px ? root.weight : root.kind == 3 || root.kind == 4 || root.kind == 19 ? 0.875px : root.kind == 21 ? 0.876px : 1px;
+        property <string> cmd:
+            root.kind == 0 ? ""
+            : root.kind == 1 ? "M 11.5 7 C 11.5 7.89 11.2361 8.76 10.7416 9.5001 C 10.2471 10.2401 9.5443 10.8169 8.7221 11.1575 C 7.8998 11.4981 6.995 11.5872 6.1221 11.4135 C 5.2492 11.2399 4.4474 10.8113 3.818 10.182 C 3.1887 9.5526 2.7601 8.7508 2.5865 7.8779 C 2.4128 7.005 2.502 6.1002 2.8425 5.2779 C 3.1831 4.4557 3.7599 3.7528 4.4999 3.2584 C 5.24 2.7639 6.11 2.5 7 2.5 C 8.26 2.5 9.465 3 10.37 3.87 L 11.5 5 M 11.5 2.5 L 11.5 5 L 9 5"
+            : root.kind == 2 ? "M 2.5 7 C 2.5 7.89 2.7639 8.76 3.2584 9.5001 C 3.7528 10.2401 4.4557 10.8169 5.2779 11.1575 C 6.1002 11.4981 7.005 11.5872 7.8779 11.4135 C 8.7508 11.2399 9.5526 10.8113 10.182 10.182 C 10.8113 9.5526 11.2399 8.7508 11.4135 7.8779 C 11.5872 7.005 11.4981 6.1002 11.1575 5.2779 C 10.8169 4.4557 10.2401 3.7528 9.5001 3.2584 C 8.76 2.7639 7.89 2.5 7 2.5 C 5.74 2.5 4.535 3 3.63 3.87 L 2.5 5 M 2.5 2.5 L 2.5 5 L 5 5"
+            : root.kind == 3 ? (root.filled ? "M 3.0625 1.9688 L 3.0625 12.0312" : "M 3.0625 1.9688 L 3.0625 12.0312 M 3.0625 2.4062 L 10.9375 2.4062 L 8.75 5.0312 L 10.9375 7.6562 L 3.0625 7.6562")
+            : root.kind == 4 ? "M 2.275 2.8 L 11.725 2.8 L 11.725 5.425 L 2.275 5.425 Z M 3.2399 5.425 L 3.2399 11.2 L 10.7649 11.2 L 10.7649 5.425 M 5.6031 7.9631 L 8.4031 7.9631"
+            : root.kind == 5 ? "M 4 11.625 L 4 2.375 M 4 2.875 L 10 2.875 L 8.6 4.975 L 10 7.075 L 4 7.075 M 2.5 2.375 L 11.5 11.375"
+            : root.kind == 6 ? "M 5 2.75 L 2.5 5.25 L 5 7.75 M 2.5 5.25 L 8.5 5.25 C 10.16 5.25 11.5 6.59 11.5 8.25 C 11.5 9.91 10.16 11.25 8.5 11.25 L 6 11.25"
+            : root.kind == 7 ? "M 9 2.75 L 11.5 5.25 L 9 7.75 M 11.5 5.25 L 5.5 5.25 C 3.84 5.25 2.5 6.59 2.5 8.25 C 2.5 9.91 3.84 11.25 5.5 11.25 L 8 11.25"
+            : root.kind == 8 ? "M 9.5 2.5 L 4.5 2.5 C 3.3954 2.5 2.5 3.3954 2.5 4.5 L 2.5 9.5 C 2.5 10.6046 3.3954 11.5 4.5 11.5 L 9.5 11.5 C 10.6046 11.5 11.5 10.6046 11.5 9.5 L 11.5 4.5 C 11.5 3.3954 10.6046 2.5 9.5 2.5 Z M 4.75 7.0996 L 6.3 8.6496 L 9.25 5.5996"
+            : root.kind == 9 ? "M 5 2.5 L 10.5 2.5 C 11.05 2.5 11.5 2.95 11.5 3.5 L 11.5 9 M 7.5 5 L 4 5 C 3.1716 5 2.5 5.6716 2.5 6.5 L 2.5 10 C 2.5 10.8284 3.1716 11.5 4 11.5 L 7.5 11.5 C 8.3284 11.5 9 10.8284 9 10 L 9 6.5 C 9 5.6716 8.3284 5 7.5 5 Z M 4.1992 8.3002 L 5.2992 9.4002 L 7.2992 7.2002"
+            : root.kind == 10 ? "M 9.5 2.5 L 4.5 2.5 C 3.3954 2.5 2.5 3.3954 2.5 4.5 L 2.5 9.5 C 2.5 10.6046 3.3954 11.5 4.5 11.5 L 9.5 11.5 C 10.6046 11.5 11.5 10.6046 11.5 9.5 L 11.5 4.5 C 11.5 3.3954 10.6046 2.5 9.5 2.5 Z M 5.25 5.25 L 8.75 8.75 M 8.75 5.25 L 5.25 8.75"
+            : root.kind == 11 ? "M 7 2.0548 L 8.0879 5.9121 L 11.9452 7 L 8.0879 8.0879 L 7 11.9452 L 5.9121 8.0879 L 2.0548 7 L 5.9121 5.9121 Z"
+            : root.kind == 12 ? "M 6.1 3.2 L 3.4 3.2 C 2.7373 3.2 2.2 3.7372 2.2 4.4 L 2.2 9.6 C 2.2 10.2627 2.7373 10.8 3.4 10.8 L 6.1 10.8 C 6.7627 10.8 7.3 10.2627 7.3 9.6 L 7.3 4.4 C 7.3 3.7372 6.7627 3.2 6.1 3.2 Z M 11.8 5.5 C 11.8 5.0582 11.4418 4.7 11 4.7 C 10.5582 4.7 10.2 5.0582 10.2 5.5 L 10.2 8.5 C 10.2 8.9418 10.5582 9.3 11 9.3 C 11.4418 9.3 11.8 8.9418 11.8 8.5 Z"
+            : root.kind == 13 ? "M 10.6 3.2 L 7.9 3.2 C 7.2373 3.2 6.7 3.7372 6.7 4.4 L 6.7 9.6 C 6.7 10.2627 7.2373 10.8 7.9 10.8 L 10.6 10.8 C 11.2628 10.8 11.8 10.2627 11.8 9.6 L 11.8 4.4 C 11.8 3.7372 11.2628 3.2 10.6 3.2 Z M 3.8 5.5 C 3.8 5.0582 3.4418 4.7 3 4.7 C 2.5582 4.7 2.2 5.0582 2.2 5.5 L 2.2 8.5 C 2.2 8.9418 2.5582 9.3 3 9.3 C 3.4418 9.3 3.8 8.9418 3.8 8.5 Z"
+            : root.kind == 14 ? "M 10.5 3 L 3.5 3 C 2.6716 3 2 3.6716 2 4.5 L 2 9.5 C 2 10.3284 2.6716 11 3.5 11 L 10.5 11 C 11.3284 11 12 10.3284 12 9.5 L 12 4.5 C 12 3.6716 11.3284 3 10.5 3 Z M 2.5 10.25 L 5.5 7.25 L 7.5 9.25 L 8.75 8 L 11.5 10.75 M 9.0016 6.3996 C 9.4986 6.3996 9.9016 5.9967 9.9016 5.4996 C 9.9016 5.0026 9.4986 4.5996 9.0016 4.5996 C 8.5045 4.5996 8.1016 5.0026 8.1016 5.4996 C 8.1016 5.9967 8.5045 6.3996 9.0016 6.3996 Z"
+            : root.kind == 15 ? "M 2 5.5 C 2 4.95 2.45 4.5 3 4.5 L 4.5 4.5 L 5.5 3 L 8.5 3 L 9.5 4.5 L 11 4.5 C 11.55 4.5 12 4.95 12 5.5 L 12 10 C 12 10.55 11.55 11 11 11 L 3 11 C 2.45 11 2 10.55 2 10 Z M 7.0016 9.6496 C 8.0509 9.6496 8.9016 8.7989 8.9016 7.7496 C 8.9016 6.7003 8.0509 5.8496 7.0016 5.8496 C 5.9522 5.8496 5.1016 6.7003 5.1016 7.7496 C 5.1016 8.7989 5.9522 9.6496 7.0016 9.6496 Z"
+            : root.kind == 16 ? "M 4.5 2.5 L 11 2.5 C 11.28 2.5 11.5 2.72 11.5 3 L 11.5 8.5 M 8.5 4.75 L 3.75 4.75 C 3.0596 4.75 2.5 5.3096 2.5 6 L 2.5 10.25 C 2.5 10.9404 3.0596 11.5 3.75 11.5 L 8.5 11.5 C 9.1904 11.5 9.75 10.9404 9.75 10.25 L 9.75 6 C 9.75 5.3096 9.1904 4.75 8.5 4.75 Z M 3 10.75 L 5 8.75 L 6.4 10.15 L 7.2 9.35 L 9.25 11.25"
+            : root.kind == 17 ? "M 2.5 5 L 2.5 2.5 L 5 2.5 M 9 2.5 L 11.5 2.5 L 11.5 5 M 11.5 9 L 11.5 11.5 L 9 11.5 M 5 11.5 L 2.5 11.5 L 2.5 9"
+            : root.kind == 18 ? "M 7 12 C 9.7614 12 12 9.7614 12 7 C 12 4.2386 9.7614 2 7 2 C 4.2386 2 2 4.2386 2 7 C 2 9.7614 4.2386 12 7 12 Z M 7 6.9004 L 7 10.0004 M 6.9992 4.6996 C 7.1649 4.6996 7.2992 4.5653 7.2992 4.3996 C 7.2992 4.2339 7.1649 4.0996 6.9992 4.0996 C 6.8335 4.0996 6.6992 4.2339 6.6992 4.3996 C 6.6992 4.5653 6.8335 4.6996 6.9992 4.6996 Z"
+            : root.kind == 19 ? "M 1.75 3.2812 L 5.25 3.2812 L 6.5625 4.5938 L 12.25 4.5938 L 12.25 10.7188 L 1.75 10.7188 Z"
+            : root.kind == 20 ? "M 2.5 3.625 L 11.5 3.625 M 5.5 3.625 L 5.5 2.375 L 8.5 2.375 L 8.5 3.625 M 3.75 3.625 L 4.3 10.625 C 4.34 11.175 4.8 11.625 5.35 11.625 L 8.65 11.625 C 9.2 11.625 9.66 11.175 9.7 10.625 L 10.25 3.625 M 6 5.875 L 6 9.375 M 8 5.875 L 8 9.375"
+            : root.kind == 21 ? "M 8.0441 5.4953 L 8.1467 5.7423 L 8.4133 5.7629 L 11.1223 5.9797 L 9.0588 7.7482 L 8.8557 7.923 L 8.9182 8.1828 L 9.5471 10.8254 L 7.2287 9.4103 L 7.0002 9.2707 L 6.7727 9.4103 L 4.4523 10.8263 L 5.0832 8.1828 L 5.1457 7.923 L 4.9426 7.7482 L 2.8781 5.9797 L 5.5871 5.7629 L 5.8537 5.7423 L 5.9572 5.4953 L 7.0002 2.9855 Z"
+            : root.kind == 22 ? "M 2 3.5 L 2 10.5 M 12 3.5 L 12 10.5 M 4 7 L 10 7 M 5.75 5.25 L 4 7 L 5.75 8.75 M 8.25 5.25 L 10 7 L 8.25 8.75"
+            : root.kind == 23 ? "M 3.5 3 L 10.5 3 C 11.3284 3 12 3.6716 12 4.5 L 12 9.5 C 12 10.3284 11.3284 11 10.5 11 L 3.5 11 C 2.6716 11 2 10.3284 2 9.5 L 2 4.5 C 2 3.6716 2.6716 3 3.5 3 Z M 4.5 7 L 9.5 7"
+            : root.kind == 25 ? "M 5 1.5 L 9 1.5 M 6 1.5 L 6 6 L 3.5 8.5 L 10.5 8.5 L 8 6 L 8 1.5 M 7 8.5 L 7 12.5"
+            : root.kind == 26 ? "M 2.669 3.063 L 5.819 3.063 M 3.85 3.063 L 3.85 10.544 L 7.788 10.544 M 3.85 6.804 L 7.788 6.804 M 8.575 5.819 L 11.332 5.819 L 11.332 7.788 L 8.575 7.788 Z M 8.575 9.56 L 11.332 9.56 L 11.332 11.529 L 8.575 11.529 Z"
+            : root.kind == 27 ? "M 5 2.5 L 10.5 2.5 C 11.05 2.5 11.5 2.95 11.5 3.5 L 11.5 9 M 7.5 5 L 4 5 C 3.1716 5 2.5 5.6716 2.5 6.5 L 2.5 10 C 2.5 10.8284 3.1716 11.5 4 11.5 L 7.5 11.5 C 8.3284 11.5 9 10.8284 9 10 L 9 6.5 C 9 5.6716 8.3284 5 7.5 5 Z M 4.9 9.6 L 6.6 6.9"
+            : root.kind == 28 ? "M 10.25 6 C 10.25 8.3472 8.3472 10.25 6 10.25 C 3.6528 10.25 1.75 8.3472 1.75 6 C 1.75 3.6528 3.6528 1.75 6 1.75 C 8.3472 1.75 10.25 3.6528 10.25 6 Z M 9.2 9.2 L 12.5 12.5"
+            : root.kind == 24 ? "M 2 9.5 L 5.3333 6.1667 L 7.8333 8.6667 L 9.5 7 L 12 9.5 M 3.6667 2.8333 L 10.3333 2.8333 C 11.2538 2.8333 12 3.5795 12 4.5 L 12 9.5 C 12 10.4205 11.2538 11.1667 10.3333 11.1667 L 3.6667 11.1667 C 2.7462 11.1667 2 10.4205 2 9.5 L 2 4.5 C 2 3.5795 2.7462 2.8333 3.6667 2.8333 Z M 9.5 5.71 C 9.7099 5.71 9.88 5.5399 9.88 5.33 C 9.88 5.1201 9.7099 4.95 9.5 4.95 C 9.2901 4.95 9.12 5.1201 9.12 5.33 C 9.12 5.5399 9.2901 5.71 9.5 5.71 Z"
+            : "";
+        property <string> fill-cmd: root.kind == 3 && root.filled ? "M 3.0625 2.4062 L 10.9375 2.4062 L 8.75 5.0312 L 10.9375 7.6562 L 3.0625 7.6562 Z" : root.kind == 4 && root.filled ? "M 2.275 2.8 L 11.725 2.8 L 11.725 5.425 L 2.275 5.425 Z" : root.kind == 25 && root.filled ? "M 6 1.5 L 6 6 L 3.5 8.5 L 10.5 8.5 L 8 6 L 8 1.5 Z" : "";
+        // Drawn 1:1 as `LineIcon` draws (the path is the box plus one line, pulled back by half a line).
+        if root.cmd != "" : Path {
+            x: -root.line / 2; y: -root.line / 2;
+            width: root.width + root.line; height: root.height + root.line;
+            viewbox-width: 14; viewbox-height: 14;
+            stroke: root.tint; stroke-width: root.line; fill: transparent;
+            stroke-line-cap: round; stroke-line-join: root.kind == 21 ? LineJoin.miter : LineJoin.round;
+            stroke-miter-limit: root.kind == 21 ? 4 : root.fit-signal;
+            commands: root.cmd;
         }
-        HorizontalLayout { spacing: 2px;
-            Rectangle { width: 2px; height: 2px; background: root.tint; }
-            Rectangle { width: 2px; height: 2px; background: root.tint; }
-            Rectangle { width: 2px; height: 2px; background: root.tint; }
+        if root.fill-cmd != "" : Path {
+            x: -root.line / 2; y: -root.line / 2;
+            width: root.width + root.line; height: root.height + root.line;
+            viewbox-width: 14; viewbox-height: 14;
+            fill: root.tint; stroke: transparent; stroke-width: root.line;
+            stroke-line-join: round; stroke-miter-limit: root.fit-signal;
+            commands: root.fill-cmd;
         }
     }
 
-    // ── v0.8.190: THE GRID GLYPH — the vertical rule + the 3×3 dots, ONE derivation, both hosts. ──
-    // hud.slint's `SectionChip` (icon 2) and edges.slint's `EdgePillLeft` each spelled the identical
-    // dot-origin formula, the rule element and the `GridDotBlock` mount, and the two rounds before
-    // this one had to keep the pair in lock-step by comment — the L7 drift this exact glyph family
-    // has already had twice (v0.8.119, v0.8.188). It is written ONCE here; a host says only which
-    // tint it wants, and the component fills the host by default.
-    //
-    // The rule is an `AaHairline` turned a quarter turn — the SAME walk as the filmstrip underline
-    // (its banner above carries the whole mechanism), so the app's two glyph lines cannot read at
-    // different weights.
-    //
-    // THE DERIVATION, which hud.slint has carried since v0.8.188 and which is now unduplicated: the
-    // dots must start on an EVEN logical column (2px dots = 3 whole device columns at 150%), so
-    // their true origin is floored to the even grid and the LAYOUT steps back by gap + rule to sit
-    // where that puts it. Content = rule 1 + gap 3 + dots 10 = 14px, so the 34px chip gives
-    // (34 − 14)/2 + 4 = 14 → even-floor 14, EXACT, and the 30px left pill (30 − 14)/2 + 4 = 12,
-    // EXACT: nothing is spent on centring at either host. y is exact at the chip ((26 − 10)/2 = 8)
-    // and floored at the pill, whose long axis puts (84 − 10)/2 = 37 on an exact tie — floor is
-    // deterministic where round is a language detail, and the resulting 1px is a recorded residue.
-    export component GridGlyph inherits Rectangle {            // fills the host; no background
-        in property <brush> tint: Theme.text-mute;   // defaulted — see `AaHairline` above
-        property <length> rule-w: 1px;
-        property <length> gap: 3px;
-        HorizontalLayout {
-            property <length> dot-origin:
-                Math.floor(((root.width - 10px - root.gap - root.rule-w) / 2
-                            + root.gap + root.rule-w) / 2px) * 2px;
-            x: self.dot-origin - root.gap - root.rule-w;
-            y: Math.floor((root.height - 10px) / 2 / 2px) * 2px;
-            height: 10px; spacing: root.gap;
-            rule := AaHairline { width: root.rule-w; vertical: true; tint: root.tint; }
-            GridDotBlock { tint: root.tint; }
-        }
+    // The front page of folder cards (front_page.slint, 29 November 2026; the boards' drawings, SPEC-STAGE6 B). The
+    // outline folder of a block with photos and of the "No photos" card (tab at the top left), in the box its host
+    // gives it, in the icons' line with round joins (`line`: scaled with a pinned folder's card at two thirds).
+    // `crossed` (GONELIB, 3 December 2026; the owner, message 786: "a folder with an x in it"): the Library on a folder
+    // it cannot read, and the start screen headed "Couldn't read this folder" (front_page.slint `gonefolder`; the owner,
+    // 6 December 2026, message 856: "use x icon"). An x centred in the folder's body (under the tab's line: 31.3, 22.7), 12 x 12 units, in the same
+    // line with round ends, as the app's dismiss x (`CloseGlyph`) is drawn. The viewbox is the folder's, so the folder
+    // itself is drawn exactly as without it (a closed outline has no ends for the round ends to change).
+    // `tall` and `shoulder` (GONEFOLDER, 6 December 2026): the drawing's height and its body's top line, in units, for a
+    // host that puts its level lines on whole real pixels at its own size (the start screen's `gonefolder`); the x stays
+    // centred in the body. Their defaults are the drawing every other host draws.
+    export component FolderBlockGlyph inherits Path {
+        in property <brush> tint: Theme.text;
+        in property <length> line: Theme.icon-stroke;
+        in property <bool> crossed: false;
+        in property <float> tall: 38.6;
+        in property <float> shoulder: 6.8;
+        property <float> mid: (root.shoulder + root.tall) / 2;
+        property <string> outline: "M 0 0 L 20.6 0 L 28.1 " + root.shoulder + " L 62.6 " + root.shoulder + " L 62.6 " + root.tall + " L 0 " + root.tall + " Z";
+        viewbox-width: 62.6; viewbox-height: root.tall;
+        stroke: root.tint; stroke-width: root.line; fill: transparent;
+        stroke-line-join: round;
+        stroke-line-cap: root.crossed ? LineCap.round : LineCap.butt;
+        commands: root.crossed
+            ? root.outline + " M 25.3 " + (root.mid - 6) + " L 37.3 " + (root.mid + 6) + " M 37.3 " + (root.mid - 6) + " L 25.3 " + (root.mid + 6)
+            : root.outline;
     }
-
-    // v0.8.119 (owner report, B1-29): THE filmstrip block - three hollow frames on 2px gaps over
-    // the horizontal ORIENTATION LINE, i.e. the edge the strip appears from.
-    // Hoisted for the same reason as GridDotBlock above: the title-bar SectionChip (icon 1,
-    // hud.slint) and the bottom edge pill (edges.slint) each drew their own, at DIFFERENT scales -
-    // 22px in the chip, 44px on the pill - so one control had two sizes depending on where you
-    // clicked it. One drawing, both hosts, at the title-bar size (owner: "make it the same size
-    // like the title bar icons for consistency"). The only per-site input is the tint.
-    // ── v0.8.138 (X4, owner report): THE MIDDLE SQUARE, AND WHY IT WAS THE ODD ONE. ────────────
-    // "the middle square looks weird and almost certainly an AA issue". It was — but not the
-    // half-CENTRE class this file usually catches; it was an odd PITCH, and the middle frame was
-    // the only one of the three that could show it.
-    //
-    // v0.8.119 shipped 5px frames on 2px gaps. Pitch 7 is ODD, so the frames sat at x = 0, 7, 14.
-    // At the owner's 150% display scale that maps to device x = 0, 10.5, 21: the first and third
-    // frames start on whole device columns and the MIDDLE ONE ALONE starts on a half. Its left
-    // border smeared across two device columns at half weight each while its right edge (x = 12
-    // logical = 18 device) stayed crisp — an asymmetrically fuzzy square between two clean
-    // siblings, which is exactly the thing his eye picked out of a 19px icon.
-    //
-    // THE PROOF BY CONTRAST IS `GridDotBlock`, TWO COMPONENTS ABOVE. It is 2px dots on 2px
-    // gaps — pitch 4, every coordinate even, integer device positions at 100 / 150 / 200% — and
-    // the owner has never had a word to say about the grid icon.
-    //
-    // So the block is re-pitched to all-even geometry like its sibling: frames 6x6px (border and
-    // radius unchanged), gaps 2px, pitch 8 -> x = 0, 8, 16; row height 6; the orientation line at
-    // y = 8; total width 3*6 + 2*2 = 22px. Every frame coordinate is even, so at 150% they land at
-    // device 0, 12, 24 — the three squares rasterise as triplets again.
-    //
-    // THE PRICE, STATED [VD]: the icon grows 19px -> 22px wide, because the only way to make a
-    // three-frame pitch even without changing the gap is to make the frames even. That is a real
-    // 3px of title-bar chip and edge pill, paid for a defect the owner reported by name. Both hosts
-    // re-derive their centring from 22 (see hud.slint / edges.slint) and both now land on an
-    // INTEGER logical origin, which 19 never did: (32 - 19) / 2 = 6.5 and (84 - 19) / 2 = 32.5 were
-    // half-pixel mounts, so the block's own parity was being spent before it was drawn.
-    // v0.8.139 HOTFIX: the hosts have since moved to 34 and 86, chosen so that (h - 22) is a
-    // multiple of 4 — i.e. so the block's true centre is itself EVEN and the mount can be exact and
-    // crisp at once (6 and 32). The 22 is what makes such a host width exist; the derivations live
-    // at the two mount sites.
-    //
-    // ── v0.8.190 (OWNER RULING 08-15): THE LINE IS THE SHARED `AaHairline`, AT A FIXED 1px. ──
-    // The owner judged v0.8.189's three comparison cells and chose the 1px ANTI-ALIASED spelling for
-    // both glyph lines, with the frames left at 1px; the toggles are retired and the values are
-    // fixed. THE WHOLE MECHANISM — why a bordered rect draws a hairline, why the AA'd spelling is
-    // invariant under the restored window's Y flip, why the v0.8.189 cell rendered two device
-    // columns SHORT and what fixes it, and why the vertical twin is this element rotated — lives at
-    // `AaHairline`'s banner above, ONCE. Read it there.
-    //
-    // BLOCK-H IS 9px AGAIN: 6 (frames) + 2 (spacing) + 1 (the line), the content height the owner
-    // SAW in the cell he chose. Both mount sites subtract `self.block-h`, so nothing moves from what
-    // he approved — including the 0.5px chip-mount centring residue that a 10px content height had
-    // briefly retired (26 − 9 = 17, so true centre 8.5 rounds to the even 8). That residue is his
-    // eyeball's price, recorded in the round doc, NOT a defect to buy back by padding the slot: a
-    // 2px slot would move the ink he judged.
-    // The FRAMES' outer 6px box is unchanged by their border width — Slint draws a border INWARD.
-    export component FilmFrameBlock inherits VerticalLayout {
-        in property <brush> tint: Theme.text-mute;
-        // 6 (frames) + 2 (spacing) + 1 (the line) — the content height, declared so the two mount
-        // sites centre over the real box rather than re-spelling its terms (an unsized layout takes
-        // its PARENT's height, which is how the block once measured 22x26 inside a 26px chip).
-        out property <length> block-h: 6px + 2px + 1px;
-        width: 22px; height: root.block-h; spacing: 2px;
-        frames := HorizontalLayout { spacing: 2px; height: 6px;
-            f0 := Rectangle { width: 6px; border-radius: 1px; border-width: 1px; border-color: root.tint; }
-            f1 := Rectangle { width: 6px; border-radius: 1px; border-width: 1px; border-color: root.tint; }
-            f2 := Rectangle { width: 6px; border-radius: 1px; border-width: 1px; border-color: root.tint; }
-        }
-        // The 22px width comes from the layout; the slot is 22 x 1 and the hairline over-hangs it by
-        // half a border on the long axis so the renderer's inset lands the ink's hard-cut ends on
-        // the slot's own edges — flush with f0's and f2's outer edges in device pixels.
-        line := AaHairline { height: 1px; tint: root.tint; }
+    // A small filled folder on a block of folders (variant 7, the owner's pick of 27 November 2026), in its box, no line.
+    export component FolderCellGlyph inherits Path {
+        in property <brush> tint: Theme.folder-cell-only;
+        viewbox-width: 35; viewbox-height: 28;
+        fill: root.tint; stroke-width: 0px;
+        commands: "M 0 0 L 11.7 0 L 15.8 5.2 L 35 5.2 L 35 28 L 0 28 Z";
+    }
+    // A block of folders' chevron (it opens the next layer of folders): pointing right, in its box (8 x 13 or 6 x 10).
+    export component FolderBlockChevronGlyph inherits Path {
+        in property <brush> tint: Theme.text;
+        in property <length> line: Theme.icon-stroke;
+        viewbox-width: 8; viewbox-height: 13;
+        stroke: root.tint; stroke-width: root.line; fill: transparent;
+        stroke-line-cap: round; stroke-line-join: round;
+        commands: "M 1.4 1.3 L 6.6 6.5 L 1.4 11.7";
     }

@@ -1,0 +1,26 @@
+// Test-only probe (glass trial, branch claude/glass-trial): one production GlassPanel with its `glass`
+// state driven from the test, exposing what it paints, so the rig can pin "as today" with the switch off.
+// Step 3: also its hover inputs (`hot`, `solid-hover`, `track-hover`) and what they produce.
+import { GlassPanel } from "../../ui/panels.slint";
+
+export component GlassPanelProbe inherits Window {
+    in property <bool> glass: false;
+    in property <bool> hover-glass: true;
+    in property <bool> hot: false;
+    in property <bool> solid-hover: true;
+    in property <bool> track-hover: false;
+    in property <bool> solid-rest: false; // lane G: the solid-surface rule (the big panels, the Full view)
+    out property <bool> backdrop-shown: p.backdrop-shown;
+    out property <brush> tint-shown: p.tint-shown;
+    out property <color> shadow-shown: p.shadow-shown;
+    out property <brush> rule-ink: p.rule-ink;
+    out property <brush> value-ink: p.value-ink;
+    out property <color> icon-ink: p.icon-ink; // IC13
+    out property <float> solid-target: p.solid-target;
+    out property <float> hover-amt: p.hover-amt;
+    p := GlassPanel {
+        width: 100px; height: 100px;
+        hover-glass: root.hover-glass; glass: root.glass;
+        hot: root.hot; solid-hover: root.solid-hover; track-hover: root.track-hover; solid-rest: root.solid-rest;
+    }
+}

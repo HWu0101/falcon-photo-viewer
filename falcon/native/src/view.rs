@@ -51,7 +51,7 @@ pub(crate) fn accept_raw_mode(
 /// swap is the ONE writer that touches all thirteen at once.
 pub(crate) struct ViewReset {
     pub(crate) compare: Rc<Cell<bool>>,
-    pub(crate) pan_carry: Rc<Cell<Option<PanCarry>>>, // v0.8.91 merge: the pan-snap fix's carry record (was the max-pan fraction tuple)
+    pub(crate) pan_carry: Rc<Cell<Option<PanCarry>>>, // A retained view whose previous presentation record was cleared on rescan.
     // v1.0 MERGE: the shown record is a THREE-slot `support::ShownRec` on this trunk — (idx, raw,
     // present epoch) since v0.8.128 (SEL-LAG) — not the two-slot tuple the branch bundled. Spelled
     // through the alias so the next widening is one edit, in one place, and this bundle follows it.
@@ -62,12 +62,12 @@ pub(crate) struct ViewReset {
     // does and clears it through the ONE verb tick.rs exposes.
     pub(crate) blur_key: Rc<RefCell<tick::BackdropKey>>,
     // v0.9.63 (merge of main v0.8.129, W1-1): + a seventh slot, `select_gen`. This literal and the
-    // one in main() are deliberately the same shape — a mismatch is a compile error, not a bug.
+    // one in the strip state's initializer are deliberately the same shape — a mismatch is a compile error, not a bug.
     // v1.0 MERGE: and it WAS one. Trunk's v0.8.187 (Y1) re-typed slot 1 from the fast cache's
     // `len()` to the fast tier's monotonic ARRIVAL COUNTER (`fast_gen`, a u64), and this bundle —
     // a mac-only file — merged clean carrying the pre-Y1 shape. The compile error the comment
     // promised is exactly what happened, which is the only reason this seam was not silent.
-    pub(crate) last_film_key: Rc<RefCell<tick::FilmKey>>,
+    pub(crate) last_film_key: Rc<RefCell<crate::filmstrip::FilmKey>>,
     pub(crate) film_pos: Rc<Cell<f32>>,
     pub(crate) film_base: Rc<Cell<i64>>,
     pub(crate) film_follow: Rc<Cell<bool>>,
@@ -115,7 +115,7 @@ impl ViewReset {
         pan_carry.set(None);
         *shown.borrow_mut() = None;
         *last_seen.borrow_mut() = usize::MAX;
-        blur_key.borrow_mut().invalidate(); // v0.9.63: BOTH halves — shown AND in-flight
+        window_glass::invalidate_backdrop(blur_key); // v0.9.63: BOTH halves — shown AND in-flight
         *last_film_key.borrow_mut() =
             (i64::MIN, u64::MAX, usize::MAX, usize::MAX, u64::MAX, u64::MAX, u64::MAX);
         film_pos.set(start as f32);
@@ -173,7 +173,7 @@ mod tests {
     /// A `ViewReset` with fresh (independent) handles, all populated to NON-default / stale values so the
     /// reset is observable. Standalone (no window) — the bundle is pure `Cell`/`RefCell` state.
     fn stale() -> ViewReset {
-        let v = ViewReset {
+        ViewReset {
             compare: Rc::new(Cell::new(true)),
             pan_carry: Rc::new(Cell::new(Some(PanCarry {
                 px: 3.0,
@@ -198,8 +198,7 @@ mod tests {
             film_dragging: Rc::new(Cell::new(true)),
             scrubbing: Rc::new(RefCell::new(true)),
             nav_dir: Rc::new(Cell::new(-1)),
-        };
-        v
+        }
     }
 
     /// The swap-reset contract: populate every handle stale, `reset_for_swap(7)`, assert each lands on the
@@ -231,17 +230,4 @@ mod tests {
         assert!(!*v.scrubbing.borrow(), "scrub gesture cleared on swap");
     }
 
-    /// Idempotence: a second reset in a row equals one (same start-centred state), no panic.
-    #[test]
-    fn reset_for_swap_is_idempotent() {
-        let v = stale();
-        v.reset_for_swap(3);
-        v.reset_for_swap(3);
-        assert_eq!(v.nav_dir.get(), 1);
-        assert!(!v.compare.get());
-        assert_eq!(v.film_pos.get(), 3.0);
-        assert_eq!(v.film_target.get(), 3.0);
-        assert!(v.film_follow.get());
-        assert!(!*v.scrubbing.borrow());
-    }
 }

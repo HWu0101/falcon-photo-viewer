@@ -15,6 +15,17 @@ pub use opengl::OpenGl;
 mod wgpu;
 #[cfg(feature = "wgpu")]
 pub use wgpu::{WGPURenderOutput, WGPURenderer};
+// Falcon patch (FALCON-CHANGES.md, 18 November 2026): the optional timestamp source for the wgpu renderer's passes.
+#[cfg(feature = "wgpu")]
+pub use wgpu::{PassTimestampTarget, PassInfo, PassTimestamps, PASS_KINDS};
+// Falcon patch (FALCON-CHANGES.md, 18 November 2026, fewer passes): the hidden counters for Falcon's rows.
+#[cfg(feature = "wgpu")]
+#[doc(hidden)]
+pub use wgpu::RenderCounts;
+// Falcon patch (FALCON-CHANGES.md, 1 December 2026, first-use work): pipelines prepared ahead of their first picture.
+#[cfg(feature = "wgpu")]
+#[doc(hidden)]
+pub use wgpu::{WarmDraw, WarmJob, WarmKey, WarmTarget};
 
 mod void;
 pub use void::Void;
@@ -241,6 +252,9 @@ pub enum ShaderType {
     FillGradientConic,
     /// Fill image conic gradient shader.
     FillImageGradientConic,
+    /// Falcon patch (FALCON-CHANGES.md, 16 November 2026): a rounded rectangle (four radii) with an optional border,
+    /// its coverage computed exactly per pixel from its distance (`Canvas::fill_rounded_rect_exact`).
+    RoundRect,
 }
 
 impl ShaderType {
@@ -257,6 +271,7 @@ impl ShaderType {
             Self::FillColorUnclipped => 7,
             Self::FillGradientConic => 8,
             Self::FillImageGradientConic => 9,
+            Self::RoundRect => 10,
         }
     }
 

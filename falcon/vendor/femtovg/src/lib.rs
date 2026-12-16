@@ -37,6 +37,10 @@ pub use text::{
 };
 
 pub use text::TextContext;
+/// Falcon patch (FALCON-CHANGES.md, 16 November 2026; the rendering round, R3): the area-coverage rasteriser the glyphs
+/// are drawn with, for a caller that draws small paths the way letters are drawn.
+#[cfg(feature = "swash")]
+pub use swash::zeno;
 #[cfg(feature = "textlayout")]
 pub use text::TextMetrics;
 
@@ -68,6 +72,11 @@ pub use path::{Path, PathIter, Solidity, Verb};
 
 mod gradient_store;
 use gradient_store::GradientStore;
+
+/// Falcon patch (FALCON-CHANGES.md, 12 November 2026): set while `Canvas::flush_partial_to_output`
+/// renders, so the wgpu renderer does not end its frame there (its kept vertex buffer goes on from
+/// where this flush stopped).
+pub(crate) static PARTIAL_FLUSH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Determines the fill rule used when filling paths.
 ///
@@ -298,6 +307,9 @@ pub struct Canvas<T: Renderer> {
     verts: Vec<Vertex>,
     images: ImageStore<T::Image>,
     fringe_width: f32,
+    /// Falcon patch (FALCON-CHANGES.md, 16 November 2026): the scissor's soft edge, `1 / dpi` as before, kept apart
+    /// from the shapes' anti-alias fringe, which [`Canvas::set_path_antialias`] may set to another width.
+    scissor_fringe: f32,
     device_px_ratio: f32,
     tess_tol: f32,
     dist_tol: f32,
@@ -325,6 +337,7 @@ where
             verts: Vec::new(),
             images: ImageStore::new(),
             fringe_width: 1.0,
+            scissor_fringe: 1.0,
             device_px_ratio: 1.0,
             tess_tol: 0.25,
             dist_tol: 0.01,
@@ -354,6 +367,7 @@ where
             verts: Vec::new(),
             images: ImageStore::new(),
             fringe_width: 1.0,
+            scissor_fringe: 1.0,
             device_px_ratio: 1.0,
             tess_tol: 0.25,
             dist_tol: 0.01,
@@ -370,6 +384,7 @@ where
         self.width = width;
         self.height = height;
         self.fringe_width = 1.0 / dpi;
+        self.scissor_fringe = 1.0 / dpi;
         self.tess_tol = 0.25 / dpi;
         self.dist_tol = 0.01 / dpi;
         self.device_px_ratio = dpi;
@@ -377,6 +392,70 @@ where
         self.renderer.set_size(width, height, dpi);
 
         self.append_cmd(Command::new(CommandType::SetRenderTarget(RenderTarget::Screen)));
+    }
+
+    /// Falcon patch (FALCON-CHANGES.md, 16 November 2026): the anti-alias fringe of filled and stroked paths, in canvas
+    /// units, and the tolerance curves are flattened to. [`Canvas::set_size`] sets the fringe to `1 / dpi`, which is one
+    /// screen pixel only when the canvas is scaled by `dpi`; a caller that draws in screen pixels with an unscaled
+    /// canvas and a `dpi` above 1 (Slint passes the scale factor rounded up, for text) calls this after `set_size` with
+    /// `1.0`, so every shape's edge ramps over one real pixel. The scissor's soft edge, the text and `dpi` itself are
+    /// unchanged. Lasts until the next `set_size`.
+    pub fn set_path_antialias(&mut self, fringe_width: f32, tess_tol: f32) {
+        self.fringe_width = fringe_width;
+        self.tess_tol = tess_tol;
+    }
+
+    /// Falcon patch (FALCON-CHANGES.md, 16 November 2026; Falcon's rendering round, R2): fills the rectangle (`x`, `y`,
+    /// `w`, `h`, in the current transform's space) with rounded corners `radii` (top left, top right, bottom right,
+    /// bottom left) in `fill`, with a border of `border_width` in `border` inside its edge (the CSS model: the inner
+    /// corners' radii are the outer ones less the border's width; the border lies over the fill), as ONE quad whose
+    /// coverage is computed per pixel from the shape's exact distance: no flattened curve, no seam between the fill and
+    /// the border, at any radius and scale. Returns `false` and draws nothing when the current transform is not a
+    /// translation with a uniform positive scale (the caller draws its path instead). The scissor, the global alpha
+    /// and the composite operation apply as for `fill_path`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rounded_rect_exact(&mut self, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4], border_width: f32, fill: Color, border: Color) -> bool {
+        let transform = self.state().transform;
+        let [a, b, c, d, e, f] = transform.0;
+        if b.abs() > 1e-6 || c.abs() > 1e-6 || a <= 0.0 || (a - d).abs() > 1e-6 * a.max(1.0) {
+            return false;
+        }
+        if !(w > 0.0 && h > 0.0) {
+            return true;
+        }
+        let (x0, y0, dw, dh) = (a * x + e, a * y + f, a * w, a * h);
+        let ext = [dw * 0.5, dh * 0.5];
+        let alpha = self.state().alpha;
+        let scissor = self.state().scissor;
+        let mut fill_flavor = PaintFlavor::Color(fill);
+        fill_flavor.mul_alpha(alpha);
+        let mut params = Params::new(&self.images, &transform, &fill_flavor, &GlyphTexture::default(), &scissor, 1.0, self.fringe_width, -1.0)
+            .with_scissor_fringe(&scissor, self.fringe_width, self.scissor_fringe);
+        let mut border = border;
+        border.a *= alpha;
+        params.outer_col = border.premultiplied().to_array();
+        params.shader_type = ShaderType::RoundRect;
+        params.paint_mat = Transform2D::translation(-(x0 + ext[0]), -(y0 + ext[1])).to_mat3x4();
+        params.extent = ext;
+        params.feather = (border_width * a).max(0.0);
+        params.rrect_radii = radii.map(|r| (r * a).max(0.0));
+        params.stroke_thr = -1.0;
+        let mut cmd = Command::new(CommandType::Triangles { params });
+        cmd.composite_operation = self.state().composite_operation;
+        // the rectangle grown by a pixel each side: its anti-aliased edge's outer half lies there
+        let (l, t, r, bt) = (x0 - 1.0, y0 - 1.0, x0 + dw + 1.0, y0 + dh + 1.0);
+        let verts = [
+            Vertex::new(l, t, 0.5, 1.0),
+            Vertex::new(r, bt, 0.5, 1.0),
+            Vertex::new(r, t, 0.5, 1.0),
+            Vertex::new(l, t, 0.5, 1.0),
+            Vertex::new(l, bt, 0.5, 1.0),
+            Vertex::new(r, bt, 0.5, 1.0),
+        ];
+        cmd.triangles_verts = Some((self.verts.len(), verts.len()));
+        self.append_cmd(cmd);
+        self.verts.extend_from_slice(&verts);
+        true
     }
 
     /// Clears the rectangle area defined by left upper corner (x,y), width and height with the provided color.
@@ -442,6 +521,61 @@ where
             atlas.clear(self);
         }
         command_buffer
+    }
+
+    /// Falcon patch (FALCON-CHANGES.md): a flush in the MIDDLE of a frame. It executes all drawing
+    /// commands so far, exactly as `flush_to_output` does, but leaves the per-frame caches alone: the
+    /// gradient textures are not released, the ephemeral glyph atlas is kept and the renderer's vertex
+    /// buffer does not start over. They age once per frame, on the frame's last `flush_to_output`.
+    /// Without this, a frame cut in two uploads again, every frame, each gradient that only one of its
+    /// two halves uses. (The pipelines are never pruned since 18 November 2026.)
+    pub fn flush_partial_to_output(&mut self, output: impl Into<T::RenderOutput>) -> T::CommandBuffer {
+        PARTIAL_FLUSH.store(true, std::sync::atomic::Ordering::Relaxed);
+        let command_buffer = self.renderer.render(
+            output,
+            &mut self.images,
+            &self.verts,
+            std::mem::take(&mut self.commands),
+        );
+        PARTIAL_FLUSH.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.verts.clear();
+        command_buffer
+    }
+
+    /// Falcon patch (FALCON-CHANGES.md): where the commands recorded since the last flush can draw,
+    /// as a rectangle (x, y, width, height) in pixels of the render target, or None when nothing was
+    /// recorded. Any command that is not a plain draw (a clear, a render-target switch, a filter)
+    /// counts as drawing everywhere. A mid-frame reader uses it to skip a flush that would change
+    /// nothing in the part of the frame it reads.
+    pub fn pending_bounds(&self) -> Option<[f32; 4]> {
+        if self.commands.is_empty() {
+            return None;
+        }
+        let plain = self.commands.iter().all(|c| {
+            matches!(
+                c.cmd_type,
+                renderer::CommandType::ConvexFill { .. }
+                    | renderer::CommandType::ConcaveFill { .. }
+                    | renderer::CommandType::Stroke { .. }
+                    | renderer::CommandType::StencilStroke { .. }
+                    | renderer::CommandType::Triangles { .. }
+            )
+        });
+        if !plain {
+            return Some([f32::MIN / 4.0, f32::MIN / 4.0, f32::MAX / 2.0, f32::MAX / 2.0]);
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for v in &self.verts {
+            x0 = x0.min(v.x);
+            y0 = y0.min(v.y);
+            x1 = x1.max(v.x);
+            y1 = y1.max(v.y);
+        }
+        if x0 > x1 || y0 > y1 {
+            return None;
+        }
+        // One pixel of slack on every side: anti-aliased edges reach half a pixel past a vertex.
+        Some([x0 - 1.0, y0 - 1.0, x1 - x0 + 2.0, y1 - y0 + 2.0])
     }
 
     /// Returns a screenshot of the current canvas.
@@ -922,7 +1056,8 @@ where
                 self.fringe_width,
                 self.fringe_width,
                 -1.0,
-            );
+            )
+            .with_scissor_fringe(&scissor, self.fringe_width, self.scissor_fringe);
 
             CommandType::ConvexFill { params }
         } else {
@@ -941,7 +1076,8 @@ where
                 self.fringe_width,
                 self.fringe_width,
                 -1.0,
-            );
+            )
+            .with_scissor_fringe(&scissor, self.fringe_width, self.scissor_fringe);
 
             CommandType::ConcaveFill {
                 stencil_params,
@@ -1108,7 +1244,8 @@ where
             line_width,
             self.fringe_width,
             -1.0,
-        );
+        )
+        .with_scissor_fringe(&scissor, self.fringe_width, self.scissor_fringe);
 
         let flavor = if stroke.stencil_strokes {
             let params2 = Params::new(
@@ -1120,7 +1257,8 @@ where
                 line_width,
                 self.fringe_width,
                 1.0 - 0.5 / 255.0,
-            );
+            )
+            .with_scissor_fringe(&scissor, self.fringe_width, self.scissor_fringe);
 
             CommandType::StencilStroke {
                 params1: params,

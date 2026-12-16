@@ -125,7 +125,7 @@ impl Nv12Image {
 pub enum TileRun {
     /// Every tile decoded and was handed to the callback.
     Complete,
-    /// The caller's supersession signal went true at a chunk boundary; `done` tiles of `total` had
+    /// The caller's supersession signal went true between tiles; `done` tiles of `total` had
     /// been delivered. Every surface is back in the pool and the session is immediately reusable.
     Aborted { done: usize, total: usize },
 }
@@ -179,6 +179,12 @@ impl DecodeDevice {
     /// Does this driver expose HEVC Main VLD with an NV12 output? Asked of `ID3D11VideoDevice`
     /// directly and never of ffmpeg: Stage 0 recorded a build whose `-hwaccel d3d11va` enumerated
     /// ZERO GUIDs on this very box and then silently decoded in software.
+    pub fn adapter(&self) -> Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter3> {
+        use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+        let dxgi: IDXGIDevice = self.device.cast().ok()?;
+        unsafe { dxgi.GetAdapter().ok()?.cast().ok() }
+    }
+
     pub fn supports_hevc_main_nv12(&self) -> bool {
         // SAFETY: the profile GUID is a constant and the format is a plain enum.
         unsafe {
@@ -472,10 +478,8 @@ impl DecodeSession {
     /// copying on a 48 MP photo, measured at ~12 ms, on the very function M1's byte pins run
     /// through. The assembly borrows from the owned value and drops it, which is the same thing
     /// without the copy.
-    /// v0.8.171 (HEIC SPEED PRIORITY) — `superseded` is asked ONCE PER CHUNK, at the top, and a
-    /// `true` stops the run and returns [`TileRun::Aborted`]. See that type for why an abort is not
-    /// an error, and this function's body for why the top of the chunk loop is the only place the
-    /// question can be asked safely.
+    /// Watch the caller between delivered pictures and the job's independent stop
+    /// flag between submissions. No driver frame or staging map crosses either check.
     pub fn decode_tiles_streaming<F>(
         &mut self,
         ps: &ParameterSets,
@@ -488,27 +492,15 @@ impl DecodeSession {
     {
         let mut index = 0usize;
         for chunk in items.chunks(self.views.len()) {
-            // ── v0.8.171: THE ABORT POINT, and there is exactly one ────────────────────────────
-            //
-            // HERE and nowhere else, because here NOTHING is live. The previous chunk was fully
-            // drained (every lease finished or released below), `check_device` has run, and no
-            // `DecoderBeginFrame` is open, no staging buffer is mapped, no decoder buffer is checked
-            // out — `decode_into` opens and closes a frame inside one `submit_tile`, and `readback`
-            // maps and unmaps inside one `finish`. Returning from this line leaks nothing at all,
-            // which is a property of the loop's shape rather than a promise the caller has to keep.
-            //
-            // ASKED PER CHUNK, NOT PER TILE, and that is the right grain for both halves of the
-            // trade: a chunk is `views.len()` (8) pictures, so a ~190-tile 48 MP photo asks ~24
-            // times — often enough that the worst case is ~4 % of the photo's decode rather than all
-            // of it, and rare enough that the question itself is free. Per TILE would mean asking
-            // inside the submit loop, where up to 8 leases are outstanding: legal (the release loop
-            // below already handles exactly that shape) but it would abort a picture whose surfaces
-            // are mid-flight on the engine, which buys nothing the next chunk boundary does not.
-            if superseded() {
+            if index == 0 && superseded() {
                 return Ok(TileRun::Aborted { done: index, total: items.len() });
             }
             let mut leases = Vec::with_capacity(chunk.len());
             for item in chunk {
+                if falcon_decode::admission::heic_stopped() {
+                    for lease in leases { self.release(lease); }
+                    return Ok(TileRun::Aborted { done: index, total: items.len() });
+                }
                 match self.submit_tile(ps, item, QmatrixPolicy::FromParameterSets) {
                     Ok(l) => leases.push(l),
                     Err(e) => {
@@ -536,6 +528,10 @@ impl DecodeSession {
                             break;
                         }
                         index += 1;
+                        if superseded() || falcon_decode::admission::heic_stopped() {
+                            for lease in rest { self.release(lease); }
+                            return Ok(TileRun::Aborted { done: index, total: items.len() });
+                        }
                     }
                     Err(e) => {
                         result = Err(e);
@@ -584,7 +580,8 @@ impl DecodeSession {
             return Err(HwDecError::Unsupported("tile geometry differs from the session's"));
         }
         let nals = crate::hevc::split_item_nals(item, ps.length_size)?;
-        let vcl: Vec<_> = nals.iter().copied().filter(|n| n.is_vcl()).collect();
+        let mut vcl = nals;
+        vcl.retain(|n| n.is_vcl());
         if vcl.is_empty() {
             return Err(HwDecError::Bitstream("tile item carries no slice NAL"));
         }
@@ -618,7 +615,6 @@ impl DecodeSession {
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn decode_into(
         &mut self,
         ps: &ParameterSets,
@@ -765,7 +761,9 @@ impl DecodeSession {
         });
 
         // The slice-control array LAST, because its offsets describe the bitstream just written.
-        let mut sc: Vec<u8> = Vec::with_capacity(slices.len() * core::mem::size_of::<dxva::DxvaSliceHevcShort>());
+        let mut sc = Vec::new();
+        sc.try_reserve_exact(slices.len() * core::mem::size_of::<dxva::DxvaSliceHevcShort>())
+            .map_err(|_| HwDecError::NoRoom)?;
         for s in &slices {
             sc.extend_from_slice(dxva::as_bytes(s));
         }
@@ -841,7 +839,17 @@ impl DecodeSession {
             .map_err(|e| api("Map(staging NV12)", e))?;
         let stride = mapped.RowPitch as usize;
         let rows = self.height as usize + (self.height as usize).div_ceil(2);
-        let mut data = vec![0u8; stride * rows];
+        let mut data = Vec::new();
+        // A driver can use a wider pitch than the allowance made before checkout.
+        // Cover the excess for the staging surface and its CPU copy while mapped.
+        let excess = stride.saturating_sub((self.width as usize).next_multiple_of(256));
+        let extra = (excess != 0).then(|| falcon_decode::admission::heic_claim((excess * rows * 2) as u64));
+        if extra.as_ref().is_some_and(Result::is_err) || data.try_reserve_exact(stride * rows).is_err() {
+            // SAFETY: the staging resource was just mapped above.
+            unsafe { self.dev.context.Unmap(&dst, 0) };
+            return Err(HwDecError::NoRoom);
+        }
+        data.resize(stride * rows, 0u8);
         // v0.8.152 (R3-L5): the copy's bound is now the DRIVER'S answer as well as our arithmetic.
         // `D3D11_MAPPED_SUBRESOURCE` carries `DepthPitch` — the mapped extent — beside `RowPitch`,
         // and only `RowPitch` was ever read: the `copy_nonoverlapping` below took exactly

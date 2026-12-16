@@ -593,12 +593,9 @@ class EndToEndNotices(unittest.TestCase):
 
             write('falcon/Cargo.toml', '[workspace]\nmembers=[]\n')
             write('falcon/about.toml', 'accepted=["MIT"]\n')
-            write('falcon/vendor/winit/Cargo.toml', '[package]\nname="winit"\nversion="0.0.0"\n')
-            write('falcon/vendor/femtovg/Cargo.toml', '[package]\nname="femtovg"\nversion="0.25.1"\n')
-            write(
-                'falcon/vendor/zune-jpeg/Cargo.toml',
-                '[package]\nname="zune-jpeg"\nversion="0.5.15"\n',
-            )
+            # Match the vendored manifests covered by the production notice inventory.
+            for manifest in (generate.ROOT / 'falcon/vendor').glob('*/Cargo.toml'):
+                write(manifest.relative_to(generate.ROOT), manifest.read_text(encoding='utf-8'))
             write(
                 'falcon/Cargo.lock',
                 '[[package]]\nname="fixture-lib"\nversion="1.0.0"\n[[package]]\nname="slint"\nversion="1.17.0"\n',

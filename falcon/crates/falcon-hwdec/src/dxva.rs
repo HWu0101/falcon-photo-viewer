@@ -52,7 +52,7 @@ use crate::hevc::{ParameterSets, ScalingLists};
 /// that is the half of the union whose layout is defined rather than compiler-dependent.
 #[repr(C, packed(1))]
 #[derive(Clone, Copy)]
-#[allow(non_snake_case)]
+#[expect(non_snake_case, reason = "the fields carry the DXVA specification's C names, so the layout reads against the header")]
 pub struct DxvaPicParamsHevc {
     pub PicWidthInMinCbsY: u16,
     pub PicHeightInMinCbsY: u16,
@@ -107,7 +107,7 @@ impl Default for DxvaPicParamsHevc {
 /// `DXVA_Qmatrix_HEVC` (SDK `um/dxva.h`, 1000 bytes, packed to 1).
 #[repr(C, packed(1))]
 #[derive(Clone, Copy)]
-#[allow(non_snake_case)]
+#[expect(non_snake_case, reason = "the fields carry the DXVA specification's C names, so the layout reads against the header")]
 pub struct DxvaQmatrixHevc {
     pub ucScalingLists0: [[u8; 16]; 6],
     pub ucScalingLists1: [[u8; 64]; 6],
@@ -126,7 +126,7 @@ impl Default for DxvaQmatrixHevc {
 /// `DXVA_Slice_HEVC_Short` (SDK `um/dxva.h`, **10** bytes, packed to 1).
 #[repr(C, packed(1))]
 #[derive(Clone, Copy, Default)]
-#[allow(non_snake_case)]
+#[expect(non_snake_case, reason = "the fields carry the DXVA specification's C names, so the layout reads against the header")]
 pub struct DxvaSliceHevcShort {
     /// Byte offset of the slice's START CODE within the bitstream buffer.
     pub BSNALunitDataLocation: u32,
@@ -222,7 +222,6 @@ mod qpolicy {
     /// Without the `falsifiers` feature the two wrong policies are never CONSTRUCTED — the session
     /// still matches on them, but nothing can hand one in. That is the gate working, not dead
     /// code, so the shipping build is told to expect it.
-    #[cfg_attr(not(feature = "falsifiers"), allow(dead_code))]
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     pub enum QmatrixPolicy {
         /// The scaling lists the file declares — PPS's if present, else the SPS's, which are the
@@ -231,9 +230,11 @@ mod qpolicy {
         FromParameterSets,
         /// FALSIFIER ONLY: send an all-zero `DXVA_Qmatrix_HEVC`. The buffer is present and the
         /// matrices are wrong.
+        #[cfg_attr(not(any(feature = "falsifiers", test)), expect(dead_code, reason = "constructed only by the falsifiers and the tests: the shipping build matches on it but nothing can hand one in"))]
         Zeroed,
         /// FALSIFIER ONLY: do not send the quantisation-matrix buffer at all, and let the driver
         /// decide what the matrices are.
+        #[cfg_attr(not(any(feature = "falsifiers", test)), expect(dead_code, reason = "constructed only by the falsifiers and the tests: the shipping build matches on it but nothing can hand one in"))]
         Omitted,
     }
 }
@@ -297,7 +298,7 @@ pub fn fill_qmatrix(sl: &ScalingLists) -> DxvaQmatrixHevc {
 // Zero-then-assign, not a 60-field struct literal: it mirrors the reference's
 // `memset(pp, 0, sizeof(*pp))` followed by named writes, and it means a field this function forgets
 // is DEFINITELY zero rather than accidentally whatever the previous picture left there.
-#[allow(clippy::field_reassign_with_default)]
+#[expect(clippy::field_reassign_with_default, reason = "zero-then-assign mirrors the reference's memset and named writes, so a forgotten field is zero")]
 pub fn fill_pic_params(
     ps: &ParameterSets,
     surface_index: u8,
@@ -425,6 +426,12 @@ pub fn build_bitstream(
     const START_CODE: [u8; 3] = [0, 0, 1];
     let mut buf: Vec<u8> = Vec::new();
     let mut slices = Vec::new();
+    let total = nals.iter().filter(|n| n.is_vcl()).try_fold(0usize, |len, n| {
+        len.checked_add(START_CODE.len())?.checked_add(n.len)
+    })?;
+    if total > capacity { return None; }
+    buf.try_reserve_exact(total.checked_add(BITSTREAM_ALIGN)?.min(capacity)).ok()?;
+    slices.try_reserve_exact(nals.len()).ok()?;
     for n in nals.iter().filter(|n| n.is_vcl()) {
         let position = buf.len();
         let size = START_CODE.len() + n.len;

@@ -625,7 +625,7 @@ fn raw_export_completion_and_panic_show_the_captured_folder_after_a_switch() {
     );
     let captured = a.0.display().to_string();
     let current = b.0.display().to_string();
-    let event = crate::tick::op_result_notification(
+    let event = crate::operation_notices::op_result_notification(
         (
             message,
             support::OpSeverity::from_err(failed),
@@ -647,7 +647,7 @@ fn raw_export_completion_and_panic_show_the_captured_folder_after_a_switch() {
         kind: 2,
         origin: Some(captured.clone()),
     });
-    let panic_event = crate::tick::op_result_notification(
+    let panic_event = crate::operation_notices::op_result_notification(
         slot.lock().unwrap().take().unwrap(),
         &current,
         false,
@@ -814,5 +814,5 @@ fn public_release_export_directory_is_lowercase_and_old_web_is_preserved() {
     assert_eq!(support::web_collision_scan(&f.0,&shots,&marks,1,None,WebFormat::Png,RawExportPolicy::Skip),(1,1));
     let folders:Vec<_>=std::fs::read_dir(&f.0).unwrap().map(|e|e.unwrap().file_name()).collect();
     assert!(folders.iter().any(|n|n=="export"),"actual folder spelling is lowercase, even on a case-insensitive volume");
-    assert_eq!(crate::tick::result_reveal_path(2,&f.0.display().to_string()),f.0.join("export").display().to_string());
+    assert_eq!(crate::operation_notices::result_reveal_path(2,&f.0.display().to_string()),f.0.join("export").display().to_string());
 }

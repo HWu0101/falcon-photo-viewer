@@ -219,7 +219,13 @@ pub(crate) fn terminate_was_requested() -> bool {
     TERMINATE_REQUESTED.load(Ordering::SeqCst)
 }
 
+/// Dock or Apple-event ordinary Quit observes the same Library save wait as the menu.
+pub(crate) fn register_library_close_wait(wait: impl Fn() -> bool + 'static) {
+    LIBRARY_CLOSE_WAIT.with(|slot| slot.replace(Some(Box::new(wait))));
+}
+
 thread_local! {
+    static LIBRARY_CLOSE_WAIT: RefCell<Option<Box<dyn Fn() -> bool>>> = const { RefCell::new(None) };
     /// 1.0.16: the save sequence `main()` registered before the loop. Main-thread storage, because
     /// it holds Slint and `Rc` handles (not `Send`), and owned, so no borrow of `main()`'s locals is
     /// stretched. Taken out (the borrow ends) before it runs; whichever exit takes it runs it.
@@ -312,6 +318,10 @@ extern "C" fn should_terminate(_this: &AnyObject, _cmd: Sel, _app: &NSApplicatio
     let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let event = current_quit_event();
         let request = support::classify_quit_request(event.event, event.reason);
+        if matches!(request, QuitRequest::Ordinary)
+            && LIBRARY_CLOSE_WAIT.with(|slot| slot.borrow().as_ref().is_some_and(|wait| wait())) {
+            return TerminateReply::Cancel;
+        }
         // The first request of either kind raises the cancels; `swap` makes it the only one.
         let first_arrival = !TERMINATE_REQUESTED.swap(true, Ordering::SeqCst);
         let mut raise_cancels = || {

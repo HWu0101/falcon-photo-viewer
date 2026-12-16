@@ -10,22 +10,39 @@ export component AboutCard inherits SolidPanel {
     callback close-requested();
     callback link-requested(int);
     out property <length> preferred-card-height: about-box.preferred-height;
+    // THE APP ICON, REDUCED BY ITS AREA (the owner's pick, 17 November 2026): the 256 px picture already reduced to
+    // the icon's real size (72 px x the display scale) by area coverage, every pixel of the picture counted by its
+    // share (`falcon_ui::sync_about_icon`, called by the app whenever the scale changes), drawn one of its pixels on
+    // one screen pixel. The drawing engine's own shrink of the 256 px picture (1.8 to 3.6 times) reads 2 x 2 of its
+    // pixels per screen pixel, so the icon's thin edges came out rough.
+    in property <image> icon;
     TouchArea {} // card background must not dismiss the outside-click scrim
     about-box := VerticalLayout {
         padding: 20px; spacing: Theme.space-4;
         HorizontalLayout {
             height: max(76px, about-identity.preferred-height); spacing: Theme.space-4;
-            about-icon := Image { width: 72px; height: 72px; source: @image-url("../assets/icons/app-256.png"); image-fit: contain; }
+            // The icon's 72 px place in the row. The picture is moved to the nearest whole screen pixel: the row
+            // centres it, which is half a screen pixel off at 125 % and 175 %, and a picture drawn one pixel on one
+            // pixel would be smeared there.
+            about-icon-place := Rectangle {
+                width: 72px; height: 72px;
+                property <float> sc: Theme.device-scale;
+                about-icon := Image {
+                    x: Math.round(parent.absolute-position.x / 1px * parent.sc) / parent.sc * 1px - parent.absolute-position.x;
+                    y: Math.round(parent.absolute-position.y / 1px * parent.sc) / parent.sc * 1px - parent.absolute-position.y;
+                    width: 72px; height: 72px; source: root.icon; image-fit: contain;
+                }
+            }
             about-identity := VerticalLayout {
                 alignment: center; spacing: Theme.space-1; horizontal-stretch: 1;
                 about-title := Text { text: @tr("falcon" => "Falcon Photo Viewer"); color: Theme.text; font-size: Theme.display-md; font-weight: 600; wrap: word-wrap; }
-                about-version := Text { text: root.version; color: Theme.text-mute; font-size: Theme.font-md; wrap: word-wrap; }
+                about-version := Text { text: root.version; color: root.glass ? Theme.text : Theme.text-mute; /* A8 (S1): the text white on its glass */ font-size: Theme.font-md; wrap: word-wrap; }
                 about-credit := Text { text: @tr("falcon" => "Designed by Hancheng Wu"); color: Theme.text; font-size: Theme.font-body; wrap: word-wrap; }
             }
-            about-x := IconBtn {
+            about-x := IconBtn { on-glass: root.glass; // A8 (S1)
                 width: Theme.hit-primary; height: Theme.hit-primary;
                 clicked => { root.close-requested(); }
-                CloseGlyph { x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2; width: 16px; height: 16px; }
+                CloseGlyph { x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2; width: 16px; height: 16px; tint: root.glass ? Theme.icon-glass : Theme.icon; }
             }
         }
         Flickable {
@@ -35,10 +52,10 @@ export component AboutCard inherits SolidPanel {
             body := VerticalLayout {
                 width: parent.width; spacing: 12px;
                 // 1.1.0-rc.1: first, above the contact rows, so the card still ends after LinkedIn.
-                about-releases := PillBtn { text: @tr("falcon" => "Check for updates"); clicked => { root.link-requested(3); } }
-                about-github := PillBtn { text: root.repository; clicked => { root.link-requested(0); } }
-                about-instagram := PillBtn { text: "Instagram · @hwuphoto"; clicked => { root.link-requested(1); } }
-                about-linkedin := PillBtn { text: "LinkedIn · Hancheng Wu"; clicked => { root.link-requested(2); } }
+                about-releases := PillBtn { glass: root.glass; text: @tr("falcon" => "Check for updates"); clicked => { root.link-requested(3); } }
+                about-github := PillBtn { glass: root.glass; text: root.repository; clicked => { root.link-requested(0); } }
+                about-instagram := PillBtn { glass: root.glass; text: "Instagram: @hwuphoto"; clicked => { root.link-requested(1); } }
+                about-linkedin := PillBtn { glass: root.glass; text: "LinkedIn: Hancheng Wu"; clicked => { root.link-requested(2); } }
                 if root.error != "" : Text { text: root.error; color: Theme.warn; font-size: Theme.font-sm; wrap: word-wrap; }
             }
         }

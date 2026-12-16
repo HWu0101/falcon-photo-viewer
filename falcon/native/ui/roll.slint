@@ -1,0 +1,735 @@
+// THE LIBRARY'S ROLL IN THE WINDOW (PLAN-B3 D1, D5, D6; step 6, first part; 17 November 2026).
+//
+// Mounted by the window only while the view is Library
+// (`library-mounted`, an `if`): otherwise no element, binding or handler of the Library exists. It lies over the
+// viewing row (the photo stage and the grid dock) and is drawn BEFORE the soft edge's band images, so with the new
+// glass the title bar's band blurs and shades the roll with no mechanism of its own; the part of the title bar's shade
+// below the bar (C2, drawn before the frame, not read from it) is drawn here, over the tiles.
+//
+// Twelve things, bottom to top:
+// - the ground: the stage's own colour over the viewing row (the roll's image is clear between its tiles);
+// - the roll's image: ONE picture drawn by the roll's GPU pass (`falcon_gpu::roll`, called from `roll_view.rs`) for
+//   exactly this element's device pixels. It reaches `reach-top` above the viewing row: with the new glass and the
+//   soft edge that is the title bar's height (the tiles pass under the bar); with legacy blur it is 0, so the roll
+//   starts under the title bar's lower edge;
+// - A FOLDER IT CANNOT READ (`gone`; the owner, 3 December 2026, message 786: "just put the words there plus an icon:
+//   a folder with an x in it"): while the roll's own folder cannot be read (`unreadable`: a deleted folder reached by
+//   Back or Forward, or its drive away), the front page's "No photos" outline folder with an x in it
+//   (`FolderBlockGlyph`'s `crossed`) and under it the photo view's words for such a folder, "Couldn't read this
+//   folder", centred in the empty roll, in the new glass and legacy blur alike. Not there for a folder with no photos;
+//   gone when the walk can list the folder again (its drive returns);
+// - the hovered tile (`hoverlayer`, B3, 18 November 2026; the owner, 3 November: "The hovered tile shows the full info
+//   on the photo, as the normal grid does"): while the window's `roll-hover-on` is true, over the cell Rust found under
+//   the pointer (`hover-x` to `hover-h`, window logical px on the pass's own device pixels, made the stage's own here):
+//   the grid's hover frame (`Theme.border-lift` at `Theme.border-lift-w`, inside the cell's edge, corner 4), the grid's
+//   lift (`Theme.shadow-lift`, blur 9, 2 px down) drawn ROUND the cell only (`SlotShade`, so none of it falls on the
+//   picture, which is the pass's), the format badge 4 px in from the top left and
+//   the name badge 4 px in from the bottom right (the full name while its badge is no wider than the cell less 8 px,
+//   else the grid's shortened name). It comes at once and fades out as `GridThumb`'s hover does, and goes from tile to
+//   tile at once. On the roll's CURRENT photo (`hover-current`) the white frame is not drawn, at once, so the pass's
+//   blue line stays the keyboard's cue under the pointer, as `GridThumb`'s frame is not drawn on its current tile
+//   ("identity states suppress it"); the lift and the two badges stay. THE CORNER BADGES (stage 5, `roll_marks.rs`):
+//   `GridThumb`'s flag and reject badges and its rating chip, as `GridThumb` draws them on a hovered tile (its `hot`
+//   is the overlay's `hover-shown`): each badge shows while the tile is hovered or for its own mark, the reject badge
+//   in the corner slot and the flag badge one slot left while the reject badge shows, the rating chip left of
+//   whichever show; rest face `Theme.photo-badge` with a `Theme.border-strong` rim, set face `Theme.accent` /
+//   `Theme.danger`; with the new glass the badge under the pointer washes its rest face with `Theme.hover` (B4), with
+//   legacy blur no wash; the release fade as `GridThumb`'s. The roll's picture leaves this tile's own marks out while
+//   it is hovered (`Picture::draw`'s `hidden`), so these are the only badges on it; when the hover ends the picture
+//   draws them again at once and the overlay's set badges go when its fade ends (the same pixels at the same place).
+//   A click on a badge (press and release on the same badge of the same photo) marks that photo (`mark-badge`; Rust
+//   captures the tile at the press) and opens nothing. ON A CHOSEN TILE (stage 5, choosing: `hover-sel`, `GridThumb.sel-vis`) the white frame and the dark lift
+//   are left out, as `GridThumb` leaves them out on a selected tile; its rim and glow are the pass's. ON A REJECTED TILE
+//   (part C) the white frame is left out, as `GridThumb` leaves it out there; its soft red frame is the pass's. ON A CARD of Months or Years (`hover-card`; the cell is the card's picture) the same frame
+//   and lift with the card's corner (6 px in Months, 8 px in Years, from the cards' own `year`), and no badges: Rust
+//   hands a card empty words, and a badge with no words draws nothing; no frame on the card that holds the current
+//   photo, as on the current tile. It lies directly over the picture
+//   and under everything else here, cut at the picture's edges, and takes no input. The folder path stands on the tile
+//   at its bottom left in the file name's look where it fits and is wholly in view (`path-inside`, `hoverpath`);
+//   otherwise it is the app's tooltip under the tile, set by the window (`roll-tip`, main_window.slint);
+// - the slice headings (`RollHeading`, roll_heading.slint): one line over each slice in view, in the 28 px the layout
+//   leaves free there. Slint draws them over the picture, so they must stand on the picture's tiles to the real pixel
+//   at every position: Rust places them in the SAME call that hands the picture over (`roll_headings::place`, from
+//   `RollView::render`), from the picture's own top with the picture's own rounding, as whole REAL pixels counted
+//   from the picture's top-left (`heads` holds the words and the places across; `head-tops` the places down, the
+//   only part that changes while the roll moves). They are NOT in the scroller's band: that moves in parts of a
+//   pixel the picture does not. Their layer has the picture's place and size and cuts at its edges. It stands ABOVE the
+//   scroller and the pointer layer (which draw nothing, so what is drawn is in the same order as before) so that a
+//   heading's hint can take the pointer: a click on it expands or combines its group (`head-toggle`, Rust's
+//   `roll_groups`), the pointer on it shows its folders in the app's tooltip (`head-tip`, the window's). Nothing else
+//   in the layer takes the pointer: the wheel, Ctrl + wheel and a click go on to the pointer layer under it;
+// - the floating heading (`FloatHeading`, roll_heading.slint): in the headings' layer, over them. While the heading of
+//   the slice at the roll's upper edge is scrolled out, a small label 8 px under that edge, 2 px right of the tiles' left edge,
+//   says which slice it is. Rust decides and places it in the same call as the headings (`float-head`: its words and its
+//   place in whole real pixels of the picture; `float-on`: whether it shows). It has no pointer area of its own: the
+//   pointer layer takes a press in its box as ITS press (`in-float`; 30 November 2026, the owner: "Clicking on the
+//   floating glass folder name in library when scrolled down should return to the top of that folder"): a click on it
+//   brings its slice's own heading back to the roll's top (`float-click`), and no tile under it hears the press; the
+//   pointer over it shows the hover wash (`hovered`) and the tile under it no hover. The roll's layer keeps the pointer
+//   all the while, so when the label goes the tile under a still pointer shows its hover at once. WITH THE NEW GLASS it is glass
+//   (LGLASS, 25 November 2026; the glass registry's `library-heading`): its picture (`glasshead`) lies just under it in
+//   this layer, and the window's frame work lets its new place reach the glass in the frame Rust writes it
+//   (`window_render::before_drawing`);
+// - the cards' label rows (`CardLabel`, roll_heading.slint): in the headings' layer, under the floating heading. In
+//   Months and Years one under each card in view (`cards`, from the same call as the headings: each card's picture in
+//   app px of the picture, its edges whole real pixels), its top 6 px (Months) or 7 px (Years) under the card's
+//   picture, moved to the nearest whole real pixel, so the words ride the roll with the picture. No pointer;
+// - the title bar's shade below the bar (`c2shade`; LGLASS, 25 November 2026, the owner's "A"): in the headings' layer,
+//   over the cards' label rows and under the floating heading, the soft edge's C2 overlay (the window's `edge-c2-canvas`
+//   in its slot `edge-c2`), as the photo view shows it over the photo: over bright pictures the title bar's soft edge
+//   reaches 103 px, and from the bar's lower edge down that part is this overlay. Only while the stage is under the bars
+//   (`c2-on`); with the chrome's fade, and only while the roll is scrolled from its top (`c2-fade`: the window's
+//   `roll-edge`, LB7 C, as the title bar's band);
+// - the scroller: ONE `Flickable` with nothing in it. Its viewport is a BAND of fixed height, not the roll: a roll of
+//   300,000 photos is up to 17.8 million px tall, and a `Flickable`'s position is single precision, where slow wheel
+//   and touchpad motion stops from about 8 million px. Rust owns the roll's position as an `f64` (the band's base
+//   plus `band-y`) and moves the base when `band-y` nears an end of the band; the wheel's animation goes on from the
+//   moved value, so the motion is kept. Wheel only (`interactive: false`), as the grid dock's;
+// - the pointer layer (`rollpointer`, at its place below): the click on a tile, Ctrl and Shift clicks for choosing
+//   tiles, Ctrl + wheel for the tile's size, and the floating heading's click (a left press in its box arms it, its
+//   release in the box says `float-click`; any press there, and the drag it starts, reaches no tile);
+// - the bottom bar (`LibraryBottomBar`, library_bar.slint): centred in the roll's width, its lower edge 18 px above
+//   the roll's, which is the window's. Its place is moved to the nearest whole real pixel (`Theme.on-px`, in window
+//   coordinates), so its edges are sharp in a window of odd width; its size is the drawn one. The roll keeps room
+//   after its last row for it (`END_PAD`, roll_view.rs), whether the bar is shown or hidden. Its size switch shows and
+//   sets `tile-w`. IN THE FULL VIEW (`full-view`; the owner, 18 November 2026: "yes to both") the bar is hidden and a
+//   MOVEMENT of the pointer over the roll or over the bar shows it; it hides again when the wait (`bar-wait`, the
+//   setting "Keep corner controls visible for N seconds") has passed since the last movement, except while the pointer
+//   is on the bar or presses one of its controls (the wait starts when it leaves the bar). Only a movement counts: the
+//   pointer's place is kept (`ptr-x`, `ptr-y`, in this element) and a wheel step, a key or a press where the pointer
+//   already was do not show it. Entering the full view hides it, leaving it shows it at once. Showing and hiding fade
+//   as the photo view's revealed controls (`chip-reveal`: `Theme.anim-med`, ease-out), at once with "Interface
+//   motion" off (`motion`). A hidden bar, and one fading out, takes no pointer (its `live`); one fading in does. In
+//   the window none of it is active (`bar-live` is true). WITH THE NEW GLASS the bar is glass (LGLASS; the owner's
+//   pick of 15 November 2026, glass "as the corner pills", held at the info panel's look under the pointer since
+//   LGLASS2; `library-bar`): its picture (`glassbar`) lies just under it in the bar's area, carrying the bar's fade.
+// - THE UPPER BAR (`levelsbar` in `levelsarea`; 30 November 2026, the owner's LB51, 14 November: 'for narrow screens
+//   "Version 3 (a small bar of their own, above)"', and LB52: the levels beside the rest while they fit, above it when
+//   they do not): in Timeline, while the bar in one row at the level asked for (`LibraryBottomBar.timeline-row-w`: 686 px
+//   at 100 % with Days and All photos, 558 px with Months and Years, whose size switch is hidden) is wider than the
+//   roll (`levels-above`), the bar leaves the levels out (`levels-apart`) and the same component
+//   with the levels alone (`levels-only`) stands centred on whole real pixels, its lower edge 8 px above the bar's
+//   top. At once, as the window's width changes (no animation: the bar has none for a change of its contents).
+//   Hidden (its levels not mounted) while the levels stand in the bar. It fades, takes the pointer and keeps the bar
+//   up in the full view as the bar does (`on-bar`, `levelsarea`); the tile under it shows no hover (`hover-on`). Its
+//   glass is the bar's, as a row of its own in the registry (`library-levels`, its picture `glasslevels`), painted
+//   after the bar's. The window tells Rust (`roll-levels-above`): the roll keeps 54 px more room after its last row
+//   while it shows (`roll_view::end_pad`). No hole in the window's resize zone is needed for it, as for the bar: both
+//   stand centred, clear of the zone's 8 px at the sides (the window is at least 560 px wide, the upper bar 355).
+// - the note and the reading line (`datenote`, `dateline`; `DatesNote` and `ReadingLine`, library_bar.slint): over
+//   the roll, centred across on the bar. The note "Putting the dates in order…" while `putting-dates`, its lower edge
+//   8 px above the bar's top (the upper bar's while it shows: `bars-top`); the reading line while `date-progress-on`,
+//   its lower edge 6 px above that top; with
+//   both due the note stands above the line, 6 px between them (the main session's choice, shown to the owner). Each
+//   place is moved to the nearest whole real pixel (`Theme.on-px`, in window coordinates), as the bar's. Both take no
+//   pointer (a click goes to the roll), and while either shows the tile under it shows no hover, as under the floating
+//   heading (`hover-on`). IN THE FULL VIEW both follow the bar: their opacity is their own times the bar's (`bar-eff`), so they hide
+//   with it and come back with it. WITH THE NEW GLASS each is glass (LGLASS; `library-line`, `library-note`): their
+//   pictures (`glassline`, `glassdates`) stand before the bar's area, so neither reads the bar's glass or its shadow.
+// Each of the five surfaces reports its rectangle to the glass registry from a spot inside it (`GlassSpot`) and shows
+// today's solid look with legacy blur and in any frame its glass is not drawn (`glass` from the spot's `fits`).
+// The scroll bar is the scroll bars' one look (`MiniVBar`), fed the position as a fraction of the `f64` range. It is
+// 8 px wide and stands 4 px in from the roll's right edge (its centre line 8 px in), in the window and in the full view
+// alike (the owner, 27 November 2026: "no you do not need to keep that much spacing for the resizing edge - if your
+// theory is true why windows explorer does not keep a huge spacing? at least the center of the scroll bar can sit on
+// the edge of the 8px"), half in the window's resize zone (its outer 8 px, `resize-border-width` in main_window.slint).
+// With Settings, DEVELOPER, "Library scroll bar at the window's edge" (`bar-on-edge`) it stands on the edge, 0 px in,
+// wholly in the zone. The zone has a hole where the bar is (`roll_bar_hole.rs`): a press on the bar's pixels takes the
+// bar, the pixels right of it still resize the window (with the bar on the edge, the outermost 2 px of it). The layout
+// keeps the bar's inset and width clear of tiles at that edge (`BAR_INSET`, `BAR_INSET_EDGE` and `BAR_W`,
+// roll_layout.rs, which mirror these numbers), so it never lies over a tile.
+import { Theme, Gesture } from "theme.slint";
+import { GlassSpot, GlassPicture, BackdropGlass } from "panels.slint";
+import { GlassIds, GlassSlot } from "structs.slint";
+import { MiniVBar } from "widgets.slint";
+import { LibraryBottomBar, DatesNote, ReadingLine } from "library_bar.slint";
+import { TileBadge, SlotShade } from "filmstrip.slint";
+import { Chip, ChipRole } from "widgets.slint";
+import { FlagGlyph, ArchiveGlyph, FolderBlockGlyph } from "glyphs.slint";
+import { RollHeading, RollHead, FloatHeading, RollFloat, CardLabel, RollCard } from "roll_heading.slint";
+export { RollHead, RollFloat, RollCard }
+
+export component RollStage inherits Rectangle {
+    in property <image> picture;
+    // The roll's own folder could not be read (the window's `roll-unreadable`, roll_view.rs `root_unreadable`): the
+    // folder with an x and "Couldn't read this folder" stand in the empty roll (`gonefolder`, `gonewords`).
+    in property <bool> unreadable: false;
+    in property <length> reach-top;
+    in property <bool> soft;            // on the soft edge: the scroll bar's light look, as the grid dock's bar
+    in property <bool> glass: Theme.new-glass; // the new glass (false: legacy blur; it follows the look): the five surfaces' glass and the bar's controls' look
+    in property <length> band-h;        // the band's height (the roll's whole height while that is shorter)
+    in-out property <length> band-y;    // the scroller's place in the band (negative when scrolled); Rust re-bases it
+    in property <float> bar-frac;       // the roll's position, 0 at its start to 1 at its end
+    in property <float> bar-vis;        // the part of the roll in view (1: all of it, no bar)
+    in property <bool> bar-on-edge: false; // Settings, DEVELOPER, "Library scroll bar at the window's edge": the bar 0 px in
+    callback seek(float);               // the bar asks for a position, 0 to 1
+    in property <[RollHead]> heads;     // the headings of the slices in the picture: words, and x and width in real pixels
+    callback head-toggle(int);          // a click on the hint of heading `i` of `heads`: its group expands or combines
+    callback head-tip(string, length, length); // the hint's tooltip: its words ("" when the pointer leaves) and place in the window
+    property <bool> head-tip-on: false;
+    // The list of headings was replaced (another set of headings in view: a scroll, a group expanded or combined): a
+    // hint the pointer was on is gone without a hover change, so its tooltip goes with it. New words for the same
+    // headings update their rows in place (roll_headings.rs) and never come here.
+    changed heads => { if (root.head-tip-on) { root.head-tip-on = false; root.head-tip("", 0px, 0px); } }
+
+    in property <[int]> head-tops;      // their tops, in real pixels from the picture's top (one for each of `heads`)
+    in property <RollFloat> float-head; // the floating heading: its words, and its place in real pixels of the picture
+    in property <bool> float-on;        // whether it shows (it fades)
+    callback float-click();             // a click on the floating heading: its slice's heading back at the roll's top
+    // THE UP BUTTON (the bar's first control; library_bar.slint, `UpButton`): whether it can act (the window's
+    // `roll-up-ready`, which Rust sets each frame), and its click, the floating heading's click from the bar (Rust).
+    in property <bool> up-ready: false;
+    callback up-click();
+    // LGLASS: the title bar's shade below the bar (the window's `edge-c2-canvas` and `edge-c2`), whether it is drawn over
+    // the roll (the window's `stage-under && edge-c2.on`), and its fade (the window's `chrome-eff` times its `roll-edge`:
+    // only while the roll is scrolled from its top, LB7 C).
+    in property <image> c2-canvas;
+    in property <GlassSlot> c2-slot;
+    in property <bool> c2-on: false;
+    in property <float> c2-fade: 1;
+    in property <[RollCard]> cards;     // the cards in view in Months and Years: their pictures' places and their words
+    in-out property <length> tile-w: 190px; // the size switch's value (the window's `roll-tile-w`)
+    callback size-wheel(length, length, length, length); // Wheel deltas and pointer position in the roll
+    // A Mac trackpad pinch asks where Ctrl with the wheel would land (`inspection::pinch`): Rust sends one still wheel
+    // event at the pointer with this on, and the pointer layer answers it through `size-wheel` with no step.
+    in property <bool> pinch-probe: false;
+    // THE TIMELINE (the window's `roll-timeline`, `roll-timeline-level`, `roll-levels-ready` and their two picks; the
+    // note's and the reading line's facts): Rust sets them, the bar and the two labels show them.
+    in property <bool> timeline: false;
+    in property <int> level: 0;
+    in property <int> levels-ready: 2;
+    callback pick-timeline(bool);
+    callback pick-level(int);
+    in property <bool> putting-dates: false;
+    in property <bool> date-progress-on: false;
+    in property <string> date-progress-text;
+    in property <string> date-cloud-text;
+    // THE FULL VIEW's bar (the list at the top): the window's `library-mounted && immersive`, the wait and "Interface
+    // motion" (which the floating heading's fade follows too).
+    in property <bool> full-view: false;
+    in property <duration> bar-wait: 3s;
+    in property <bool> motion: true;
+    property <bool> bar-up: false;          // in the full view: a movement has called the bar up
+    property <bool> bar-live: !root.full-view || root.bar-up; // shown, or fading in: the bar takes the pointer
+    property <float> bar-k: root.bar-live ? 1.0 : 0.0;
+    animate bar-k { duration: Theme.anim-med; easing: ease-out; }
+    property <float> bar-eff: root.motion ? root.bar-k : (root.bar-live ? 1.0 : 0.0);
+    // The pointer's last place in WINDOW coordinates (entering the full view moves this element, not the pointer), from
+    // the pointer layer and from the bar's own area.
+    property <length> ptr-x: -100000px;
+    property <length> ptr-y: -100000px;
+    // The pointer on the bar (either bar, while the levels stand above): its area has it (also while one of its
+    // controls is pressed: the press keeps the area's hover), or the movement that called the bar up came to the bar's
+    // place while the bar was hidden.
+    property <bool> on-bar: root.bar-live && (bararea.has-hover || levelsarea.has-hover || (rollpointer.has-hover
+        && ((root.ptr-x >= bararea.absolute-position.x && root.ptr-x < bararea.absolute-position.x + bararea.width
+            && root.ptr-y >= bararea.absolute-position.y && root.ptr-y < bararea.absolute-position.y + bararea.height)
+        || (root.levels-above && root.ptr-x >= levelsarea.absolute-position.x && root.ptr-x < levelsarea.absolute-position.x + levelsarea.width
+            && root.ptr-y >= levelsarea.absolute-position.y && root.ptr-y < levelsarea.absolute-position.y + levelsarea.height))));
+    // IN A NARROW WINDOW (the list at the top, "THE UPPER BAR"): in Timeline, while the bar in one row at the level asked
+    // for would be wider than the roll, the levels stand in a bar of their own above it. `bars-top` is where the
+    // note and the reading line stand on: the upper bar's top while it shows, else the bar's. Both widths are whole real
+    // pixels: compared as such, so a sum's last float bit never puts the levels above while the row fits exactly.
+    out property <bool> levels-above: root.timeline
+        && Math.round(bottombar.timeline-row-w * Theme.device-scale / 1px) > Math.round(root.width * Theme.device-scale / 1px);
+    property <length> bars-top: root.levels-above ? levelsarea.y : bararea.y;
+    changed full-view => { root.bar-up = false; }
+    function pointer-at(x: length, y: length) {
+        if (x != root.ptr-x || y != root.ptr-y) {
+            root.ptr-x = x;
+            root.ptr-y = y;
+            if (root.full-view) {
+                root.bar-up = true;
+                if (bartimer.running) { bartimer.restart(); }
+            }
+        }
+    }
+    bartimer := Timer {
+        interval: root.bar-wait;
+        running: root.full-view && root.bar-up && !root.on-bar;
+        triggered => { root.bar-up = false; }
+    }
+    // The primary button over the roll: a press (true) or a release (false), its point in this element, and whether
+    // it was plain (neither Ctrl nor Shift held). Rust makes the click of the two (`roll_open.rs`).
+    callback tile-pointer(bool, length, length, bool);
+    // STAGE 5, MARKING (the list at the top, "THE CORNER BADGES"): the hovered tile's marks (the window's
+    // `roll-hover-flag`, `-reject`, `-rating`, set by Rust with the hover's other facts) and a click on a badge.
+    in property <bool> hover-flag;
+    in property <bool> hover-reject;
+    in property <int> hover-rating;
+    // A press on a corner badge (-1 the flag badge, -2 the reject badge: Rust captures the pressed tile), its release
+    // on the same badge of the same tile (1, 2), or a press that ended elsewhere or was cancelled (0).
+    callback mark-badge(int);
+    // STAGE 5, CHOOSING (`roll_choice.rs`): the hovered tile's photo is chosen (`hover-chosen`); Shift held, the
+    // window's origin preview (`sel-preview`), shown on the current tile; Ctrl held, the window's ghost
+    // (`sel-ctrl-preview`), shown on the hovered tile. `GridThumb.sel-vis` of the hovered tile, never on a card: the
+    // white hover frame and the dark lift are left out while it holds, as `GridThumb` leaves them out on a selected
+    // tile (its rim and glow are the roll's pass's). A release with Ctrl or Shift held is said by `tile-choose`.
+    in property <bool> hover-chosen;
+    in property <bool> shift-preview;
+    in property <bool> ctrl-preview;
+    callback tile-choose(length, length, bool, bool);
+    // STAGE 5, THE MENU ON A ROLL TILE (`roll_menu.rs`): a press of the secondary button, its point in this element (the
+    // window opens the photo menu there when a tile is under it, as a right press on a grid tile opens it).
+    callback tile-menu(length, length);
+    property <bool> hover-sel: !root.hover-card && (root.hover-chosen || (root.shift-preview && root.hover-current) || root.ctrl-preview);
+    // `GridThumb`'s `hot`, `flag-vis`, `reject-vis` and `slot-pitch`, for the hovered tile (never a card).
+    property <bool> badges-hot: root.hover-shown && !root.hover-card;
+    property <bool> flag-vis: !root.hover-card && (root.badges-hot || root.hover-flag);
+    property <bool> reject-vis: !root.hover-card && (root.badges-hot || root.hover-reject);
+    property <length> slot-pitch: 18px + 4px;
+    // The two badges' places across in the cell, and which one the pointer is on (0 none, 1 flag, 2 reject): the
+    // pointer layer's point made the cell's own (the cell's window place less this element's).
+    property <length> reject-x: root.hover-w - 18px - 4px;
+    property <length> flag-x: root.reject-vis ? root.reject-x - root.slot-pitch : root.reject-x;
+    property <length> badge-px: rollpointer.mouse-x - (root.hover-x - root.absolute-position.x);
+    property <length> badge-py: rollpointer.mouse-y - (root.hover-y - root.absolute-position.y);
+    property <int> badge-under: !(root.badges-hot && root.hover-on && root.badge-py >= 4px && root.badge-py < 22px) ? 0
+        : (root.badge-px >= root.reject-x && root.badge-px < root.reject-x + 18px) ? 2
+        : (root.badge-px >= root.flag-x && root.badge-px < root.flag-x + 18px) ? 1 : 0;
+    // The badge a press went down on (0: none); a release on the same badge is its click.
+    property <int> badge-armed: 0;
+    callback hover-changed(bool, length, length);
+    in property <bool> hover-enabled: true;
+    // The hovered tile's facts (the window's `roll-hover-*`): whether one is hovered, its cell in WINDOW logical px,
+    // and its words. Kept as they were when the hover ends, so the overlay fades out where it stood.
+    in property <bool> hover-shown;
+    in property <bool> hover-current;   // the hovered tile is the roll's current photo: no white frame on it
+    in property <bool> hover-card;      // the hovered cell is a card of Months or Years, not a tile
+    in property <length> hover-x;
+    in property <length> hover-y;
+    in property <length> hover-w;
+    in property <length> hover-h;
+    in property <string> hover-format;
+    in property <string> hover-name;
+    in property <string> hover-short-name;
+    // The hovered tile's folder path (the window's `roll-hover-path`; empty in the timeline and on a card).
+    in property <string> hover-path;
+    // The hovered cell's corner: a tile's 4 px, a Months card's 6 px, a Years card's 8 px (the card pictures' own
+    // corners; which level it is, the cards' own `year` says). Set while the overlay shows and kept while it fades out
+    // (Rust clears `hover-card` with `hover-shown`), so a card's frame fades out with the card's corner.
+    property <length> hover-corner: Theme.radius-xs;
+    function hover-kind() {
+        if (root.hover-shown) {
+            root.hover-corner = !root.hover-card ? Theme.radius-xs
+                : (root.cards.length > 0 && root.cards[0].year) ? Theme.radius-ctrl : Theme.radius-sm;
+        }
+    }
+    changed hover-shown => { root.hover-kind(); }
+    changed hover-card => { root.hover-kind(); }
+    changed cards => { root.hover-kind(); }
+    property <bool> pointer-is-mouse: false;
+    property <length> hover-pixel: 1phx;
+    changed hover-pixel => { root.hover-changed(root.hover-on, rollpointer.mouse-x, rollpointer.mouse-y); }
+    property <bool> hover-on: root.hover-enabled && rollpointer.has-hover && root.pointer-is-mouse
+        && !(root.bar-live && rollpointer.mouse-x >= bararea.x && rollpointer.mouse-x < bararea.x + bararea.width
+            && rollpointer.mouse-y >= bararea.y && rollpointer.mouse-y < bararea.y + bararea.height)
+        && !(root.bar-live && root.levels-above && rollpointer.mouse-x >= levelsarea.x && rollpointer.mouse-x < levelsarea.x + levelsarea.width
+            && rollpointer.mouse-y >= levelsarea.y && rollpointer.mouse-y < levelsarea.y + levelsarea.height)
+        && !(root.bar-vis < 1.0 && rollpointer.mouse-x >= root.width - 8px)
+        && !root.in-float
+        && !(root.bar-live && root.date-progress-on && rollpointer.mouse-x >= dateline.x && rollpointer.mouse-x < dateline.x + dateline.width
+            && rollpointer.mouse-y >= dateline.y && rollpointer.mouse-y < dateline.y + dateline.height)
+        && !(root.bar-live && datenote.visible && rollpointer.mouse-x >= datenote.x && rollpointer.mouse-x < datenote.x + datenote.width
+            && rollpointer.mouse-y >= datenote.y && rollpointer.mouse-y < datenote.y + datenote.height);
+    // The pointer in the floating heading's box while it shows (the pointer layer's coordinates; the heading stands in
+    // the headings' layer, `reach-top` higher), and a left press there not yet released (its click, `float-click`).
+    property <bool> in-float: root.float-on && rollpointer.mouse-x >= floathead.x && rollpointer.mouse-x < floathead.x + floathead.width
+        && rollpointer.mouse-y >= floathead.y - root.reach-top && rollpointer.mouse-y < floathead.y - root.reach-top + floathead.height;
+    property <bool> float-armed;
+    changed hover-on => { root.hover-changed(root.hover-on, rollpointer.mouse-x, rollpointer.mouse-y); }
+    // The roll moved: the hovered tile is found again, and the tooltip of a hint the pointer was on goes (the hint is
+    // no longer under it).
+    changed band-y => {
+        root.hover-changed(root.hover-on, rollpointer.mouse-x, rollpointer.mouse-y);
+        if (root.head-tip-on) { root.head-tip-on = false; root.head-tip("", 0px, 0px); }
+    }
+    changed absolute-position => { root.hover-changed(root.hover-on, rollpointer.mouse-x, rollpointer.mouse-y); }
+    // What Rust lays the roll out for and draws: the element's own size, and the picture's.
+    out property <length> view-w: self.width;
+    out property <length> view-h: self.height;
+    // THE PATH ON THE TILE (the owner, 1 December 2026: "the small tooltip when hovering over the image in library
+    // should appear on that photo when there are sufficient spacing, and only show below if there's not enough space
+    // to fit in"; then, of the look: "use the file name's look to keep consistent"): the path is drawn on the photo in
+    // the file-name badge's look (`hoverpath`) whenever its badge fits beside the drawn file-name badge with the corner
+    // badges' 4 px gap, each 4 px in from the cell's edges, inside the cell's width, AND the badge lies wholly in view
+    // (`path-in-view`); never cut. Otherwise the window shows it under the tile in the app's tooltip, as before
+    // (main_window.slint, `roll-tip`), held inside the window on a tile the window's lower edge cuts.
+    out property <bool> path-inside: root.hover-path != "" && root.path-in-view
+        && 4px + hoverpath.width + 4px + hovername.width + 4px <= root.hover-w;
+    // The path badge's rectangle in this element (`hoverpath`'s place in the cell, the cell's place made this element's)
+    // is wholly in view: above the roll's lower edge (a tile of the last row the window's edge cuts), and clear of the
+    // floating bar and of the upper bar while it shows (both drawn over the tiles).
+    property <length> path-l: root.hover-x - root.absolute-position.x + 4px;
+    property <length> path-b: root.hover-y - root.absolute-position.y + root.hover-h - 4px;
+    property <bool> path-in-view: root.path-b <= root.height
+        && !(root.bar-live && root.path-l < bararea.x + bararea.width && root.path-l + hoverpath.width > bararea.x
+            && root.path-b > bararea.y && root.path-b - hoverpath.height < bararea.y + bararea.height)
+        && !(root.bar-live && root.levels-above
+            && root.path-l < levelsarea.x + levelsarea.width && root.path-l + hoverpath.width > levelsarea.x
+            && root.path-b > levelsarea.y && root.path-b - hoverpath.height < levelsarea.y + levelsarea.height);
+    background: Theme.stage;
+    rollimage := Image {
+        x: 0; y: -root.reach-top;
+        width: parent.width; height: parent.height + root.reach-top;
+        source: root.picture;
+        image-fit: fill;
+        image-rendering: pixelated;
+    }
+    // A FOLDER IT CANNOT READ (the list at the top): the front page's "No photos" card's outline folder and words (its
+    // folder 64 x 40 at 30 %, in the icons' line; the words 22 px under it in `font-body` and `text-mute`, centred),
+    // the folder with its x, the words the photo view's. The two stand together centred across the roll and down the
+    // part of it a person sees above the bar's reach (`BAR_REACH`, roll_view.rs: 64 px, kept while the bar hides in the
+    // full view, so they never move), each on whole real pixels. No pointer: a click goes to the pointer layer.
+    if root.unreadable : gone := Rectangle {
+        x: 0; y: 0; width: root.width; height: root.height;
+        property <length> top: (root.height - 64px - (40px + 22px + gonewords.preferred-height)) / 2;
+        gonefolder := FolderBlockGlyph {
+            x: Theme.on-px(gone.absolute-position.x + (gone.width - 64px) / 2) - gone.absolute-position.x;
+            y: Theme.on-px(gone.absolute-position.y + gone.top) - gone.absolute-position.y;
+            width: 64px; height: 40px;
+            crossed: true;
+            opacity: 0.3;
+        }
+        gonewords := Text {
+            x: 0;
+            y: Theme.on-px(gone.absolute-position.y + gone.top + 40px + 22px) - gone.absolute-position.y;
+            width: gone.width;
+            text: @tr("falcon" => "Couldn't read this folder");
+            font-size: Theme.font-body; color: Theme.text-mute; horizontal-alignment: center;
+        }
+    }
+    // The hovered tile (the list at the top): in the picture's place, cut at its edges, no pointer.
+    hoverlayer := Rectangle {
+        x: 0; y: -root.reach-top;
+        width: parent.width; height: parent.height + root.reach-top;
+        clip: true;
+        hovercell := Rectangle {
+            x: root.hover-x - root.absolute-position.x;
+            y: root.hover-y - root.absolute-position.y + root.reach-top;
+            width: root.hover-w; height: root.hover-h;
+            hovershade := SlotShade {
+                width: 100%; height: 100%;
+                shade: root.hover-shown && !root.hover-sel ? Theme.shadow-lift : transparent; fade: root.hover-shown ? 0ms : Theme.anim;
+                radius: root.hover-corner;
+                // Round the cell only (the picture under the cell is the pass's, never shaded). IN THE NEW GLASS THE LIFT
+                // REACHES THE CELL'S ROUNDED CORNER (22 November 2026: the corner audit's finding 8, as on the grid's
+                // and the Review panel's tiles): one shadow drawn only outside the cell's rounded edge (`to-curve`),
+                // where the four bands, cut at the cell's box, left the corner between the box and the curve without
+                // any. A corner pixel the cell covers in part keeps the shadow in the part it does not cover (no
+                // `opaque-edge`: nothing draws the cell again over this shadow). With legacy blur: the four bands, as
+                // released.
+                to-curve: root.glass;
+            }
+            property <float> lift: root.hover-shown ? 1.0 : 0.0;
+            animate lift { duration: root.hover-shown ? 0ms : Theme.anim; easing: ease; }
+            hoverframe := Rectangle {
+                width: 100%; height: 100%;
+                border-radius: root.hover-corner;
+                border-width: Theme.border-lift-w;
+                border-color: Theme.border-lift;
+                opacity: root.hover-current || root.hover-sel || (root.hover-reject && !root.hover-card) ? 0 : hovercell.lift;
+            }
+            // A badge with no words (a card's) draws nothing, not an empty box.
+            hoverformat := TileBadge {
+                x: 4px; y: 4px;
+                text: root.hover-format;
+                opacity: self.text == "" ? 0 : hovercell.lift;
+            }
+            // Measures the full name's badge only (never drawn).
+            fullname := TileBadge { visible: false; text: root.hover-name; }
+            hovername := TileBadge {
+                x: parent.width - self.width - 4px; y: parent.height - self.height - 4px;
+                text: fullname.width <= parent.width - 8px ? root.hover-name : root.hover-short-name;
+                opacity: self.text == "" ? 0 : hovercell.lift;
+            }
+            // The path at the bottom left, the file name's twin (`path-inside` above); nothing drawn where it does not fit.
+            hoverpath := TileBadge {
+                x: 4px; y: parent.height - self.height - 4px;
+                text: root.hover-path;
+                opacity: root.path-inside ? hovercell.lift : 0;
+            }
+            // THE CORNER BADGES (the list at the top): `GridThumb`'s two badges and rating chip, its declaration order
+            // (the reject badge first, so a flag stepping into the corner covers its fade). Their input is the
+            // pointer layer's (`badge-under`); nothing here takes the pointer. Gone when the overlay's fade ends.
+            hreject := Rectangle {
+                x: root.reject-x; y: 4px;
+                width: 18px; height: 18px; border-radius: Theme.radius-xs;
+                opacity: hovercell.lift > 0 ? (root.reject-vis ? 1.0 : 0.0) : 0.0;
+                animate opacity { duration: root.badges-hot ? 0ms : Theme.anim; easing: ease; }
+                background: root.hover-reject ? Theme.danger : Theme.photo-badge; // GL25
+                border-width: 1px; border-color: root.hover-reject ? Theme.danger : Theme.border-strong;
+                if root.glass : Rectangle {
+                    x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px;
+                    border-radius: Theme.radius-xs - 1px;
+                    background: root.badge-under == 2 && !root.hover-reject ? Theme.hover : Theme.hover.with-alpha(0);
+                    animate background { duration: Theme.anim; easing: ease; }
+                }
+                ArchiveGlyph { tint: root.hover-reject ? Theme.text : Theme.icon; /* IC13 */ width: 14px; height: 14px;
+                               x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+            }
+            hflag := Rectangle {
+                x: root.flag-x; y: 4px;
+                width: 18px; height: 18px; border-radius: Theme.radius-xs;
+                opacity: hovercell.lift > 0 ? (root.flag-vis ? 1.0 : 0.0) : 0.0;
+                animate opacity { duration: root.badges-hot ? 0ms : Theme.anim; easing: ease; }
+                background: root.hover-flag ? Theme.accent : Theme.photo-badge; // GL25
+                border-width: 1px; border-color: root.hover-flag ? Theme.accent : Theme.border-strong;
+                if root.glass : Rectangle {
+                    x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px;
+                    border-radius: Theme.radius-xs - 1px;
+                    background: root.badge-under == 1 && !root.hover-flag ? Theme.hover : Theme.hover.with-alpha(0);
+                    animate background { duration: Theme.anim; easing: ease; }
+                }
+                FlagGlyph { tint: root.hover-flag ? Theme.text : Theme.icon; /* IC13 */ fill-tint: Theme.text; filled: root.hover-flag; width: 14px; height: 14px;
+                            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+            }
+            if root.hover-rating > 0 && !root.hover-card : hrate := Chip {
+                role: ChipRole.badge;
+                text: root.hover-rating;
+                x: parent.width - self.width - 4px
+                   - ((root.flag-vis ? 1 : 0) + (root.reject-vis ? 1 : 0)) * root.slot-pitch;
+                y: 4px;
+                opacity: hovercell.lift > 0 ? 1.0 : 0.0;
+            }
+        }
+    }
+    rollflick := Flickable {
+        interactive: false;
+        width: 100%; height: 100%;
+        viewport-width: self.width;
+        viewport-height: max(self.height, root.band-h);
+        viewport-y <=> root.band-y;
+        flicked => { Gesture.input(); } // protect hand-driven scrolling from speculative photo publication
+    }
+    // THE ROLL'S ONE POINTER LAYER: the whole roll, over its image and its scroller, under its scroll bar and its
+    // bottom bar. It takes the pointer's clicks, drags and hover. THE CLICK: each press and each release of the
+    // primary button is said with its point (`tile-pointer`); Rust finds the tile and opens its photo when both were
+    // on the same one (`roll_open.rs`). With Ctrl or Shift held the press or release is said as not plain and opens
+    // nothing; a release with either held is said first by `tile-choose` (choosing tiles, `roll_choice.rs`). A press
+    // that is taken away (cancel) is said as a press on nothing. Nothing is drawn for any of it; hover supplies the
+    // overlay's facts.
+    // THE WHEEL: with Ctrl held it is the tile's size (`size-wheel`; the window hands it
+    // to Rust, which changes `tile-w`), and it is taken here whatever it changes, so the roll never scrolls with Ctrl
+    // held, not even at a limit of the size. Without Ctrl it is not this layer's (rejected), so it goes on down to
+    // `rollflick` and scrolls the roll. The layer stands ABOVE the scroller for this: a `Flickable` takes every wheel
+    // step that can move it, Ctrl or not, before anything under it hears of it. A pinch's still probe (`pinch-probe`)
+    // that reaches this layer is taken as a Ctrl step of nothing: its point goes to the size door, which records it.
+    rollpointer := TouchArea {
+        width: 100%; height: 100%;
+        changed mouse-x => { root.pointer-at(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+        changed mouse-y => { root.pointer-at(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+        scroll-event(e) => {
+            if (root.pinch-probe) { root.size-wheel(0px, 0px, self.mouse-x, self.mouse-y); return EventResult.accept; }
+            if (e.modifiers.control) { root.size-wheel(e.delta-x, e.delta-y, self.mouse-x, self.mouse-y); }
+            e.modifiers.control ? EventResult.accept : EventResult.reject
+        }
+        pointer-event(e) => {
+            root.pointer-is-mouse = e.touch-finger-id == 0;
+            root.hover-changed(root.hover-on, self.mouse-x, self.mouse-y);
+            // The floating heading's own: a press in its box (any button), and everything until its left release. A
+            // left release in the box is its click; no tile hears any of it, so nothing is opened, chosen or dragged.
+            if (root.float-armed || (root.in-float && e.kind == PointerEventKind.down)) {
+                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                    root.float-armed = true;
+                } else if (e.kind == PointerEventKind.cancel || (e.button == PointerEventButton.left && e.kind == PointerEventKind.up)) {
+                    if (e.kind == PointerEventKind.up && root.float-armed && root.in-float) { root.float-click(); }
+                    root.float-armed = false;
+                }
+            }
+            else if (e.kind == PointerEventKind.cancel) {
+                if (root.badge-armed > 0) { root.mark-badge(0); }
+                root.badge-armed = 0; root.tile-pointer(true, 0, 0, false);
+            }
+            // A press on a corner badge is said to the click as a press on nothing (so its release opens nothing), and
+            // its release on the same badge marks (stage 5).
+            else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down && root.badge-under > 0) {
+                root.badge-armed = root.badge-under;
+                root.mark-badge(-root.badge-under);
+                root.tile-pointer(true, 0, 0, false);
+            }
+            else if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up && root.badge-armed > 0) {
+                // Rust marks only when the tile under the release is the pressed tile's photo (the grid's badge says
+                // `clicked` only for a press and a release on the same badge).
+                root.mark-badge(root.badge-under == root.badge-armed ? root.badge-armed : 0);
+                root.badge-armed = 0;
+                root.tile-pointer(false, self.mouse-x, self.mouse-y, !e.modifiers.control && !e.modifiers.shift);
+            }
+            else if (e.button == PointerEventButton.left && (e.kind == PointerEventKind.down || e.kind == PointerEventKind.up)) {
+                root.badge-armed = 0;
+                // Stage 5, choosing: a release with Ctrl or Shift held, said before the release itself.
+                if (e.kind == PointerEventKind.up && (e.modifiers.control || e.modifiers.shift)) {
+                    root.tile-choose(self.mouse-x, self.mouse-y, e.modifiers.control, e.modifiers.shift);
+                }
+                root.tile-pointer(e.kind == PointerEventKind.down, self.mouse-x, self.mouse-y, !e.modifiers.control && !e.modifiers.shift);
+            }
+            // Stage 5: a right press is the photo menu's (`GridThumb`'s right press; the click and the badges never hear it).
+            else if (e.button == PointerEventButton.right && e.kind == PointerEventKind.down) {
+                root.tile-menu(self.mouse-x, self.mouse-y);
+            }
+        }
+    }
+    headlayer := Rectangle {
+        x: 0; y: -root.reach-top;
+        width: parent.width; height: parent.height + root.reach-top;
+        clip: true;
+        for h[i] in root.heads : head := RollHeading {
+            x: h.x * 1phx; y: root.head-tops[i] * 1phx;
+            width: h.w * 1phx;
+            name: h.name; detail: h.detail; hint: h.hint; tip: h.tip; open: h.open; part: h.part;
+            glass: root.glass;
+            toggle => { root.head-toggle(i); }
+            tip-hover(on, x, y) => {
+                root.head-tip-on = on;
+                root.head-tip(on ? h.tip : "", x, y);
+            }
+        }
+        // The cards' label rows (Months and Years): under each card's picture, its top 6 px under it in Months and 7 px
+        // in Years, moved to the nearest whole real pixel (the card's edges are whole real pixels already).
+        for c in root.cards : cardlabel := CardLabel {
+            x: c.x; y: c.y + c.h + Math.round((c.year ? 7 : 6) * Theme.device-scale) * 1px / Theme.device-scale;
+            width: c.w;
+            name: c.name; detail: c.detail; year: c.year;
+        }
+        // THE TITLE BAR'S SHADE BELOW THE BAR (LGLASS, 25 November 2026; the owner's "A": "the same lower part over the
+        // Library's tiles, so the Library matches the photo view"): the soft edge's C2 overlay, over the tiles, the
+        // hovered tile, the slice headings and the cards' labels, and under the five surfaces and the scroll bar, as it
+        // lies "under every stage control" in the photo view. The slot's whole width (in the Library the roll is the
+        // window's width), 1:1 at the slot's place; the chrome's fade as its opacity; only while the stage is under the
+        // bars and the slot is on (`c2-on`: never with legacy blur, never in the full view).
+        if root.c2-on : c2shade := BackdropGlass {
+            source: root.c2-canvas; slot: root.c2-slot;
+            ox: headlayer.absolute-position.x; oy: headlayer.absolute-position.y;
+            opacity: root.c2-fade;
+        }
+        // LGLASS: the floating heading's glass (the corner pills', held at the info panel's look under the pointer, its own
+        // corner), just under it and outside its fading
+        // layer, carrying its fade as its own opacity; its place in the window is this layer's. It reads the roll with
+        // the shade above over it, as a surface on the photo view's stage reads the photo with it.
+        if root.glass : glasshead := GlassPicture {
+            id: GlassIds.library-heading;
+            ox: headlayer.absolute-position.x; oy: headlayer.absolute-position.y;
+            opacity: floathead.glass ? floathead.opacity : 0;
+        }
+        floathead := FloatHeading {
+            x: root.float-head.x * 1phx; y: root.float-head.y * 1phx;
+            max-w: root.float-head.w * 1phx;
+            name: root.float-head.name; detail: root.float-head.detail;
+            shown: root.float-on;
+            motion: root.motion;
+            hovered: rollpointer.has-hover && root.in-float && root.pointer-is-mouse;
+            // LGLASS: on its glass while its slot was planned for exactly this rectangle; otherwise today's solid panel.
+            glass: root.glass && headspot.fits;
+            headspot := GlassSpot { id: GlassIds.library-heading; shown: floathead.opacity > 0; width: 100%; height: 100%; }
+        }
+    }
+    if root.bar-vis < 1.0 : rollbar := MiniVBar {
+        property <length> whole: self.vp-h / max(0.000001, root.bar-vis);
+        x: parent.width - (root.bar-on-edge ? 8px : 12px); width: 8px; height: 100%;
+        vp-h: parent.height; content-h: self.whole; vp-y: -root.bar-frac * (self.whole - self.vp-h);
+        soft: root.soft;
+        seek(y) => { root.seek(clamp(-y / max(1px, self.whole - self.vp-h), 0.0, 1.0)); }
+    }
+    // LGLASS: the reading line's and the note's glass, each just under its surface (which stands after the bar's area)
+    // and before the bar's area, so neither reads the bar's glass or its shadow; each carries its surface's fade (its own
+    // times the bar's in the full view) as its own opacity, the note's only while the note is drawn at all.
+    if root.glass : glassline := GlassPicture {
+        id: GlassIds.library-line;
+        ox: root.absolute-position.x; oy: root.absolute-position.y;
+        opacity: dateline.glass ? dateline.opacity : 0;
+    }
+    if root.glass : glassdates := GlassPicture {
+        id: GlassIds.library-note;
+        ox: root.absolute-position.x; oy: root.absolute-position.y;
+        opacity: datenote.glass && datenote.visible ? datenote.opacity : 0;
+    }
+    // The bar's area: the bar's place, a `TouchArea` round it that sees the pointer's place and hover over the bar and
+    // its controls (a `TouchArea` reads the point before its children take the event) and takes nothing itself.
+    bararea := TouchArea {
+        x: Theme.on-px(root.absolute-position.x + (root.width - self.width) / 2) - root.absolute-position.x;
+        y: Theme.on-px(root.absolute-position.y + root.height - 18px - self.height) - root.absolute-position.y;
+        width: bottombar.width; height: bottombar.height;
+        enabled: root.bar-live;
+        changed mouse-x => { root.pointer-at(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+        changed mouse-y => { root.pointer-at(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+        // LGLASS: the bar's glass, just under the bar and outside its fade, carrying the bar's fade as its own opacity.
+        if root.glass : glassbar := GlassPicture {
+            id: GlassIds.library-bar;
+            ox: bararea.absolute-position.x; oy: bararea.absolute-position.y;
+            opacity: bottombar.glass ? bottombar.opacity : 0;
+        }
+        bottombar := LibraryBottomBar {
+            live: root.bar-live;
+            opacity: root.bar-eff;
+            new-glass: root.glass;
+            // LGLASS: on its glass while its slot was planned for exactly this rectangle; otherwise today's solid panel.
+            glass: root.glass && barspot.fits;
+            barspot := GlassSpot { id: GlassIds.library-bar; shown: bottombar.opacity > 0; width: 100%; height: 100%; }
+            tile-w <=> root.tile-w;
+            timeline: root.timeline;
+            level: root.level;
+            levels-ready: root.levels-ready;
+            levels-apart: root.levels-above;
+            up-ready: root.up-ready;
+            // The tooltip names what the slice is at each level (plain words until the Library's words are translated);
+            // none at All photos and Years, where there is no heading to go up to.
+            up-tip: !root.timeline ? "Up to this folder's first photo" : root.level == 1 ? "Up to this day's first photo"
+                : root.level == 2 ? "Up to this year's first photo" : "";
+            up => { root.up-click(); }
+            pick-timeline(t) => { root.pick-timeline(t); }
+            pick-level(l) => { root.pick-level(l); }
+        }
+    }
+    // THE UPPER BAR (the list at the top): the same bar with the levels alone, centred on whole real pixels as the bar
+    // is, its lower edge 8 px above the bar's top; its area and its glass picture as the bar's. Not shown (and its
+    // levels not mounted) while the levels stand in the bar.
+    levelsarea := TouchArea {
+        x: Theme.on-px(root.absolute-position.x + (root.width - self.width) / 2) - root.absolute-position.x;
+        y: Theme.on-px(root.absolute-position.y + bararea.y - 8px - self.height) - root.absolute-position.y;
+        width: levelsbar.width; height: levelsbar.height;
+        enabled: root.bar-live && root.levels-above;
+        changed mouse-x => { root.pointer-at(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+        changed mouse-y => { root.pointer-at(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y); }
+        if root.glass : glasslevels := GlassPicture {
+            id: GlassIds.library-levels;
+            ox: levelsarea.absolute-position.x; oy: levelsarea.absolute-position.y;
+            opacity: levelsbar.glass && root.levels-above ? levelsbar.opacity : 0;
+        }
+        levelsbar := LibraryBottomBar {
+            visible: root.levels-above;
+            levels-only: true;
+            live: root.bar-live && root.levels-above;
+            opacity: root.bar-eff;
+            new-glass: root.glass;
+            glass: root.glass && levelsspot.fits;
+            levelsspot := GlassSpot { id: GlassIds.library-levels; shown: root.levels-above && levelsbar.opacity > 0; width: 100%; height: 100%; }
+            timeline: root.levels-above;
+            level: root.level;
+            levels-ready: root.levels-ready;
+            pick-level(l) => { root.pick-level(l); }
+        }
+    }
+    // The note and the reading line (the list at the top): centred across on the bar, above it (above the upper bar
+    // while it shows: `bars-top`).
+    dateline := ReadingLine {
+        x: Theme.on-px(root.absolute-position.x + bararea.x + (bararea.width - self.width) / 2) - root.absolute-position.x;
+        y: Theme.on-px(root.absolute-position.y + root.bars-top - 6px - self.height) - root.absolute-position.y;
+        shown: root.date-progress-on;
+        text: root.date-progress-text;
+        cloud: root.date-cloud-text;
+        motion: root.motion;
+        follow: root.bar-eff;
+        // LGLASS: on its glass while its slot was planned for exactly this rectangle; otherwise today's solid panel.
+        glass: root.glass && linespot.fits;
+        linespot := GlassSpot { id: GlassIds.library-line; shown: dateline.opacity > 0; width: 100%; height: 100%; }
+    }
+    datenote := DatesNote {
+        x: Theme.on-px(root.absolute-position.x + bararea.x + (bararea.width - self.width) / 2) - root.absolute-position.x;
+        y: Theme.on-px(root.absolute-position.y + (root.date-progress-on ? dateline.y - 6px : root.bars-top - 8px) - self.height) - root.absolute-position.y;
+        shown: root.putting-dates;
+        follow: root.bar-eff;
+        // LGLASS: on its glass while its slot was planned for exactly this rectangle; otherwise today's dark note.
+        glass: root.glass && datesspot.fits;
+        datesspot := GlassSpot { id: GlassIds.library-note; shown: datenote.visible && datenote.opacity > 0; width: 100%; height: 100%; }
+    }
+}

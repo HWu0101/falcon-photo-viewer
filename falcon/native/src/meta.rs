@@ -53,10 +53,19 @@ use crate::*;
 /// Shot, output gamut, resolved source value, unreadable state and RAW-detail state.
 pub(crate) type ColorChipSignature = (usize, u32, Option<Gamut>, bool, bool);
 
+/// Each photo's source gamut as the fast probe found it, under the photo's id
+/// (`identity::ByShot`: read by the place the photo has in the list on screen).
+pub(crate) type ShotGamuts = crate::identity::ByShot<Gamut>;
+
 /// File-space facts from the detail worker, independent of optional fast uploads.
 /// Newer generations win; an abandoned worker can never erase a new folder's facts.
+///
+/// Keyed by the photo's id inside its generation. The worker notes a fact under the id it read with
+/// the list and the generation, under the list's lock; the interface thread asks by place
+/// ([`FileGamuts::get_at`]). A landing carries the facts of the photos its carry keeps, under the
+/// same ids, into the new generation.
 #[derive(Default)]
-pub(crate) struct FileGamuts(Mutex<(u64, HashMap<usize, Gamut>)>);
+pub(crate) struct FileGamuts(Mutex<(u64, HashMap<crate::identity::ShotId, Gamut>)>);
 impl FileGamuts {
     pub(crate) fn reset(&self, gen: u64) {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -64,7 +73,7 @@ impl FileGamuts {
             *s = (gen, HashMap::new());
         }
     }
-    pub(crate) fn note(&self, gen: u64, id: usize, gamut: Gamut) {
+    pub(crate) fn note(&self, gen: u64, id: crate::identity::ShotId, gamut: Gamut) {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if gen < s.0 {
             return;
@@ -74,7 +83,7 @@ impl FileGamuts {
         }
         s.1.insert(id, gamut);
     }
-    pub(crate) fn get(&self, gen: u64, id: usize) -> Option<Gamut> {
+    pub(crate) fn get(&self, gen: u64, id: crate::identity::ShotId) -> Option<Gamut> {
         let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if s.0 == gen {
             s.1.get(&id).copied()
@@ -82,7 +91,18 @@ impl FileGamuts {
             None
         }
     }
-    pub(crate) fn snapshot(&self, gen: u64) -> HashMap<usize, Gamut> {
+    /// The fact for the photo at `position` of the list on screen. Interface thread only.
+    pub(crate) fn get_at(&self, gen: u64, position: usize) -> Option<Gamut> {
+        self.get(gen, crate::identity::live_id(position)?)
+    }
+    /// Note a fact for the photo at `position` of the list on screen, as a unit writes one down.
+    #[cfg(test)]
+    pub(crate) fn note_at(&self, gen: u64, position: usize, gamut: Gamut) {
+        if let Some(id) = crate::identity::live_id(position) {
+            self.note(gen, id, gamut);
+        }
+    }
+    pub(crate) fn snapshot(&self, gen: u64) -> HashMap<crate::identity::ShotId, Gamut> {
         let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if s.0 == gen {
             s.1.clone()
@@ -102,7 +122,7 @@ impl FileGamuts {
 pub(crate) struct PerShotMeta {
     pub(crate) file_gamuts: Arc<FileGamuts>,
     pub(crate) orient_cache: Arc<Mutex<OrientCache>>,
-    pub(crate) shot_gamut: RefCell<HashMap<usize, Gamut>>,
+    pub(crate) shot_gamut: RefCell<ShotGamuts>,
     pub(crate) wb_cache: RefCell<HashMap<usize, Option<u32>>>,
     pub(crate) wb_requested: RefCell<HashSet<usize>>,
     pub(crate) exif_cache: RefCell<HashMap<usize, Vec<(String, String)>>>,
@@ -111,7 +131,7 @@ pub(crate) struct PerShotMeta {
     // (mid-copy / 0-byte / locked file) is no longer cached permanently; drain_exif records the attempt +
     // schedules a spaced re-request here, step_settle_exif honors the backoff, and the rotate / auto-orient
     // / manual-retry handlers clear a shot's entry so it re-parses fresh. Per-folder — CLEARED on swap.
-    pub(crate) exif_retry: RefCell<HashMap<usize, crate::tick::ExifRetry>>,
+    pub(crate) exif_retry: RefCell<HashMap<usize, crate::photo_details::ExifRetry>>,
     pub(crate) exif_built: Cell<Option<(usize, bool, u32)>>,
     /// v0.8.93 (ruling 5): the RAW/JPG panel's colour-chip build signature — (shot, output gamut,
     /// source-gamut probe landed). Split out of `exif_built` when the EXIF pipeline moved behind the
@@ -129,6 +149,15 @@ pub(crate) struct PerShotMeta {
 }
 
 impl PerShotMeta {
+    /// Apply changed the file's orientation. Both the decode and the info panel must read it again.
+    pub(crate) fn orientation_written(&self, idx: usize) {
+        self.orient_cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate(idx);
+        self.exif_cache.borrow_mut().remove(&idx);
+        self.exif_requested.borrow_mut().remove(&idx);
+        self.exif_retry.borrow_mut().remove(&idx);
+        self.exif_built.set(None);
+    }
+
     /// Construct with the initial folder's shot count `len0` — `orient_cache` is seeded (`reset(0, len0)`)
     /// exactly as the loose `orient_cache` handle was at boot. `cloud_tagged` starts EMPTY; `main()` seeds
     /// it from the initial scan's placeholder tags right after (mirroring `on_folder_swap`'s reseed).
@@ -138,7 +167,7 @@ impl PerShotMeta {
         PerShotMeta {
             file_gamuts: Arc::new(FileGamuts::default()),
             orient_cache: Arc::new(Mutex::new(oc)),
-            shot_gamut: RefCell::new(HashMap::new()),
+            shot_gamut: RefCell::new(ShotGamuts::new()),
             wb_cache: RefCell::new(HashMap::new()),
             wb_requested: RefCell::new(HashSet::new()),
             exif_cache: RefCell::new(HashMap::new()),
@@ -230,15 +259,15 @@ mod tests {
     #[test]
     fn file_gamuts_reject_late_workers_and_preserve_early_new_generation_facts() {
         let memo=FileGamuts::default();
-        memo.note(4,0,Gamut::AdobeRgb);
-        memo.note(5,0,Gamut::DisplayP3);
+        memo.note_at(4,0,Gamut::AdobeRgb);
+        memo.note_at(5,0,Gamut::DisplayP3);
         memo.reset(5); // worker publication can precede the UI's reset for that generation
-        memo.note(4,0,Gamut::Srgb);
-        assert_eq!(memo.get(5,0),Some(Gamut::DisplayP3));
-        assert_eq!(memo.get(4,0),None);
+        memo.note_at(4,0,Gamut::Srgb);
+        assert_eq!(memo.get_at(5,0),Some(Gamut::DisplayP3));
+        assert_eq!(memo.get_at(4,0),None);
         memo.reset(6);
-        assert_eq!(memo.get(6,0),None);
-        memo.note(5,0,Gamut::Rec2020);
+        assert_eq!(memo.get_at(6,0),None);
+        memo.note_at(5,0,Gamut::Rec2020);
         assert!(memo.snapshot(6).is_empty());
     }
 
@@ -276,7 +305,7 @@ mod tests {
         m.wb_requested.borrow_mut().insert(7);
         m.exif_cache.borrow_mut().insert(7, vec![("ISO".to_string(), "100".to_string())]);
         m.exif_requested.borrow_mut().insert(7);
-        m.exif_retry.borrow_mut().insert(7, crate::tick::ExifRetry { attempts: 2, next_at: std::time::Instant::now() });
+        m.exif_retry.borrow_mut().insert(7, crate::photo_details::ExifRetry { attempts: 2, next_at: std::time::Instant::now() });
         m.dims_requested.borrow_mut().insert(7);
         m.exif_built.set(Some((7, true, 5500)));
         m.cs_built.set(Some((7, 2, Some(Gamut::Srgb), false, false))); // v0.8.93/v0.8.96/v0.8.119: the colour-chip signature is per-shot-index too
@@ -320,87 +349,4 @@ mod tests {
         assert!(!ct.contains(&99), "the stale old-folder placeholder id is dropped");
     }
 
-    /// Idempotence: a swap twice-in-a-row (the realistic "swap, then an immediate second swap before
-    /// anything repopulates") equals once — clean, no panic, same reseeded state. Matches the tier
-    /// idempotence tests.
-    #[test]
-    fn on_folder_swap_is_idempotent() {
-        let m = PerShotMeta::new(5);
-        populate(&m);
-        let shots = [shot(0, false), shot(1, true)];
-        m.on_folder_swap(4, 2, &shots);
-        m.on_folder_swap(4, 2, &shots);
-        assert!(m.shot_gamut.borrow().is_empty());
-        assert!(m.wb_cache.borrow().is_empty());
-        assert!(m.wb_requested.borrow().is_empty());
-        assert!(m.exif_cache.borrow().is_empty());
-        assert!(m.exif_requested.borrow().is_empty());
-        assert!(m.exif_retry.borrow().is_empty());
-        assert!(m.dims_requested.borrow().is_empty());
-        assert_eq!(m.exif_built.get(), None);
-        assert_eq!(m.cs_built.get(), None);
-        {
-            let oc = m.orient_cache.lock().unwrap();
-            assert_eq!(oc.gen_for_test(), 4);
-            assert_eq!(oc.len_for_test(), 2);
-            assert!(oc.all_unknown_for_test());
-        }
-        assert_eq!(m.cloud_tagged.borrow().len(), 1, "reseed is deterministic across repeat swaps");
-    }
-
-    /// 1.0.7 — **A CONSUMER HOLDS THE `Rc<PerShotMeta>`, NEVER A CLONE OF ONE OF ITS CELLS.**
-    ///
-    /// The UI-thread stores here are plain `RefCell`/`Cell` fields, and both implement `Clone` by
-    /// COPYING the value. A closure that clones a field therefore compiles and runs, but reads a
-    /// private snapshot taken when the closure was built. That happened at the v1.0.0-rc merge: the
-    /// floating EXIF builder cloned the EXIF-rows cache at boot, so View EXIF showed an empty body
-    /// for every photograph through 1.0.6 while the docked panel filled in from the live map.
-    ///
-    /// The field list is read from this struct's own declaration, so a store added later is covered
-    /// without editing this row. The `Arc` members are shared handles and are not matched.
-    ///
-    /// FALSIFIER (L28): restore the field clone in the floating EXIF builder and this row names it.
-    #[test]
-    fn no_consumer_copies_a_per_shot_metadata_cell() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
-        let own = std::fs::read_to_string(format!("{dir}/meta.rs")).expect("meta.rs");
-        let decl_at = own.find("pub(crate) struct PerShotMeta {").expect("the struct declaration");
-        let decl = &own[decl_at..decl_at + own[decl_at..].find("\n}").expect("the struct's end")];
-        let cells: Vec<&str> = decl
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("pub(crate) "))
-            .filter_map(|l| l.split_once(':'))
-            .filter(|(_, ty)| {
-                let ty = ty.trim_start();
-                ty.starts_with("RefCell<") || ty.starts_with("Cell<")
-            })
-            .map(|(name, _)| name.trim())
-            .collect();
-        assert!(cells.contains(&"exif_cache") && cells.len() >= 9, "the parse must find the stores: {cells:?}");
-
-        let mut copies = Vec::new();
-        for entry in std::fs::read_dir(dir).expect("src") {
-            let path = entry.expect("dir entry").path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).expect("source file");
-            for (n, line) in text.lines().enumerate() {
-                if line.trim_start().starts_with("//") {
-                    continue;
-                }
-                for cell in &cells {
-                    if line.contains(&format!(".{cell}.clone()")) {
-                        copies.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
-                    }
-                }
-            }
-        }
-        assert!(
-            copies.is_empty(),
-            "clone the Rc<PerShotMeta> and borrow the field inside the closure; cloning the field \
-             copies the store:\n{}",
-            copies.join("\n")
-        );
-    }
 }

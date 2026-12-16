@@ -157,7 +157,7 @@ impl GridGeometry {
         }
         // The NV12 canvas has one chroma sample per 2×2 luma quad, so an odd mosaic edge would
         // leave a half-populated chroma column. Every real grid's tiles are even in both axes.
-        if self.mosaic_w % 2 != 0 || self.mosaic_h % 2 != 0 {
+        if !self.mosaic_w.is_multiple_of(2) || !self.mosaic_h.is_multiple_of(2) {
             bail!("mosaic {}x{} is not even in both axes", self.mosaic_w, self.mosaic_h);
         }
         if self.crop_w == 0 || self.crop_h == 0 {
@@ -448,6 +448,25 @@ fn main_v(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#,
 );
 
+/// Report GPU errors to the router, including allocation failures that wgpu
+/// would otherwise raise through its default uncaptured-error handler.
+pub fn checked_assembly<T>(device: &wgpu::Device, run: impl FnOnce() -> T) -> Result<T> {
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let result = run();
+    let short = pollster::block_on(oom.pop());
+    let fault = pollster::block_on(internal.pop());
+    let invalid = pollster::block_on(validation.pop());
+    if short.is_some() {
+        return Err(falcon_decode::DecodeError::Oom.into());
+    }
+    if let Some(error) = fault.or(invalid) {
+        bail!("HEIC assembly failed: {error}");
+    }
+    Ok(result)
+}
+
 impl HeicAssembler {
     /// Build on a device of the caller's own. E5 will pass the app's renderer device here; the
     /// tests and the probe use [`HeicAssembler::headless`].
@@ -574,7 +593,7 @@ impl HeicAssembler {
             );
         }
         let px = (geom.mosaic_w as u64) * (geom.mosaic_h as u64) * 4;
-        if px > u64::from(self.limits.max_storage_buffer_binding_size) {
+        if px > self.limits.max_storage_buffer_binding_size {
             bail!(
                 "the mosaic's RGB is {px} bytes, over this device's {} byte storage binding limit",
                 self.limits.max_storage_buffer_binding_size
@@ -622,10 +641,10 @@ impl HeicAssembler {
     /// pixel out and prove the seam hunt can see it. Both the origin and the tile size must be even
     /// — a tile on an odd boundary has no chroma sample of its own to land on.
     pub fn write_tile(&self, canvas: &Canvas, tile: &Nv12Tile<'_>, dst_x: u32, dst_y: u32) -> Result<()> {
-        if tile.w % 2 != 0 || tile.h % 2 != 0 {
+        if !tile.w.is_multiple_of(2) || !tile.h.is_multiple_of(2) {
             bail!("tile {}x{} is not even in both axes", tile.w, tile.h);
         }
-        if dst_x % 2 != 0 || dst_y % 2 != 0 {
+        if !dst_x.is_multiple_of(2) || !dst_y.is_multiple_of(2) {
             bail!("tile origin ({dst_x},{dst_y}) is not on a chroma sample");
         }
         // v0.8.152 (R3-L9): same class, same fix — and this one takes its origin from the CALLER'S
@@ -733,7 +752,6 @@ impl HeicAssembler {
     /// (a 146→195 MB pass measured at 50–76 ms on a 48 MP photo) and never runs
     /// `falcon_color::transform_rgba` over it (110–240 ms), and the renderer stages it with a plain
     /// texture write instead of a colour pass into a second 195 MB texture.
-    #[allow(clippy::too_many_arguments)]
     pub fn finish_out(
         &self,
         canvas: &Canvas,
@@ -765,9 +783,9 @@ impl HeicAssembler {
         };
         let rgb_mosaic = storage(words(mw, mh), "falcon-heic-rgb-mosaic");
 
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("falcon-heic-enc") });
+        let mut enc = crate::submits::encoder(
+            &self.device,
+            &wgpu::CommandEncoderDescriptor { label: Some("falcon-heic-enc") });
 
         // ── 2. CONVERT — the E2 kernel over the whole mosaic ──
         let y_view = canvas.y.create_view(&wgpu::TextureViewDescriptor::default());
@@ -860,6 +878,7 @@ impl HeicAssembler {
             (b, words(ow, oh))
         };
 
+        crate::submits::note(); // the glass log's submit count
         self.queue.submit([enc.finish()]);
         // ── v0.8.181 (pre-merge review): THE LUT LOCK ENDS AT THE SUBMIT. ───────────────────────
         // The guard used to live to the end of this function, which put the whole readback AND the
@@ -963,7 +982,6 @@ impl HeicAssembler {
 /// a machine without the corpus. This form is drivable with a synthetic buffer on any adapter, so
 /// `tests::the_banded_readback_is_byte_identical_to_the_whole_one` is a REAL gate rather than a
 /// conditional one.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn read_back_planned(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -976,7 +994,8 @@ pub(crate) fn read_back_planned(
 ) -> Result<Vec<u8>> {
     {
         let n = (ow as usize) * (oh as usize);
-        let mut px: Vec<u8> = Vec::with_capacity(n * out_mode.bytes_per_px());
+        let mut px: Vec<u8> = Vec::new();
+        px.try_reserve_exact(n.checked_mul(out_mode.bytes_per_px()).context("HEIC output overflow")?)?;
         // The read buffer always holds ONE WORD PER PIXEL — the storage address space has no byte
         // writes, so the shader writes words whatever the output contract is. `out_mode` decides
         // only how many of each word's bytes survive the unpack below.
@@ -997,10 +1016,11 @@ pub(crate) fn read_back_planned(
                      off: u64,
                      len: u64|
          -> (wgpu::SubmissionIndex, std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>) {
-            let mut e = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            let mut e = crate::submits::encoder(device, &wgpu::CommandEncoderDescriptor {
                 label: Some("falcon-heic-read-band"),
             });
             e.copy_buffer_to_buffer(final_buf, off, buf, 0, len);
+            crate::submits::note(); // the glass log's submit count
             let idx = queue.submit([e.finish()]);
             let (tx, rx) = std::sync::mpsc::channel();
             buf.slice(0..len).map_async(wgpu::MapMode::Read, move |r| {
@@ -1114,7 +1134,6 @@ pub(crate) fn read_back_planned(
 }
 
 impl HeicAssembler {
-    #[allow(clippy::too_many_arguments)]
     fn pass(
         &self,
         enc: &mut wgpu::CommandEncoder,
@@ -1277,6 +1296,7 @@ mod tests {
             mapped_at_creation: false,
         });
         queue.write_buffer(&src, 0, &words);
+        crate::submits::note(); // the glass log's submit count
         queue.submit(core::iter::empty::<wgpu::CommandBuffer>());
 
         let tight =

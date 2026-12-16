@@ -1,6 +1,10 @@
 falcon/vendor/winit/** -text
 falcon/vendor/zune-jpeg/** -text
 falcon/vendor/femtovg/** -text
+falcon/vendor/jpeg-decoder/** -text
+falcon/vendor/i-slint-backend-winit/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md -text
+falcon/vendor/i-slint-renderer-femtovg/** -text
+falcon/vendor/wgpu-hal/** -text
 falcon/native/assets/icons/*.json text eol=lf
 falcon/native/assets/icons/catalog.rs text eol=lf
 docs/licenses/*.json text eol=lf

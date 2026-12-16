@@ -1,5 +1,6 @@
 """Cross-platform tests for the diagnostic bundle's isolation/provenance contract."""
 import importlib.util
+import json
 import os
 import subprocess
 import pathlib
@@ -70,17 +71,48 @@ class BundleTest(unittest.TestCase):
             for invalid in [None, "bad", "A" * 40]:
                 with self.assertRaises(ValueError): bundle.source_revision(archive, invalid)
 
-    def test_smoke_rejects_failed_host_and_blocking_dialogs(self):
+    def test_launch_check_passes_exactly_the_reports_the_app_builds_to_pass(self):
+        # The app's side and the script's side meet here. scripts/mac-launch-reports.json is written by falcon-native's
+        # test `mac_experiment::tests::the_launch_reports_file_holds_what_the_report_builder_gives_for_every_mode` from
+        # the app's own report builder (`launch_report`) and never by hand: one case per bundle mode and fault, each
+        # saying whether the launch check must pass. Among them, the separate bar cut off by the title bar (the full04-3
+        # build drew a 44 pt toolbar into a 38 pt title bar, run 36111887084) and a start that took another bar than its
+        # bundle's mode asks for. The app folds its own facts into "ready", so a refused case is refused by "ready" too;
+        # the second loop therefore changes ONE key of each passing report at a time, so that every condition the script
+        # checks of its own is seen to refuse. Falsifier: drop a condition from validate_report, or expect another bar
+        # for a mode.
         smoke_spec = importlib.util.spec_from_file_location("smoke", pathlib.Path(__file__).with_name("test-mac-chrome-smoke.py"))
         smoke = importlib.util.module_from_spec(smoke_spec)
         smoke_spec.loader.exec_module(smoke)
-        ready = {"build": "1.0.8-mac-full04", "ready": True, "welcome": False, "association": False, "photo_width": 960, "full_toolbar": True, "toolbar_roundtrip": True, "toolbar_clipped": False, "toolbar_mouse_down_can_move_window": False, "titlebar_height": 38.0}
-        smoke.validate_report(ready)
-        # toolbar_clipped True / None: the full04-3 build drew a 44 pt toolbar into a 38 pt title bar (run 36111887084).
-        for key, value in (("full_toolbar", False), ("toolbar_roundtrip", False), ("ready", False), ("welcome", True), ("association", True), ("photo_width", 0), ("build", "1.0.8-mac-chrome02"),
-                           ("toolbar_mouse_down_can_move_window", True), ("toolbar_mouse_down_can_move_window", None), ("toolbar_clipped", True), ("toolbar_clipped", None), ("titlebar_height", None), ("titlebar_height", 0)):
-            with self.assertRaises(RuntimeError):
-                smoke.validate_report(dict(ready, **{key: value}))
+        cases = json.loads(pathlib.Path(__file__).with_name("mac-launch-reports.json").read_text(encoding="utf-8"))["cases"]
+        self.assertEqual({case["mode"] for case in cases}, {None, *bundle.MODES})
+        for case in cases:
+            with self.subTest(case["name"]):
+                if case["passes"]:
+                    smoke.validate_report(case["report"], case["expected_build"], case["mode"])
+                else:
+                    with self.assertRaises(RuntimeError):
+                        smoke.validate_report(case["report"], case["expected_build"], case["mode"])
+        wrong = {
+            "bar": ["window", "separate", "probe", None], "ready": [False, None], "welcome": [True, None],
+            "association": [True, None], "photo_width": [0], "toolbar_roundtrip": [False, None], "build": ["other", None],
+            "full_toolbar": [True, False, None],
+        }
+        own = {
+            "window": {"window_toolbar": [False, None], "window_buttons": ["refused", "not-ours", None]},
+            "separate": {"toolbar_clipped": [True, None], "toolbar_mouse_down_can_move_window": [True, None],
+                         "titlebar_height": [0, None]},
+        }
+        passing = [case for case in cases if case["passes"]]
+        self.assertEqual({case["report"]["bar"] for case in passing}, set(own))
+        for case in passing:
+            report = case["report"]
+            for key, values in {**wrong, **own[report["bar"]]}.items():
+                for value in values:
+                    if value == report[key]:
+                        continue
+                    with self.subTest(case["name"], key=key, value=value), self.assertRaises(RuntimeError):
+                        smoke.validate_report(dict(report, **{key: value}), case["expected_build"], case["mode"])
 
     def test_identity_does_not_register_document_or_url_handlers(self):
         original = {"CFBundleIdentifier": "com.hwu0101.falcon", "CFBundleVersion": "1.0.8",
@@ -110,7 +142,7 @@ class BundleTest(unittest.TestCase):
             app = pathlib.Path(d) / "Falcon Mac Public Host 04.app"
             executable = app / "Contents/MacOS/falcon"
             executable.parent.mkdir(parents=True)
-            executable.write_bytes(b"FALCON_MAC_NATIVE_TOOLBAR_01")
+            executable.write_bytes(b"FALCON_MAC_WINDOW_TOOLBAR_01")
             bundle.check_binary(executable, "shipping")
             plist = app / "Contents/Info.plist"
             plist.write_bytes(plistlib.dumps({"CFBundleExecutable": "falcon"}))
@@ -157,7 +189,7 @@ class BundleTest(unittest.TestCase):
             app = pathlib.Path(d) / "Falcon.app"
             executable = app / "Contents/MacOS/falcon"
             executable.parent.mkdir(parents=True)
-            executable.write_bytes(b"FALCON_MAC_NATIVE_TOOLBAR_01")
+            executable.write_bytes(b"FALCON_MAC_WINDOW_TOOLBAR_01")
             original = {"CFBundleIdentifier": "com.hwu0101.falcon", "CFBundleVersion": "1.0.8",
                         "CFBundleDocumentTypes": ["images"], "UTImportedTypeDeclarations": ["raw"],
                         "FalconSourceRevision": REV, "FalconSourceVersion": "1.0.8"}
@@ -172,7 +204,17 @@ class BundleTest(unittest.TestCase):
             self.assertEqual((resources / "source-revision.txt").read_text().strip(), REV)
             self.assertTrue((resources / "winit LICENSE.txt").is_file())
             self.assertTrue((resources / "winit modifications.txt").is_file())
-            self.assertGreater((resources / "Tester instructions.txt").stat().st_size, 500)
+            # The normal app carries the public Read me, inside the app and beside it, and no tester checklist.
+            # Falsifier: copy docs/platforms/macos/release-tester.md as the Read me again.
+            # (The pass in a diagnostic mode above left its two checklists in this same app: shipping removes them.)
+            self.assertFalse((resources / "Tester instructions.txt").exists())
+            self.assertFalse((resources / "Tester instructions zh-CN.txt").exists())
+            inside = (resources / "Read me.txt").read_text(encoding="utf-8")
+            self.assertEqual(inside, (app.parent / "Read me.txt").read_text(encoding="utf-8"))
+            self.assertIn("Open Anyway", inside)
+            self.assertIn("falcon-photo-viewer", inside)
+            self.assertNotIn("tester", inside.lower())
+            self.assertNotIn("integration checks", inside.lower())
 
             # Falsifier: skip release_materials.copy in the shipping branch.
             import release_materials
@@ -184,19 +226,6 @@ class BundleTest(unittest.TestCase):
             for path in (root/'docs/licenses').rglob('*'):
                 if path.is_file():
                     self.assertEqual((resources/path.relative_to(root)).read_bytes(), path.read_bytes())
-
-    def test_normal_launch_requires_normal_build_identity(self):
-        smoke_spec = importlib.util.spec_from_file_location("smoke", pathlib.Path(__file__).with_name("test-mac-chrome-smoke.py"))
-        smoke = importlib.util.module_from_spec(smoke_spec)
-        smoke_spec.loader.exec_module(smoke)
-        report = {"build": "1.0.8", "ready": True, "welcome": False, "association": False,
-                  "photo_width": 960, "full_toolbar": True, "toolbar_roundtrip": True,
-                  "toolbar_clipped": False, "toolbar_mouse_down_can_move_window": False, "titlebar_height": 38}
-        smoke.validate_report(report, "1.0.8")
-        with self.assertRaises(RuntimeError):
-            smoke.validate_report(report, "1.0.8-mac-full04")
-        with self.assertRaises(RuntimeError):
-            smoke.validate_report(dict(report, toolbar_clipped=True), "1.0.8")
 
 
 if __name__ == "__main__":

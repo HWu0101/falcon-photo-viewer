@@ -1,0 +1,76 @@
+// Test-only fixture (the clean-up's step 1.4 (c), `src/modal_host_tests.rs`): the dialog shell and its row of buttons with
+// the options the window's two delete dialogs do not use: a click outside the card that dismisses (`click-away`), the
+// welcome panel's snap row (`snap-row: 52px`), and a row with a button of each tone, a switched-off one and a child left
+// of the buttons; the clean-up's step 1.4 (d): a row with the welcome's two fixed-width buttons beside a note that takes
+// the rest of the row, and "Widen controls to fit text" (the theme's `fit-text`, set by the row). Behind the layer, a surface that counts
+// the clicks reaching it. A fixture compiled in the app's crate carries no element debug info, so it hands out the places
+// a row needs (the card, the child, the note) as its own properties.
+import { ModalHost, DialogButtons, DialogTone } from "../../ui/modal_host.slint";
+import { Theme } from "../../ui/theme.slint";
+
+export component ModalHostProbe inherits Window {
+    in property <bool> click-away: false;
+    in property <float> win-sf: 1.0;
+    in property <length> content-top: 44px;
+    // The English width the Skip button's base width was tuned for: 30 px under its label's own width, a translation
+    // 30 px wider than its English (the Done button's is its own label's: English).
+    property <length> skip-en: skip-label - 30px;
+    // The labels' own widths (`ActionBtn`'s font), and the note's width: the fixed row's width less its two buttons.
+    out property <length> skip-label: skip-m.preferred-width;
+    out property <length> done-label: done-m.preferred-width;
+    out property <length> note-w: note.width;
+    out property <int> behind-clicks;
+    out property <int> dismissed-count;
+    out property <int> pressed-index: -1;
+    out property <int> pressed-count;
+    // The card as the shell gives it (window px), and the child left of the buttons.
+    out property <length> card-x: m.geo.x;
+    out property <length> card-y: m.geo.y;
+    out property <length> card-w: m.geo.w;
+    out property <length> card-h: m.geo.h;
+    out property <length> child-x: child.absolute-position.x;
+    // The tones as the row turns them into `ActionBtn.variant`: plain, destructive, quiet, warn.
+    out property <[int]> variants: [row.variant-of(DialogTone.plain), row.variant-of(DialogTone.destructive),
+        row.variant-of(DialogTone.quiet), row.variant-of(DialogTone.warn)];
+    TouchArea {
+        clicked => { root.behind-clicks += 1; }
+    }
+    skip-m := Text { visible: false; text: "Skip for now"; font-size: Theme.font-md; font-weight: 600; }
+    done-m := Text { visible: false; text: "Done"; font-size: Theme.font-md; font-weight: 600; }
+    m := ModalHost {
+        height: parent.height - self.y;
+        content-top: root.content-top;
+        click-away: root.click-away;
+        win-sf: root.win-sf;
+        card-width: 560px;
+        card-height: body.preferred-height;
+        snap-row: 52px;
+        dismissed => { root.dismissed-count += 1; }
+        body := VerticalLayout {
+            padding: 18px;
+            spacing: 16px;
+            Text { text: "A dialog"; font-size: 13.3px; }
+            DialogButtons {
+                buttons: [
+                    { text: "Skip for now", tone: DialogTone.quiet, base-width: 110px, en-width: root.skip-en, enabled: true },
+                    { text: "Done", tone: DialogTone.plain, primary: true, base-width: 88px, en-width: root.done-label, enabled: true }
+                ];
+                note := Rectangle { horizontal-stretch: 1; }
+            }
+            row := DialogButtons {
+                buttons: [
+                    { text: "Plain", tone: DialogTone.plain, enabled: true },
+                    { text: "Destructive", tone: DialogTone.destructive, enabled: true },
+                    { text: "Quiet", tone: DialogTone.quiet, enabled: true },
+                    { text: "Warn", tone: DialogTone.warn, primary: true, enabled: true },
+                    { text: "Off", tone: DialogTone.plain, enabled: false }
+                ];
+                pressed(i) => {
+                    root.pressed-index = i;
+                    root.pressed-count += 1;
+                }
+                child := Rectangle { width: 64px; }
+            }
+        }
+    }
+}

@@ -1,9 +1,137 @@
 // Shared titlebar, extracted from MainWindow without changing its geometry or design.
 // All actions execute against the owning MainWindow; this component holds no review/settings state.
 import { Theme, Tip } from "theme.slint";
-import { IconBtn } from "controls.slint";
-import { AaHairline, FlagGlyph } from "glyphs.slint";
-import { CacheMeter, SectionChip, HudChip } from "hud.slint";
+import { IconBtn, DialogDim } from "controls.slint";
+import { AaHairline, ChevronGlyph, FlagGlyph, SpeedGlyph, CompareGlyph, BellGlyph, AsteriskGlyph, FolderGlyph, MinimiseGlyph, MaximiseGlyph, RestoreGlyph, CloseGlyph } from "glyphs.slint";
+import { CacheMeter, SectionChip, HudChip, NavPair } from "hud.slint";
+import { ViewSwitch } from "library_bar.slint";
+import { TbGlass, TbGlassPiece, TbRow, TbItem } from "structs.slint";
+
+// ONE ITEM OF THE TITLE BAR'S ROW OF FOLDERS ("where am I" in ways A and B; Settings, DEVELOPER, "Title bar"): a name of the
+// current photo's path, or the "…" where names have gone. The active folder (in the photo view the photo's folder; in
+// the Library the folder the Library is open on) is its name in SemiBold (weight 600, `TbRow.active-weight`: the weight
+// of the info panel's "Focus 1:1"), in the ink every name of its way has (the owner, 24 November 2026: "I still found
+// the blue folder indicator a bit distracting", and of the two sketches, "for title bar I prefer option A the bolder
+// text").
+// THE "›" AFTER A FOLDER'S NAME IS THAT FOLDER'S ARROW (the owner, 1 December 2026: "the dropdown arrow should no
+// longer only always stay on the active folder but show as a hover on every folder level and it only lights up the
+// dropdown part instead of the whole thing (which means now it visually distinguishes a click on the folder name and a
+// click on the dropdown arrow"; and their pick: "build U2, but do note that the divider line don't need to be there so
+// just the 2 rectangular highlights (as one cannot hover over both at the same time), also reduce the extra spacing
+// introduced to make the arrow's highlight bigger - the spacing is closer to U1, my guess is 16px instead of U2's
+// 20px"). A "›" stands after every folder's name, the open folder's too, in the colour of that name (the owner,
+// 2 December 2026, of the arrow's colours: "Match the name"; the "…"'s "›" in the "…"'s), and belongs to the name
+// before it. The pointer on a folder (`hot-part`: 1 on its name, 2 on its "›") lays TWO
+// highlights side by side, touching, with no line between them: the name's part, from 6 px before the name to
+// `TbRow.name-after` past it, its left corners rounded; the arrow's part after it, `TbRow.arrow-w` wide, its right
+// corners rounded, the "›" centred in it. The part under the pointer is the brighter one (white at 24 %), the other
+// the quieter one (white at 10 %; `TbPart`). The "›" is a drawn icon, not a text character: the Back and Forward
+// buttons' Forward arrow (`ChevronGlyph`, `right`, its own 14 px box, as `NavPair` mounts it; the owner, 2 December 2026:
+// "reuse the arrow icons you just created for the back and forward buttons"); that folder's takes its heavier
+// drawing (the same shape and size in a 1.8 px line; its room is the part's width, so nothing moves). While that folder's
+// menu is open (`menu-open`) the "›" is turned to point down (one turn over `Theme.anim`, the hover washes' own
+// 120 ms; at once with motion off), the arrow's part stays bright and the name's part quiet. Every folder keeps the
+// room of its arrow's part at all times, so no name moves when the pointer comes; every folder has its arrow, whatever
+// it holds (`title_row::item_model`).
+// THE FILE'S NAME AND THE "…" (the names that left) take the pointer's one wash on their own rounded share (the words
+// and 6 px each side), white at 15 % (`name-hover`; the owner, 24 November 2026: "yes for the white 15% hover"); the
+// "…" keeps it while its list is open (`held`). The "›" after a "…" stands where a folder's does and is no button.
+// One of a folder's two highlights (`TbRowItem`): the bright one (the pointer is on it, or its menu is open) or the
+// quiet one, its outer corners rounded (`left`: the name's part; else the arrow's). Each is its own element, so the
+// rig's tests can tell which part is the bright one.
+component TbPart inherits Rectangle {
+    in property <bool> bright;
+    in property <bool> left;
+    property <length> ro: Theme.radius-sm;
+    property <length> lr: root.left ? root.ro : 0px;
+    property <length> rr: !root.left ? root.ro : 0px;
+    if root.bright : bright := Rectangle {
+        background: rgba(255, 255, 255, 0.24);
+        border-top-left-radius: root.lr; border-bottom-left-radius: root.lr;
+        border-top-right-radius: root.rr; border-bottom-right-radius: root.rr;
+    }
+    if !root.bright : quiet := Rectangle {
+        background: rgba(255, 255, 255, 0.1);
+        border-top-left-radius: root.lr; border-bottom-left-radius: root.lr;
+        border-top-right-radius: root.rr; border-bottom-right-radius: root.rr;
+    }
+}
+
+component TbRowItem inherits Rectangle {
+    in property <TbItem> it;
+    in property <int> way;
+    // Where the pointer is on this item: 0 not on it, 1 on its name (the file's name and the "…" too), 2 on its "›".
+    in property <int> hot-part;
+    // A "…" whose list is open: its wash stays.
+    in property <bool> held;
+    // This folder's menu is open.
+    in property <bool> menu-open;
+    // The "›" turns over `Theme.anim` (false: at once, the window's motion switched off).
+    in property <bool> motion: true;
+    property <color> name-hover: Theme.hover;
+    // A folder's item (not the file's name, not a "…").
+    out property <bool> level: root.it.kind == 0 && !root.it.file;
+    // What stands after the name: nothing after the file's name; after a folder's and a "…" the name's 4 px, the
+    // arrow's part and, where another name follows, the room before it (`title_row::width_of` counts the same).
+    property <length> tail: root.it.file ? 0px : TbRow.name-after + TbRow.arrow-w + (root.it.last ? 0px : TbRow.next-gap);
+    // The name's room: its own width, or the room Rust gives it (`it.room`): the file's name stands at the left of the
+    // room its pattern takes (`title_row::template`, so a step to the next photo moves nothing), and at the narrowest
+    // bars a name is cut with "…" in its share (`title_row::caps`). Its own width is at the weight it is drawn in, as
+    // Rust measures it (`title_row::measure_at`, the active name at `TbRow.active-weight`).
+    out property <length> name-w: root.it.room > 0px ? root.it.room : txt.preferred-width;
+    // The name as drawn (cut where the row's last item is narrower than its name), and where its arrow's part begins.
+    out property <length> name-end: min(root.name-w, txt.width);
+    out property <length> arrow-x: root.name-end + TbRow.name-after;
+    property <bool> lit: root.hot-part != 0 || root.menu-open;
+    preferred-width: root.name-w + root.tail;
+    min-width: root.it.last ? root.tail : root.preferred-width;
+    max-width: root.preferred-width;
+    // The file's name and the "…": one wash.
+    if !root.level && (root.hot-part != 0 || root.held) : namehover := Rectangle {
+        x: -6px; y: 2px; width: root.name-end + 12px; height: root.height - 4px;
+        border-radius: Theme.radius-sm;
+        background: root.name-hover;
+    }
+    // A folder: the name's part and the arrow's part.
+    if root.level && root.lit : namepart := TbPart {
+        x: -6px; y: 2px; width: 6px + root.arrow-x; height: root.height - 4px;
+        left: true; bright: root.hot-part == 1 && !root.menu-open;
+    }
+    if root.level && root.lit && root.it.arrow : arrowpart := TbPart {
+        x: root.arrow-x; y: 2px; width: TbRow.arrow-w; height: root.height - 4px;
+        left: false; bright: root.hot-part == 2 || root.menu-open;
+    }
+    txt := Text {
+        x: 0px; width: max(0px, root.width - root.tail); height: root.height;
+        text: root.it.text; font-size: Theme.font-md; vertical-alignment: center; overflow: elide;
+        // 0: the window's own weight, as every name had before (the active name alone is SemiBold).
+        font-weight: root.it.active ? TbRow.active-weight : 0;
+        color: root.way == 1 ? Theme.text : (root.lit || root.held ? Theme.text : Theme.text-dim);
+    }
+    // The "›": a folder's arrow, or the plain one after a "…". Every folder of the row has its arrow
+    // (`title_row::item_model`), the Library's last folder too.
+    property <bool> live: root.level && root.it.arrow;
+    // It is the Back and Forward buttons' Forward arrow (`ChevronGlyph`, `right`, in its own 14 px box), centred in the
+    // arrow's room, in its name's colour (`txt.color`: the owner, 2 December 2026, "Match the name"); with the pointer on
+    // its folder (or its menu open) it is in its heavier drawing (`heavy`) and its name's colour then,
+    // which comes with the highlights, at once. The heavier line keeps the shape's size: a `Path` fits its viewbox into
+    // its box less its line, so the box grows by what the line gains (14.4 px for 1.8 against 1.4), still centred.
+    // Turned a quarter while its folder's menu is open, it is the chevron's downward drawing (`points-down`).
+    property <length> heavy: 1.8px;
+    if !root.it.file && (root.it.arrow || !root.level) : arrow := Rectangle {
+        x: root.arrow-x; width: TbRow.arrow-w; height: root.height;
+        ChevronGlyph {
+            property <length> weight: root.live && root.lit ? root.heavy : Theme.icon-stroke;
+            right: true;
+            line: self.weight;
+            width: 14px + self.weight - Theme.icon-stroke; height: self.width;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            tint: txt.color;
+            transform-rotation: root.menu-open ? 90deg : 0deg;
+            animate transform-rotation { duration: root.motion ? Theme.anim : 0ms; easing: ease; }
+        }
+    }
+}
 
 export struct ToolbarState {
     cache-frac-after: float,
@@ -14,6 +142,8 @@ export struct ToolbarState {
     cache-meter-show: bool,
     chrome-eff: float,
     compare: bool,
+    compare-in-library: bool,
+    compare-library-on: bool,
     count-all: int,
     count-picks: int,
     count-rejects: int,
@@ -21,6 +151,7 @@ export struct ToolbarState {
     efficiency-leaf: bool,
     empty-state: bool,
     film-visible: bool,
+    folders-open: bool,
     grid-open: bool,
     hud-pos: string,
     hud-pos-widest-a: string,
@@ -36,10 +167,16 @@ export struct ToolbarState {
     path-dir: string,
     path-mid: string,
     path-text: string,
+    path-tip-text: string,
     sel-open: bool,
     settings-open: bool,
     titlebar-h: length,
     titlebar-leading-inset: length,
+    // Back and Forward (`MainToolbar`'s `nav-*`): each half usable or dimmed, and where each goes.
+    nav-back-on: bool,
+    nav-forward-on: bool,
+    nav-back-label: string,
+    nav-forward-label: string,
 }
 
 export component MainToolbar inherits Rectangle {
@@ -51,6 +188,11 @@ export component MainToolbar inherits Rectangle {
     in property <bool> cache-meter-show;
     in property <float> chrome-eff;
     in property <bool> compare;
+    // The Library is shown: the Compare button opens a photo in the photo view's Compare (the window's
+    // `library-compare`), and looks as in the photo view with Compare off; `compare-library-on`: there is a photo to open
+    // and the Library's list holds two photos. Fed to the Mac's own bar too, which has no `library-view`.
+    in property <bool> compare-in-library: false;
+    in property <bool> compare-library-on: false;
     in property <int> count-all;
     in property <int> count-picks;
     in property <int> count-rejects;
@@ -62,10 +204,99 @@ export component MainToolbar inherits Rectangle {
     in property <string> hud-pos;
     in property <string> hud-pos-widest-a;
     in property <string> hud-pos-widest-b;
+    // The order in use of a Library's photos (main_window.slint, `order-in-use`): the photo counter's icon.
+    in property <int> order-in-use: 0;
     in property <bool> immersive;
+    // The way between the photo view and the Library (17 November 2026; SPEC-B3-step6bc section 1, ruling 1; the
+    // owner, 3 November: "Title bar: in the Library, a two-way switch: Photo | Library. In the photo view, the normal
+    // three separate buttons: filmstrip, grid, and one Library button."). `library-view` is the window's one state of
+    // which view is shown. In the photo view a third section button, Library (never lit), stands after filmstrip and
+    // grid and asks for the Library (`action("library")`); in the Library the three give way to the `ViewSwitch`, whose
+    // Photo half asks for the photo view (`action("photo-view")`).
+    in property <bool> library-view: false;
+    // THE FRONT PAGE OF FOLDER CARDS (stage 6, 29 November 2026; front_page.slint). `front-page`: the page is shown on the
+    // photo side (the window's `front-page-open`). Then the Photo | Library switch stands in the row with its Photo half
+    // lit (the owner, 27 November 2026: the Photo half "is lit on a front page"), its Library half opening the Library on
+    // the page's folder, and the folder row works as on any folder; every control that acts on a photo stays as on the
+    // empty screen.
+    in property <bool> front-page: false;
+    // BACK AND FORWARD (register NV2 to NV4; the window's `nav-*`, Rust's `front_nav`): ONE control of two square
+    // slices (`NavPair`, hud.slint), FIRST in the centre group, before the view buttons, ALWAYS, in the photo view, on
+    // a front page and in the Library (the owner, 2 December 2026: "always show but dimmed when nowhere to go"). Each
+    // half usable or dimmed (`nav-back-on`, `nav-forward-on`; both dimmed at the start); the tooltips' words are composed here from where each goes (the folder's own
+    // name: "Back to 2026", the front page's Back arrow's words, which this control's Back replaces); a press on a
+    // usable half is `nav` (true: Forward). It is a member of the centre group: its room (`nav-room`, always taken, so
+    // it never moves the row) is in every seam and the path's reservation as the Library button's is, so the row of
+    // folders Rust decides (`title_row::decide`, from `TbRow`'s rooms) has the room the bar really gives it.
+    in property <bool> nav-back-on: false;
+    in property <bool> nav-forward-on: false;
+    in property <string> nav-back-label;
+    in property <string> nav-forward-label;
+    callback nav(bool);
+    // Settings, DEVELOPER, "Title bar" (22 November 2026, for the owner to compare): the right part's way on the new
+    // glass's bar: 0 "Today", 1 "Glass pills" (way A), 2 "Dark pills" (way B). `way` is it while the bar is the new
+    // glass's (the soft edge beneath it), else 0: a solid bar, legacy blur and the Mac's separate title bar are today's.
+    in property <int> tb-way: 0;
+    property <int> way: root.glass ? root.tb-way : 0;
+    // THE BAR'S CHOSEN FILL in "Glass pills" and "Dark pills": the title bar's light blue (`Theme.accent-title-bar`, the
+    // accent at 22 %: the owner's pick of 24 November 2026, variant B), flat, on every lit or chosen piece of the bar (the
+    // lit filmstrip and grid buttons, the switch's chosen half, the lit Settings, Browse speed, Review and Compare
+    // buttons; the active folder has no piece: `TbRowItem`); in "Today" the soft accent (`Theme.accent-soft`), as before.
+    // The owner, 22 November 2026: "1A(but the buttons for opening panels like settings'
+    // active state stays flat like the active folder highlighting in filepath); 2C; 3D(overrides 1A if conflict)", and of
+    // Dark pills, 24 November 2026: "the small buttons are confirmed to be flat similar to the old design before the new
+    // file path". The Notifications bell keeps the soft accent in every way (no word of the owner's names it).
+    property <color> chosen-fill: root.way != 0 ? Theme.accent-title-bar : Theme.accent-soft;
+    // Which pieces of the bar are mounted this frame (bit i = `TbGlass` slot i; structs.slint lists the slots), from the
+    // same named mount conditions the `if`s below read. Rust plans a glass piece only while its bit is set; the window
+    // draws a fill piece only while its bit is set.
+    property <int> tb-live: root.way == 1
+        ? ((hudclip.film-mount ? 3 : 0) + (hudclip.lib-mount ? 4 : 0)
+            + (hudclip.pill-show ? 8 : 0) + (hudclip.pos-mount ? 16 : 0) + (hudclip.counts-mount ? 96 : 0)
+            + (hudclip.switch-mount ? 128 : 0) + (hudclip.nav-mount ? 256 : 0))
+        : root.way == 2
+        ? ((hudclip.pill-show ? 8 : 0) + (hudclip.switch-mount ? 128 : 0))
+        : 0;
+    init => { TbGlass.live = root.tb-live; }
+    changed tb-live => { TbGlass.live = root.tb-live; }
+    // The row of folders (Rust, `title_row`): the row as shown, each name with its path (the piece is as wide as it),
+    // and whether it has an active folder.
+    in property <[TbItem]> tb-row;
+    in property <bool> tb-row-active;
+    // A press on a folder's name (the owner, 22 November 2026: "2, but right click on it can copy the path until the
+    // clicked folder level"): 0 open that folder, 1 copy that folder's path.
+    callback crumb(int, string);
+    callback row-photo(string);
+    in property <bool> bar-menu-open;
+    callback dismiss-bar-menus();
+    // The row's menus. A click on a folder's "›" asks for that folder's menu (`row-menu`: the folder's path, whether
+    // it is the open folder's parent and whether it is the row's active folder), a click on a "…" for the list of the names it stands for (`row-list`, with the "…"'s
+    // place in the row); each passes where its highlight begins (x in the window: the arrow's part, the "…"'s wash)
+    // and the bar's height, as the counter passes its own to the Sort menu, and the window toggles the menu under it.
+    // `row-menu-open` with `row-menu-path` (the folder whose menu is open) keeps that folder's arrow turned and lit;
+    // `row-list-at` (the place of the "…" whose list is open, -1 for none) keeps that "…"'s wash.
+    // `row-hover` says which folder of the row the pointer is on (its path; "" for none), each time it changes: Rust
+    // asks for that folder's names then, so its menu opens with them (`row_menu.rs`).
+    callback row-menu(string, bool, bool, float, float);
+    callback row-list(int, float, float);
+    callback row-hover(string);
+    in property <bool> row-menu-open: false;
+    in property <string> row-menu-path;
+    in property <int> row-list-at: -1;
+    // The width of a cell of the switch (main_window.slint, `view-cell`, where its number lives).
+    in property <length> view-cell;
+    // The photo view's Library button's own width, 38 px in `Theme.view-px`'s real pixels (the owner, 17 and 18
+    // November 2026: "a bit bigger", then "38px"): the button and its room in the row (`lib-room`) follow it.
+    property <length> lib-width: 38px;
+    // The Folders panel is open: the folder button is lit, as its neighbours are for their panels.
+    in property <bool> folders-open;
     in property <bool> loading-open;
     in property <bool> maximized;
     in property <bool> modal-blocking;
+    // A8 (A3): how many dialogs' dims lie over the bar (the host's `dlg-dims`). Each one's piece over the bar is drawn
+    // here, over the bar's own background (or what shows through it with the soft edge) and under every item, so
+    // the live items keep their full ink and the blocked ones their built 35 %; it takes no input.
+    in property <int> dim-layers: 0;
     in property <bool> motion-ui;
     in property <bool> native-window-controls;
     in property <bool> notif-open;
@@ -73,11 +304,22 @@ export component MainToolbar inherits Rectangle {
     in property <string> path-dir;
     in property <string> path-mid;
     in property <string> path-text;
+    in property <string> path-tip-text;
     in property <bool> sel-open;
     in property <bool> settings-open;
     in property <length> titlebar-h;
     in property <length> titlebar-leading-inset;
+    // A3c: false while the soft edge's title-bar band lies beneath the bar (its background gives way to the band).
+    in property <bool> solid: true;
+    // A7 (16 November 2026): with the soft edge beneath the bar, its pieces are glass (the chosen sketch's group "hud",
+    // Figma `1248:11677`; see `HudChip.glass`, `SectionChip.glass` and the path piece below) and its icons are the glass
+    // white (IC13 C: `#f7f7f7` on glass and the soft edge). With the bar solid, everything as before.
+    property <bool> glass: !root.solid;
+    property <color> ink: root.glass ? Theme.icon-glass : Theme.icon;
     callback action(string, float, float);
+    // Whether the bar's empty area holds a press that has begun a window drag (`drag.dragging`), for the window's
+    // `titlebar-dragging`.
+    out property <bool> window-dragging: drag.dragging;
     callback meter-hover(bool, float, float);
     callback dbg-chips-log(float, float, float, bool, bool, float, int, bool, bool);
     // 2026-09-25 (owner, Mac title-bar toolbar, option 1): a bar-wash button's CELL is its square
@@ -87,17 +329,24 @@ export component MainToolbar inherits Rectangle {
     property <length> bar-cell-w: root.titlebar-h - 4px;
 
             height: root.titlebar-h;
-            opacity: root.chrome-eff; // M6 fade
-            background: Theme.base;
+            // THE BAR'S FADE (`chrome-eff`, M6) IS SET WHERE THE BAR IS USED, NOT HERE: an `opacity` binding on a
+            // component's top element makes the interface compiler copy the whole component into every use (Slint
+            // 1.17, `component_requires_inlining`; `MenuItem`'s note in menu.slint). Both uses (main_window.slint,
+            // mac_toolbar.slint) say `opacity: self.chrome-eff;`, which draws exactly what the binding here drew.
+            background: root.solid ? Theme.base : transparent;
+                for _ in root.dim-layers : DialogDim { ramp: true; wy: 0px; x: 0px; y: 0px; width: root.width; height: root.height; }
                 drag := TouchArea {
                     enabled: !root.immersive; // M6 gate: dies the frame immersive engages (the fade is visual-only)
                     // Start the OS window-drag only on actual movement, not on a bare
-                    // click. A bare click used to enter Windows' modal move loop, which
-                    // then captured held arrow keys to MOVE (and so un-maximize) the
+                    // click. A bare click would enter Windows' modal move loop, which
+                    // captures held arrow keys to MOVE (and so un-maximize) the
                     // window — the "holding an arrow restores the window" bug.
                     property <bool> dragging: false;
+                    // Off at a new press, and when the press is cancelled: on a Mac, after a window drag whose release
+                    // never comes, the backend ends the press with an Exit (`falcon_mac_pointer.rs`), which this area
+                    // hears as a cancel.
                     pointer-event(e) => {
-                        if (e.kind == PointerEventKind.down) { self.dragging = false; }
+                        if (e.kind == PointerEventKind.down || e.kind == PointerEventKind.cancel) { self.dragging = false; }
                     }
                     moved => {
                         if (self.pressed && !self.dragging) {
@@ -115,10 +364,8 @@ export component MainToolbar inherits Rectangle {
                     // v0.8.180 (owner fix, second look): the 2px lead-in completes the uniform-4px
                     // promise at the WINDOW EDGE — the first cell's wash is inset 2px within its
                     // cell, so without this the leftmost visible gap read 2px against 4px
-                    // everywhere else. v1.0 MERGE (F1-6, the post-merge sweep): the total this line
-                    // used to quote (2 + 282 = 284) was the pre-v0.8.180 cell pitch. The five bar
-                    // buttons are 40 px cells now, so the left group is 2 + 5×40 + 62 = 264 inside
-                    // hudclip's UNCHANGED 286 px reservation (22 px slack; tiers untouched).
+                    // everywhere else. The five bar buttons are 40 px cells, so the left group is
+                    // 2 + 5×40 + 62 = 264 inside hudclip's 286 px reservation (22 px slack).
                     // v1.0 MERGE (F1-5 / owner default L2): KEEP BOTH, IN THIS ORDER, and the mac
                     // Settings-centre pin depends on the SUM. `native_window_controls_shift_cluster
                     // _and_inert_inset` asserts the first cell's centre is 102 with an 80px inset:
@@ -140,15 +387,16 @@ export component MainToolbar inherits Rectangle {
                     // construction (nothing interactive mounts left of the inset).
                     if root.native-window-controls : Rectangle { width: root.titlebar-leading-inset; }
                     IconBtn {
-                        width: root.bar-cell-w; radius: 0; hit: !root.immersive && !root.modal-blocking; bar: true; // 40x44 cell (44px bar) -> the 2/4px-inset wash is a TRUE 36px rounded square (uniform 4px gaps, v0.8.180 owner ruling)
+                        width: root.bar-cell-w; radius: 0; hit: !root.immersive && !root.modal-blocking; bar: true; on-glass: root.glass; // 40x44 cell (44px bar) -> the 2/4px-inset wash is a TRUE 36px rounded square (uniform 4px gaps, v0.8.180 owner ruling)
                         // v0.8.120 (design-sweep O8): the panel this button opens mounts BELOW every
-                        // scrim-bearing modal, so under an open dialog it used to appear as a
-                        // full-height glass panel at ~33% brightness that is completely inert — its
+                        // scrim-bearing modal, so under an open dialog it would appear as a
+                        // full-height panel at ~33% brightness that is completely inert — its
                         // own close X included — with no cue explaining why. `hit: false` lets the
                         // press through to the bar (window drag) instead of swallowing it; `enabled`
                         // is the P5 mute so the state is VISIBLE rather than discovered by clicking.
                         enabled: !root.modal-blocking;
                         active: root.settings-open;
+                        active-fill: root.chosen-fill;
                         tip: @tr("falcon" => "Settings"); // G11 (v0.8.44): delayed tooltip — the asterisk glyph STAYS (user decision)
                         // v0.8.68 (D-audit FIX 4): close the welcome FIRST so this panel doesn't mount
                         // behind the modal scrim (invisible until welcome closes). welcome-open=false is
@@ -181,53 +429,49 @@ export component MainToolbar inherits Rectangle {
                         // 0.85, a 16px box at 14.6/16 = 0.9125, and the ratio is exactly that factor.
                         // Measured both ways in the rig: the ink stays 8.5 × 10.2 logical px and its
                         // centre moves from (19.5, 21.5) to (20, 22) — dead centre of the cell.
-                        astpath := Path {
-                            x: (parent.width - 16px) / 2;
-                            y: (parent.height - 16px) / 2;
-                            width: 16px; height: 16px; viewbox-width: 16; viewbox-height: 16;
-                            stroke: Theme.text-dim; stroke-width: Theme.icon-stroke;
-                            MoveTo { x: 8; y: 2.410959; } LineTo { x: 8; y: 13.589041; }
-                            MoveTo { x: 3.342466; y: 4.926027; } LineTo { x: 12.657534; y: 11.073973; }
-                            MoveTo { x: 12.657534; y: 4.926027; } LineTo { x: 3.342466; y: 11.073973; }
+                        // A2 (15 November 2026; 5b row 13 B): the set's asterisk, drawn 1:1 and centred (glyphs.slint).
+                        astpath := AsteriskGlyph {
+                            x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2;
+                            width: 16px; height: 16px; tint: root.ink;
                         }
                     }
                     IconBtn {
-                        width: root.bar-cell-w; radius: 0; hit: !root.immersive && !root.modal-blocking; bar: true; // 40x44 cell (44px bar) -> the 2/4px-inset wash is a TRUE 36px rounded square (uniform 4px gaps, v0.8.180 owner ruling)
+                        width: root.bar-cell-w; radius: 0; hit: !root.immersive && !root.modal-blocking; bar: true; on-glass: root.glass; // 40x44 cell (44px bar) -> the 2/4px-inset wash is a TRUE 36px rounded square (uniform 4px gaps, v0.8.180 owner ruling)
                         // v0.8.120 (design-sweep O8): the panel this button opens mounts BELOW every
-                        // scrim-bearing modal, so under an open dialog it used to appear as a
-                        // full-height glass panel at ~33% brightness that is completely inert — its
+                        // scrim-bearing modal, so under an open dialog it would appear as a
+                        // full-height panel at ~33% brightness that is completely inert — its
                         // own close X included — with no cue explaining why. `hit: false` lets the
                         // press through to the bar (window drag) instead of swallowing it; `enabled`
                         // is the P5 mute so the state is VISIBLE rather than discovered by clicking.
                         enabled: !root.modal-blocking;
                         active: root.loading-open;
+                        active-fill: root.chosen-fill;
                         tip: @tr("falcon" => "Browse speed"); // G11 (v0.8.44): delayed tooltip
                         clicked => { root.action("speed", 0, root.height / 1px); } // v0.8.14 (Item 2): one top-left panel at a time; panel-switch (M5) recorded BEFORE the flips; v0.8.68 (D-audit FIX 4): close welcome first (no-op when closed) so the panel isn't mounted behind the modal; v0.8.120 (Y75): + the shared bar-menu close
-                        Path {
-                            x: (parent.width - 14px) / 2; y: (parent.height - 14px) / 2;
-                            width: 14px; height: 14px; viewbox-width: 16; viewbox-height: 16;
-                            stroke: Theme.text-dim; stroke-width: Theme.icon-stroke; fill: transparent;
-                            MoveTo { x: 3; y: 3; } LineTo { x: 8; y: 8; } LineTo { x: 3; y: 13; }
-                            MoveTo { x: 8; y: 3; } LineTo { x: 13; y: 8; } LineTo { x: 8; y: 13; }
+                        // A9 (16 November 2026): the double chevron, softened (`SpeedGlyph`).
+                        SpeedGlyph {
+                            x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2;
+                            width: 16px; height: 16px; tint: root.ink;
                         }
                     }
-                    // Open a folder (native picker) — the primary way to load photos on
-                    // any machine (no hardcoded path). Also reachable from the empty-state.
+                    // THE FOLDER ICON: it opens the Folders panel, and closes it again (the owner, 30 November 2026:
+                    // "a, the old image/folder should be gone from every place there's no point of keeping any of it
+                    // as its purpose is covered by the folders panel"); the panel's own "Open folder…" and "Open
+                    // image…" open a folder or a photo. The window decides it (`toolbar-action`, "folders").
                     IconBtn {
-                        // v0.8.131 (JV1 / F-P7): + the modal-blocking gate its two neighbours have.
-                        // A folder swap was reachable from UNDER the export sheet and every other
-                        // scrim-bearing modal — the one action that invalidates a dialog's captured
-                        // set while the dialog is still on screen asking about it. The hit gate passes the
-                        // press through to the bar (window drag) and the enabled mute makes the state
-                        // visible rather than discovered by clicking (the O8 pattern, verbatim).
-                        width: root.bar-cell-w; radius: 0; hit: !root.immersive && !root.modal-blocking; bar: true; // 40x44 cell (44px bar) -> the 2/4px-inset wash is a TRUE 36px rounded square (uniform 4px gaps, v0.8.180 owner ruling)
+                        // The modal-blocking gate its two neighbours have: a folder opened from UNDER the export sheet or
+                        // any other scrim-bearing modal would invalidate a dialog's captured set while the dialog is on
+                        // screen. The hit gate passes the press through to the bar (window drag) and the enabled mute
+                        // makes the state visible rather than discovered by clicking (the O8 pattern).
+                        width: root.bar-cell-w; radius: 0; hit: !root.immersive && !root.modal-blocking; bar: true; on-glass: root.glass; // 40x44 cell (44px bar) -> the 2/4px-inset wash is a TRUE 36px rounded square (uniform 4px gaps, v0.8.180 owner ruling)
                         enabled: !root.modal-blocking;
-                        tip: @tr("falcon" => "Open…"); // G11 delayed tooltip; v0.8.65 (C3/M6): honest label — the button now offers Image | Folder
-                        // v0.8.65 (C3/M6): rfd has no combined file+folder dialog, so the button
-                        // opens a small two-option menu (the sort-menu overlay grammar) instead of a
-                        // file picker pretending to cover both. Anchored at this button's ax (the
-                        // x=0-TouchArea absolute-position rule); one title-bar menu at a time.
-                        clicked => { root.action("open", self.ax / 1px, root.height / 1px); }
+                        // Lit while its panel is open, like Settings, Browse speed and Review (the owner, 7 December 2026:
+                        // "the folder button icon did not highlight like the rest (settings, etc.) when the folder panel is
+                        // open. fix it").
+                        active: root.folders-open;
+                        active-fill: root.chosen-fill;
+                        tip: @tr("falcon" => "Folders panel"); // G11 delayed tooltip: the panel it opens (the main session's first idea, shown to the owner beside "Open…")
+                        clicked => { root.action("folders", self.ax / 1px, root.height / 1px); }
                         // ── v0.8.191 (W7-b, owner report 08-16): THE BOX WAS CENTRED; THE DRAWING
                         //    INSIDE IT WAS NOT. ────────────────────────────────────────────
                         // The 16px element box divides the 40 × 44 cell exactly, and Slint maps the
@@ -244,26 +488,24 @@ export component MainToolbar inherits Rectangle {
                         // reported, and moving it is not this item's ruling. The two copies now
                         // differ by 0.75 viewbox units; hoisting them into one `FolderGlyph` is in
                         // the v0.8.191 close as an owner line, not taken here.
-                        Path {
+                        // A2: the set's folder, drawn 1:1 and centred (glyphs.slint `FolderGlyph`).
+                        FolderGlyph {
                             x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2;
-                            width: 16px; height: 16px; viewbox-width: 16; viewbox-height: 16;
-                            stroke: Theme.text-dim; stroke-width: Theme.icon-stroke; fill: transparent;
-                            MoveTo { x: 2; y: 4.25; } LineTo { x: 6; y: 4.25; } LineTo { x: 7.4; y: 5.65; }
-                            LineTo { x: 14; y: 5.65; } LineTo { x: 14; y: 11.75; } LineTo { x: 2; y: 11.75; }
-                            LineTo { x: 2; y: 4.25; }
+                            width: 16px; height: 16px; tint: root.ink;
                         }
                     }
                     // Selection / cull-management panel (flags, rejects, copy/move).
                     IconBtn {
-                        width: root.bar-cell-w; radius: 0; hit: !root.immersive && !root.modal-blocking; bar: true; // 40x44 cell (44px bar) -> the 2/4px-inset wash is a TRUE 36px rounded square (uniform 4px gaps, v0.8.180 owner ruling)
+                        width: root.bar-cell-w; radius: 0; hit: !root.immersive && !root.modal-blocking; bar: true; on-glass: root.glass; // 40x44 cell (44px bar) -> the 2/4px-inset wash is a TRUE 36px rounded square (uniform 4px gaps, v0.8.180 owner ruling)
                         // v0.8.120 (design-sweep O8): the panel this button opens mounts BELOW every
-                        // scrim-bearing modal, so under an open dialog it used to appear as a
-                        // full-height glass panel at ~33% brightness that is completely inert — its
+                        // scrim-bearing modal, so under an open dialog it would appear as a
+                        // full-height panel at ~33% brightness that is completely inert — its
                         // own close X included — with no cue explaining why. `hit: false` lets the
                         // press through to the bar (window drag) instead of swallowing it; `enabled`
                         // is the P5 mute so the state is VISIBLE rather than discovered by clicking.
-                        enabled: !root.modal-blocking;
+                        enabled: !root.modal-blocking; // in the Library too: the Review panel works over the Library
                         active: root.sel-open;
+                        active-fill: root.chosen-fill;
                         tip: @tr("falcon" => "Review"); // G11 (v0.8.44): delayed tooltip
                         clicked => { root.action("review", 0, root.height / 1px); } // v0.8.38 (G6): shared exclusivity toggle (keyboard 's' + this button); v0.8.68 (D-audit FIX 4): close welcome first (no-op when closed) so the panel isn't mounted behind the modal; v0.8.120 (Y75): + the shared bar-menu close
                         // ── v0.8.191 (W7-d): THE SHARED `FlagGlyph`, NOT A SEVENTH COPY OF IT. ────
@@ -282,13 +524,14 @@ export component MainToolbar inherits Rectangle {
                         FlagGlyph {
                             x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2;
                             width: 16px; height: 16px;
-                            tint: Theme.text-dim;
+                            tint: root.ink;
                         }
                     }
                     // A | B compare (side-by-side focus check) — disabled with < 2 shots.
                     IconBtn {
-                        width: root.bar-cell-w; radius: 0; hit: !root.immersive; bar: true; // 40x44 cell (44px bar) -> the 2/4px-inset wash is a TRUE 36px rounded square (uniform 4px gaps, v0.8.180 owner ruling)
-                        active: root.compare;
+                        width: root.bar-cell-w; radius: 0; hit: !root.immersive; bar: true; on-glass: root.glass; // 40x44 cell (44px bar) -> the 2/4px-inset wash is a TRUE 36px rounded square (uniform 4px gaps, v0.8.180 owner ruling)
+                        active: root.compare && !root.compare-in-library; // the Library: the photo view's Compare is not shown there, so the button is not lit
+                        active-fill: root.chosen-fill;
                         // v0.8.119 (design-sweep O2/Y55): the folder truth, NOT `film.length`.
                         // `root.film` is the VIRTUALIZED strip window — step_filmstrip sizes it
                         // from the viewport (>=5 slots, ~15 at a 1200px stage) and pads the
@@ -302,7 +545,7 @@ export component MainToolbar inherits Rectangle {
                         // this reason (it changes `current` behind the scrim); this button drove the
                         // same body while fully lit. `enabled` is the P5 mute, so the state is
                         // visible rather than discovered by clicking — the O8 rule, sixth invoker.
-                        enabled: (root.count-all >= 2 || root.compare) && !root.modal-blocking; // P5: needs >=2 shots (or already comparing -> can always toggle off)
+                        enabled: (root.compare-in-library ? root.compare-library-on : (root.count-all >= 2 || root.compare)) && !root.modal-blocking; // the Library: a photo to open and two photos in its list. P5: needs >=2 shots (or already comparing -> can always toggle off)
                         // v0.8.154 (A1, owner ruling Q2): a DISABLED title-bar button says WHY, in
                         // its tooltip, while it is disabled — "Compare: needs 2 photos" is the
                         // ruling's own example. The two disabling terms are the `enabled` line
@@ -323,17 +566,15 @@ export component MainToolbar inherits Rectangle {
                         // now speak. (Making the other five hoverable-while-disabled would swallow
                         // the drag press that O8 deliberately lets through — a ruled behaviour, not
                         // a gap to close here.)
-                        tip: (root.count-all < 2 && !root.compare) ? @tr("falcon" => "Compare A/B — needs 2 photos")
+                        tip: (root.count-all < 2 && (root.compare-in-library || !root.compare)) ? @tr("falcon" => "Compare A/B — needs 2 photos")
                            : (root.modal-blocking ? @tr("falcon" => "Compare A/B — close the dialog first")
                            : @tr("falcon" => "Compare A/B")); // G11 (v0.8.44): delayed tooltip; v0.8.154 (A1): state-derived
                         clicked => { root.action("compare", 0, root.height / 1px); } // v0.8.120 (Y75)
-                        Path {
+                        // IC1 (14 November 2026): two separate panes with a gap (was one box split by a line).
+                        CompareGlyph {
                             x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2;
-                            width: 16px; height: 16px; viewbox-width: 16; viewbox-height: 16;
-                            stroke: root.compare ? Theme.accent : Theme.text-dim; stroke-width: Theme.icon-stroke; fill: transparent;
-                            MoveTo { x: 2.5; y: 3.5; } LineTo { x: 13.5; y: 3.5; } LineTo { x: 13.5; y: 12.5; }
-                            LineTo { x: 2.5; y: 12.5; } LineTo { x: 2.5; y: 3.5; }
-                            MoveTo { x: 8; y: 3.5; } LineTo { x: 8; y: 12.5; }
+                            width: 16px; height: 16px;
+                            tint: root.compare && !root.compare-in-library ? Theme.accent : root.ink;
                         }
                     }
                     // Cache-status meter — one fixed-width bar split into a BEHIND (left) and AHEAD
@@ -371,10 +612,17 @@ export component MainToolbar inherits Rectangle {
                     //
                     // `cmeter` is named for the rig: the leaf rows measure the meter's OUTER footprint
                     // in both postures, and an element with no id cannot be found at all.
-                    if root.cache-meter-show && hudclip.ctrl-show && !root.native-window-controls : cmeter := CacheMeter {
+                    //
+                    // 5 December 2026 (the owner's answer 7B) and 6 December 2026 (message 852: "the leaf
+                    // always shows when eco is on, regardless of photo open or not"): when the bar hides, over
+                    // photos or with no photo open, the meter stays mounted for the Eco leaf alone while Eco is
+                    // in effect (`efficiency-leaf`): `bar-shown` unmounts the halves and the dot, and the leaf
+                    // keeps its place.
+                    if (root.cache-meter-show || root.efficiency-leaf) && hudclip.ctrl-show && !root.native-window-controls : cmeter := CacheMeter {
                         len-before: root.cache-len-before; len-after: root.cache-len-after;
                         frac-before: root.cache-frac-before; frac-after: root.cache-frac-after;
                         leaf: root.efficiency-leaf;
+                        bar-shown: root.cache-meter-show;
                         hit: !root.immersive; // M6 gate (root's changed immersive also resets the hover flag)
                         hover-changed(h, cx) => { root.meter-hover(h, cx / 1px, root.height / 1px); }
                     }
@@ -382,15 +630,10 @@ export component MainToolbar inherits Rectangle {
                     // preferred width). The path text is positioned ABSOLUTELY below,
                     // OUTSIDE this layout — see the long note there.
                     Rectangle { horizontal-stretch: 1; min-width: 0px; preferred-width: 0px; }
-                    // v1.0 MERGE [A-4] / owner default L3 — THE MAC BATTERY LEAF RETIRED HERE.
-                    // v0.9.60 (W2-4) mounted a 24 px battery-saver leaf in this slot, BOOT-LATCHED from IOKit's
-                    // providing power source (an L43 live-but-irreversible latch, F3-3). The v1.0 trunk answers
-                    // the same question LIVE — `support::power_probe()` now has a macOS arm over the very probe
-                    // that latch read — and the owner ruled ONE leaf for the title bar: the wave-2 leaf INSIDE
-                    // the preload meter (`CacheMeter.leaf`, hud.slint), on both platforms. So this cell, its
-                    // `battery-saver` / `battery-tip` properties, its L22 unmount observer and the 24 px term in
-                    // the right reservation below all go together. The mac low-power ADAPTER pick is untouched
-                    // (Apple Silicon is single-adapter; boot-only, and documented where it is chosen).
+                    // ONE LEAF FOR THE TITLE BAR (v1.0 merge, A-4 / owner default L3): the power-saver leaf is
+                    // the one INSIDE the preload meter (`CacheMeter.leaf`, hud.slint), on both platforms, read
+                    // LIVE (`power_probe()` in power_modes.rs has a macOS arm). This row holds no leaf cell of its own,
+                    // and the right reservation below has no term for one.
                     // v0.9.59 (OWNER RULING 08-02, S4b): the macOS anchor for the cache meter —
                     // immediately LEFT of the bell. The two gates are mutually exclusive, so exactly
                     // one instance ever exists and `cache-meter-cx` can never be written by two
@@ -398,19 +641,20 @@ export component MainToolbar inherits Rectangle {
                     // 286 → 224 and its right margin grows 48 → 110 under native window controls, so
                     // the centre BAND WIDTH is unchanged (W − 414) and every tier threshold below
                     // stands exactly as pinned.
-                    if root.cache-meter-show && hudclip.ctrl-show && root.native-window-controls : CacheMeter {
+                    if (root.cache-meter-show || root.efficiency-leaf) && hudclip.ctrl-show && root.native-window-controls : CacheMeter {
                         len-before: root.cache-len-before; len-after: root.cache-len-after;
                         frac-before: root.cache-frac-before; frac-after: root.cache-frac-after;
                         leaf: root.efficiency-leaf;
+                        bar-shown: root.cache-meter-show;
                         hit: !root.immersive;
                         hover-changed(h, cx) => { root.meter-hover(h, cx / 1px, root.height / 1px); }
                     }
                     // Events / notifications centre — the unified top-right sink for all warnings + results.
                     IconBtn {
-                        width: root.bar-cell-w; radius: 0; hit: !root.immersive && !root.modal-blocking; bar: true; // 40x44 cell (44px bar) -> the 2/4px-inset wash is a TRUE 36px rounded square (uniform 4px gaps, v0.8.180 owner ruling)
+                        width: root.bar-cell-w; radius: 0; hit: !root.immersive && !root.modal-blocking; bar: true; on-glass: root.glass; // 40x44 cell (44px bar) -> the 2/4px-inset wash is a TRUE 36px rounded square (uniform 4px gaps, v0.8.180 owner ruling)
                         // v0.8.120 (design-sweep O8): the panel this button opens mounts BELOW every
-                        // scrim-bearing modal, so under an open dialog it used to appear as a
-                        // full-height glass panel at ~33% brightness that is completely inert — its
+                        // scrim-bearing modal, so under an open dialog it would appear as a
+                        // full-height panel at ~33% brightness that is completely inert — its
                         // own close X included — with no cue explaining why. `hit: false` lets the
                         // press through to the bar (window drag) instead of swallowing it; `enabled`
                         // is the P5 mute so the state is VISIBLE rather than discovered by clicking.
@@ -423,14 +667,11 @@ export component MainToolbar inherits Rectangle {
                         // smaller — the polyline spanned y 3.6..13, centre 8.3 against the viewbox's
                         // 8, so the ink drew 0.3 units = 0.41 device px low at 150% in a box that is
                         // itself exactly centred. Every y drops 0.3; the shape is untouched.
-                        Path {
+                        // IC1 (14 November 2026): the design refresh's bell with a round dome (was a pointed roof).
+                        BellGlyph {
                             x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2;
-                            width: 16px; height: 16px; viewbox-width: 16; viewbox-height: 16;
-                            stroke: root.notif-unread > 0 ? Theme.warn : Theme.text-dim; stroke-width: Theme.icon-stroke; fill: transparent;
-                            MoveTo { x: 3; y: 11.2; } LineTo { x: 13; y: 11.2; }
-                            MoveTo { x: 4.6; y: 11.2; } LineTo { x: 4.6; y: 7.3; } LineTo { x: 8; y: 3.3; }
-                            LineTo { x: 11.4; y: 7.3; } LineTo { x: 11.4; y: 11.2; }
-                            MoveTo { x: 6.7; y: 12.7; } LineTo { x: 9.3; y: 12.7; }
+                            width: 16px; height: 16px;
+                            tint: root.notif-unread > 0 ? Theme.warn : root.ink;
                         }
                         // unread badge
                         if root.notif-unread > 0 : unreadbadge := Rectangle {
@@ -487,19 +728,16 @@ export component MainToolbar inherits Rectangle {
                     // buttons, not caption buttons, and the Windows convention this ruling invokes
                     // distinguishes the two. [VD — he judges the pairing next feel-test.]
                     if !root.native-window-controls : IconBtn {
-                        width: 44px; radius: 0; hit: !root.immersive; circle: false; // 44x44 cell -> the wash IS the cell (R1)
+                        width: 44px; radius: 0; hit: !root.immersive; circle: false; on-glass: root.glass; // 44x44 cell -> the wash IS the cell (R1)
                         clicked => { root.action("minimize", 0, root.height / 1px); } // v0.8.120 (Y75): a minimise/restore leaves an anchored menu floating over whatever is under it
-                        Path {
+                        // A2: the set's minimise line, as wide as the maximise square (glyphs.slint `MinimiseGlyph`).
+                        MinimiseGlyph {
                             x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2;
-                            width: 16px; height: 16px; viewbox-width: 16; viewbox-height: 16;
-                            stroke: Theme.text-dim; stroke-width: Theme.icon-stroke;
-                            // v0.8.139 HOTFIX: 8px of ink, 18..26 in the cell — see the banner on
-                            // maximize below. (Was 3..13 = 10px, ending on device 25.5 / 40.5.)
-                            MoveTo { x: 4; y: 8; } LineTo { x: 12; y: 8; }
+                            width: 16px; height: 16px; tint: root.ink;
                         }
                     }
                     if !root.native-window-controls : IconBtn {
-                        width: 44px; radius: 0; hit: !root.immersive; circle: false; // 44x44 cell -> the wash IS the cell (R1)
+                        width: 44px; radius: 0; hit: !root.immersive; circle: false; on-glass: root.glass; // 44x44 cell -> the wash IS the cell (R1)
                         clicked => { root.action("maximize", 0, root.height / 1px); } // v0.8.120 (Y75): the resize invalidates the menu's anchor x
                         // ── v0.8.139 HOTFIX (OWNER, SIDE-BY-SIDE AGAINST WINDOWS EXPLORER): THE
                         //    THREE CAPTION GLYPHS ARE ONE 8px INK FAMILY. ────────────────────────
@@ -563,59 +801,44 @@ export component MainToolbar inherits Rectangle {
                         // square's 1.3px border): weight is M1, still held by the owner. This is
                         // size. The Rectangle border insets INWARD, so the square's outer boundary
                         // stays the crisp one M3 bought and the inner edge is still sub-pixel.
-                        if !root.maximized : Rectangle {
-                            x: (parent.width - 8px) / 2; y: (parent.height - 8px) / 2;
-                            width: 8px; height: 8px; background: transparent; border-radius: 1px;
-                            border-width: 1.3px; border-color: Theme.text-dim;
+                        // The design refresh's maximise square (the owner, 14 November 2026, "all six as drawn"): the
+                        // sheet's 9 px square with sharp corners in the house line, 3.5..12.5 of the same 16 box as the
+                        // minimise line and the close X (was an 8 px box with a 1.3 px border and 1 px corners). The
+                        // restore mark below is not in the sheet and is unchanged.
+                        // A2 (5b rows 3 B, 4 A and 14 A): the square 9.33 px between its line centres with round corners, and the
+                        // restore mark grown with it in the same line (glyphs.slint); both centred on the cell.
+                        if !root.maximized : MaximiseGlyph {
+                            x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2;
+                            width: 16px; height: 16px; tint: root.ink;
                         }
-                        if root.maximized : Rectangle {
-                            x: (parent.width - 8px) / 2; y: (parent.height - 8px) / 2;
-                            width: 8px; height: 8px;
-                            Path {
-                                width: 8px; height: 8px; viewbox-width: 8; viewbox-height: 8;
-                                stroke: Theme.text-dim; stroke-width: 1.3px; fill: transparent;
-                                MoveTo { x: 2; y: 2; } LineTo { x: 2; y: 0; } LineTo { x: 8; y: 0; }
-                                LineTo { x: 8; y: 6; } LineTo { x: 6; y: 6; }
-                            }
-                            Rectangle {
-                                x: 0; y: 2px; width: 6px; height: 6px;
-                                background: transparent; border-width: 1.3px; border-color: Theme.text-dim; border-radius: 1px;
-                            }
+                        if root.maximized : RestoreGlyph {
+                            x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2;
+                            width: 16px; height: 16px; tint: root.ink;
                         }
                     }
                     if !root.native-window-controls : IconBtn {
                         // R1: the corner cell. `circle: false` keeps the SOLID red (the danger wash
                         // only softens for CIRCLE buttons), now filling the whole 44x44 cell; the
                         // winroot clip owns the top-right arc — see the banner on minimize above.
-                        width: 44px; radius: 0; hit: !root.immersive; danger: true; circle: false; // full-cell red (R1)
+                        width: 44px; radius: 0; hit: !root.immersive; danger: true; circle: false; on-glass: root.glass; // full-cell red (R1); A7: the red stays on glass
                         clicked => { root.action("close", 0, root.height / 1px); } // v0.8.120 (Y75): a REFUSED close (ops running / the rotation reminder) must not leave a menu over the reminder
-                        Path {
+                        // A2: the set's X with round ends, drawn 1:1 (glyphs.slint `CloseGlyph`).
+                        CloseGlyph {
                             x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2;
-                            width: 16px; height: 16px; viewbox-width: 16; viewbox-height: 16;
-                            stroke: Theme.text-dim; stroke-width: Theme.icon-stroke;
-                            // v0.8.139 HOTFIX: 8x8 of ink, 18..26 both axes — the banner on maximize.
-                            MoveTo { x: 4; y: 4; } LineTo { x: 12; y: 12; }
-                            MoveTo { x: 12; y: 4; } LineTo { x: 4; y: 12; }
+                            width: 16px; height: 16px; tint: root.ink;
                         }
                     }
                 }
                 // Centred path text, positioned ABSOLUTELY (NOT in the button layout),
-                // between the left and right button groups. Being
-                // ── v1.0 MERGE MICRO-TAIL [D-V2]: this line used to quote "the left (282px) and
-                // right (176px) button groups" — both pre-v0.8.180 numbers, and it sits a few lines
-                // above the F1-6 sweep in this same file that states the true ones. Two contradicting
-                // pairs in one region is worse than one stale pair, so the numbers come OUT of this
-                // sentence entirely and live in the ONE place that derives them (hudclip's
-                // reservation block): Windows left 2 + 5×40 + 62 = 264 of 286 and right 40 + 3×44 =
-                // 172 of 180; macOS left 2 + 5×40 = 202 of 224 and right 62 + 40 = 102 of 110. This
-                // text is positioned against the RESERVATIONS, which have not moved, so nothing here
-                // depended on the stale figures. (The fix tail's grep counted zero because it was
-                // spelled `4×44 = 176` — the v0.8.196 clippy-grep lesson, again: measure the thing,
-                // do not pattern-match one spelling of it.)
+                // between the left and right button groups (their widths live in the ONE place
+                // that derives them, hudclip's reservation block: Windows left 2 + 5×40 + 62 = 264
+                // of 286 and right 40 + 3×44 = 172 of 180; macOS left 2 + 5×40 = 202 of 224 and
+                // right 62 + 40 = 102 of 110; this text is positioned against the RESERVATIONS). Being
                 // outside any layout, its per-shot content can never change the window's
                 // layout constraints — the definitive fix for the scrub-un-maximize bug.
-                // (It sits above the stretchy spacer, which forwards drags to the
-                // titlebar TouchArea since Text isn't interactive.)
+                // (It sits above the stretchy spacer. The path piece takes its own presses, `pathta`:
+                // copy the path, open a folder; the window is dragged from the bar around it, by
+                // the `drag` TouchArea behind the button layout.)
                 // ── H6 culling HUD (v0.7.2): shortened path (click = copy, as before) + position /
                 // pick / reject CHIPS in the selection-panel grammar (well fill + hairline + glyphs;
                 // click opens the Selection panel). Centred as a GROUP between the button groups.
@@ -627,11 +850,10 @@ export component MainToolbar inherits Rectangle {
                 hudclip := Rectangle {
                     // F1: a clipping frame at the exact centre span, so HUD content can NEVER paint
                     // or hit-test past it onto the right-hand buttons (Slint layouts don't shrink
-                    // children below their content minimum and don't clip). v0.8.21 made the hide
-                    // set cover the WHOLE status cluster (buttons-only below one threshold);
-                    // v0.8.82 (owner) split that into TWO modes; v0.8.87 (owner) refines to FOUR
-                    // TIERS — T1 FULL / T2 NO-FILEPATH (the path pill unmounts first, the count
-                    // chips SURVIVE) / T3 TOGGLES-ONLY / T4 none — see the derivation below.
+                    // children below their content minimum and don't clip). As the band narrows it
+                    // gives up its members in FOUR TIERS — T1 FULL / T2 NO NUMBERS (the three numbers
+                    // leave first, the path keeps their room) / T3 TOGGLES-ONLY / T4 none — see the
+                    // tier banner below.
                     // v0.9.11: + titlebar-leading-inset (0 on Windows — the arithmetic below is
                     // byte-identical there) keeps this clip frame aligned with the inset-shifted
                     // left button group on macOS. v0.8.82 merge (the Mac double-penalty fix):
@@ -658,8 +880,8 @@ export component MainToolbar inherits Rectangle {
                     //   macOS    RIGHT  62 + 40 = 102 of 110 reserved
                     //
                     // The 62 cancels: the band is W − 224 − inset − 110 = W − 414 = exactly the
-                    // pre-move W − 286 − inset − 48, so the T1/T2/T3 seams (384/316/76) and their rig
-                    // pins are untouched by design rather than by luck.
+                    // pre-move W − 286 − inset − 48, so the tier gates below and their rig pins are
+                    // untouched by design rather than by luck.
                     //
                     // v0.9.60 (W2-4) → v1.0 MERGE [A-4] / owner default L3: THE `battery 24` TERM IS
                     // GONE. The branch's boot-latched battery-saver leaf took a 24 px cell out of the
@@ -676,58 +898,153 @@ export component MainToolbar inherits Rectangle {
                         - self.right-reserve);
                     height: parent.height;
                     clip: true;
-                    // v0.8.87 (owner: FOUR TIERS — refines the v0.8.82 two-mode split): the band
-                    // degrades INFORMATIONAL-FIRST as it narrows. Every element mounts under
-                    // EXACTLY ONE gate and the gates nest (pill-show ⇒ chips-show ⇒ ctrl-show),
-                    // so at each seam the mounted set differs by precisely one tier's elements:
-                    //   T1 FULL         (band ≥ 384): toggles + count chips + the path pill
-                    //   T2 NO-FILEPATH  (band ≥ 316): toggles + count chips — the pill unmounts
-                    //     FIRST; position/picks/rejects SURVIVE (v0.8.82 dropped them with it)
-                    //   T3 TOGGLES-ONLY (band ≥ 76):  filmstrip + grid SectionChips (the cache
-                    //     meter, in the LEFT cluster, shares this gate)
-                    //   T4 NONE         (band < 76):  buttons-only
-                    // v1.0 MERGE TAIL (architect addendum): the T3 seam is `ctrl-show: self.width
-                    // >= 76px` below and logic.md says 76; four comments in this file still said 72.
-                    // Comment-only — no threshold moved, and the four-tier rig row measures the
-                    // binding, not the prose. (The 72 px further down is the PATH PILL's width-step
-                    // ladder, a different number that stays.)
-                    // Thresholds are DERIVED constants, never live measurements (a mounted
-                    // element feeding its own mount condition would oscillate — the same rule
-                    // that keeps the 286/180 margins constant). The per-element budget
-                    // (rig-measured in hud_cluster_width_budget: sections 34+34, position 77
-                    // at the "8888/9999" templates, picks/rejects 65+65 at icon + "8888",
-                    // gaps 8, pill min tier 60; the constants keep the v0.8.82 rounded
-                    // allowances 84/68/68):
-                    //   T1 ≥ 384 — the pill's width cap (hudclip.width − 324) hits its 60px
-                    //     min tier exactly at 384, the invariant the old 300/280 pair kept and
-                    //     the reason this constant and the 324 reservation move only together.
-                    //     A >9999-shot folder's wider position chip can nudge past the constant
-                    //     (accepted, pre-existing class — the pill cap absorbs most of it).
-                    //   T2 ≥ 316 = T1 − 60 (pill min) − 8 (its gap): the same five fixed
-                    //     members + 4·8 gaps.
-                    //   T3 ≥ 76 = 34 + 8 + 34 EXACTLY (fixed widths — no headroom to spend).
-                    //     At the 560px window minimum the band is 560−286−180 = 94 ≥ 76, so
-                    //     the section toggles still survive down to the smallest window. Below
-                    //     76 (never reachable on Windows): buttons-only, exactly as before.
-                    //
-                    // ── v0.8.139 HOTFIX: THE SECTION CHIPS GREW 32 → 34 (owner report — the ──
-                    // icons were off centre and the host width is what centres them; see
-                    // hud.slint). +4px total across the cluster, and it lands differently on
-                    // the three seams because they were derived with different slack:
-                    //  · T3 was EXACT by construction, so it moves with the chips: 72 → 76.
-                    //  · T1/T2/324 keep their numbers. Their headroom was the ROUNDING UP of
-                    //    the three measured members (77/65/65 → 84/68/68 = 13px); the chips
-                    //    take 4 of it and 9px remain, so the measured need is 375 against the
-                    //    384 constant and 307 against 316. Moving them would shift the pill's
-                    //    mount seam and its elision ladder for no defect — and the 384 − 324 =
-                    //    60 invariant is only preserved if BOTH move, so neither does.
-                    //    (Pinned in hud_cluster_width_budget / hud_four_tier_flip_points.)
-                    // The 286/180 title-bar margins are NOT affected: those reserve the LEFT
-                    // and RIGHT ICON-BUTTON groups (44px cells + the 62px cache meter), and
-                    // the section chips live inside this centred band, not in either group.
-                    property <bool> pill-show: self.width >= 384px;
-                    property <bool> chips-show: self.width >= 316px;
-                    property <bool> ctrl-show: self.width >= 76px;
+                    // THE TIER BANNER: the band gives up its members INFORMATIONAL-FIRST as it narrows, in
+                    // FOUR TIERS. Left to right the band holds Back and Forward (`nav-room`), the view
+                    // buttons (`ctl-room`: filmstrip and grid with their gaps; the Library button's
+                    // `lib-room`; in the Library the switch, 74 px, stands in the room of the three), the
+                    // path's piece, and the three numbers (`nums-room`: the counter, picks, rejects and
+                    // their gaps; the counter's order icon has its own `order-room`).
+                    //   T1 FULL       (`chips-show`): everything.
+                    //   T1b COUNTER   (`pos-show`): the picks and the rejects leave FIRST; the photo counter
+                    //     stays and the path's piece takes their room (`cap-pos`).
+                    //   T2 NO NUMBERS (`pill-show`): the counter leaves too and the path's piece takes its
+                    //     room (`cap-free`).
+                    //   T3 TOGGLES-ONLY (`ctrl-show`): Back and Forward and the view buttons (the cache
+                    //     meter, in the LEFT cluster, shares this gate).
+                    //   T4 NONE: buttons-only (a Windows window below 646 px, 648 in legacy blur, at 100 %).
+                    // THE NUMBERS LEAVE BEFORE THE PATH GIVES ANYTHING UP (the owner, 6 December 2026,
+                    // message 856: "8 the 3 numbers", their pick for the smallest window, 960 px, where Back
+                    // and Forward left the path 66 px beside the numbers and its row gave up the open
+                    // folder's name, then the "…"). The numbers are in the bar only while, WITH them, the
+                    // path still shows all it shows before it starts to give way (`chips-show`): the row of
+                    // folders (ways A and B) its "…" where there are higher folders, the open folder's name
+                    // and the photo's name, each whole (Rust decides it from
+                    // the names it measures, in the same call that decides the row: `title_row::decide`,
+                    // `TbRow.nums-fit`); today's one-line path its FULL tier (the whole path, `mpathfull`).
+                    // Otherwise they leave and the path takes their room; only then does it shorten as
+                    // before (the row's names cut, then `title_row::narrowest`; the line's middle tier), and below its least
+                    // room (60 px, `cap-free`) it leaves too.
+                    // THE COUNTER STAYS LONGER (the owner, 6 December 2026, message 871: "it should keep the total count
+                    // (currrent/total button) for a while until the window is too narrow to hold the photo's name ... and
+                    // the flag/reject count buttons stay hidden early in narrow windows as is"): the picks and the rejects
+                    // leave by the rule above (`chips-show`, unchanged); the counter stays (`pos-show`) while, beside it
+                    // alone (`cap-pos`), the path still shows the photo's name whole: the row's "…" and the photo's name fit
+                    // there (`TbRow.pos-fit`, `title_row::decide`; meanwhile the photo's name keeps its whole room and the
+                    // open folder's name takes what is left, cut, then into the "…": message 874, "A with the fault
+                    // corrected"), the one-line path's whole or MIDDLE form fits (the main session's reading for legacy
+                    // blur and "Today"), and a title that is a folder's own path (`folder-words`) fits whole (the main
+                    // session's reading); a sentence keeps the old rule (the counter leaves with the other two).
+                    // NO FEEDBACK LOOP: every gate reads the band's own width and the words it measures
+                    // (the names, the path, the numbers' patterns), never a mounted member's width, so a
+                    // gate can never re-decide itself.
+                    // THE ROOMS: the path's piece has the band less every other member's room: `cap-nums`
+                    // with the numbers, `cap-pos` with the counter alone (its `pos-need`), `cap-free` without. The view buttons' room is the 80 px budgeted for
+                    // filmstrip, grid and their gaps (34 + 8 + 34 + 8 at 32 px each, before the v0.8.139
+                    // hotfix grew them to 34) and what they really take beyond it (`ctl-over`: 4 px in legacy
+                    // blur at 100 %, none as glass), so the path's piece never runs past the band when the
+                    // numbers have left. The numbers' room is what the three chips really take with their
+                    // gaps (`nums-need`, measured from the words they show), never less than the 244 px
+                    // budgeted for them before (84 + 68 + 68 and three gaps of 8) less that overrun: with
+                    // counts of up to four digits the path's room beside them is the band less 324 px as
+                    // before, and with more digits it gives the numbers what they need. Below the band's 76 px + `lib-room` + `order-room` +
+                    // `nav-room` (T3's floor: 34 + 8 + 34 + 8 + 38 = 122 at 100 %, exact) the view buttons
+                    // leave too. The 286/180 title-bar margins are NOT these: they reserve the LEFT and RIGHT
+                    // icon-button groups, and every member here lives inside this centred band.
+                    property <length> lib-room: root.lib-width + 8px;
+                    // B3 (18 November 2026; the main session's answer A): the photo counter's order icon (hud.slint,
+                    // `order`) makes the counter 21 px wider while the order is 1 or 2, so every gate and the path's
+                    // rooms make that room too, as they do for the Library button: nothing of the group is ever cut
+                    // off by the band. 0 px with the order 0.
+                    property <length> order-room: root.order-in-use != 0 ? 21px : 0px;
+                    // Back and Forward and their gap to the next member (`nav-back-on` above), always, by the same budget:
+                    // the pair's own width (two squares of 26 px in `Theme.even-px`'s real pixels, in both looks:
+                    // `NavPair`) and the row's gap, in WHOLE real pixels (`Theme.line-px`: at 125 % the pair and its gap are
+                    // 75.5 real pixels, and every member after it would stand on a half pixel); the pair's host takes the
+                    // room less the gap, the pair at its left.
+                    property <length> nav-gap: root.glass ? Theme.space-1h : Theme.space-2;
+                    property <length> nav-room: Theme.line-px(2 * Theme.even-px(26px) + self.nav-gap);
+                    // The row's gap between its members (`hudrow`'s spacing): 6 px as glass, 8 in legacy blur.
+                    property <length> row-gap: root.glass ? Theme.space-1h : Theme.space-2;
+                    property <length> fixed-room: self.lib-room + self.order-room + self.nav-room;
+                    property <length> ctl-over: max(0px, 2 * (Theme.tb-section-w(root.glass) + self.row-gap)
+                        + Theme.view-px(root.lib-width) + self.row-gap - 80px - self.lib-room);
+                    property <length> ctl-room: 80px + self.ctl-over;
+                    // The digit patterns the picks and rejects chips take their width from (a count inside one digit
+                    // count moves nothing: the v0.8.58 frame), read by the chips and measured here.
+                    property <string> picks-a: root.count-picks >= 10000 ? "88888" : root.count-picks >= 1000 ? "8888" : (root.count-picks >= 100 ? "888" : (root.count-picks >= 10 ? "88" : "8"));
+                    property <string> picks-b: root.count-picks >= 10000 ? "00000" : root.count-picks >= 1000 ? "0000" : (root.count-picks >= 100 ? "000" : (root.count-picks >= 10 ? "00" : "0"));
+                    property <string> rejects-a: root.count-rejects >= 10000 ? "88888" : root.count-rejects >= 1000 ? "8888" : (root.count-rejects >= 100 ? "888" : (root.count-rejects >= 10 ? "88" : "8"));
+                    property <string> rejects-b: root.count-rejects >= 10000 ? "00000" : root.count-rejects >= 1000 ? "0000" : (root.count-rejects >= 100 ? "000" : (root.count-rejects >= 10 ? "00" : "0"));
+                    // Hidden measurers at the chips' own font (`HudChip`'s `ma`/`mb` idiom: text metrics do not need a
+                    // visible text), so the numbers' room is what the chips really draw.
+                    mnposa := Text { visible: false; text: root.hud-pos-widest-a; font-size: Theme.font-md; font-weight: Theme.chip-weight(root.glass); }
+                    mnposb := Text { visible: false; text: root.hud-pos-widest-b; font-size: Theme.font-md; font-weight: Theme.chip-weight(root.glass); }
+                    mnpos := Text { visible: false; text: root.hud-pos; font-size: Theme.font-md; font-weight: Theme.chip-weight(root.glass); }
+                    mnpicka := Text { visible: false; text: hudclip.picks-a; font-size: Theme.font-md; font-weight: Theme.chip-weight(root.glass); }
+                    mnpickb := Text { visible: false; text: hudclip.picks-b; font-size: Theme.font-md; font-weight: Theme.chip-weight(root.glass); }
+                    mnreja := Text { visible: false; text: hudclip.rejects-a; font-size: Theme.font-md; font-weight: Theme.chip-weight(root.glass); }
+                    mnrejb := Text { visible: false; text: hudclip.rejects-b; font-size: Theme.font-md; font-weight: Theme.chip-weight(root.glass); }
+                    // What the three numbers really take with their gaps (the counter's order icon is in `order-room`; a
+                    // counter with no patterns hugs its words, with no 4 px to spare). Their room is that, and never less
+                    // than the 244 px held for them before (less the view buttons' `ctl-over`, which those 244 px
+                    // absorbed): so the bar is as before for counts of up to four digits, and a number of five or more
+                    // digits is never cut by the band (review 138, finding 8).
+                    // The counter alone: what it really takes with its gap (its order icon is in `order-room`).
+                    property <length> pos-need: root.hud-pos == "" ? 0px
+                        : (root.hud-pos-widest-a != ""
+                            ? Theme.chip-w(max(mnposa.preferred-width, mnposb.preferred-width), root.glass, false)
+                            : Theme.chip-w(mnpos.preferred-width, root.glass, false) - 4px) + self.row-gap;
+                    property <length> nums-need: self.pos-need
+                        + Theme.chip-w(max(mnpicka.preferred-width, mnpickb.preferred-width), root.glass, true) + self.row-gap
+                        + Theme.chip-w(max(mnreja.preferred-width, mnrejb.preferred-width), root.glass, true) + self.row-gap;
+                    property <length> nums-room: max(244px - self.ctl-over, self.nums-need);
+                    property <length> cap-nums: self.width - self.ctl-room - self.nums-room - self.fixed-room;
+                    property <length> cap-pos: self.width - self.ctl-room - self.pos-need - self.fixed-room;
+                    property <length> cap-free: self.width - self.ctl-room - self.fixed-room;
+                    // The one-line words with no photo's name (`path-mid` empty) are a folder's own path when Rust gives
+                    // the folder alone too (`path-dir`: `support::publish_folder_words`); with both empty they are a
+                    // sentence (a scan's "Scanning …", the start's word) or a caller's single string, kept as before.
+                    property <bool> folder-words: root.path-mid == "" && root.path-dir != "";
+                    property <bool> chips-show: self.cap-nums >= 60px && (self.row-on ? TbRow.nums-fit
+                        : ((root.path-mid == "" && !self.folder-words) || mpathfull.preferred-width + self.path-pad <= self.cap-nums));
+                    // THE COUNTER STAYS LONGER (the owner, 6 December 2026, message 871): with the picks and the rejects
+                    // gone it stays while the path beside it (`cap-pos`) shows the whole name after its display limit: the row's
+                    // "…" and the photo's name fit (Rust: `TbRow.pos-fit`, `title_row::shortest`); in the one-line path
+                    // EITHER form that shows the name whole fits, the whole path or the MIDDLE form ("…" and the name):
+                    // at a drive's top the whole path ("I:\A123456.jpg") is the narrower; a folder's own path fits whole.
+                    // Each is a width that only shrinks with the room, so the counter leaves once and comes back at the
+                    // same width. A sentence keeps today's rule: the counter leaves with the other two.
+                    property <bool> pos-show: self.chips-show || (self.cap-pos >= 60px && (self.row-on ? TbRow.pos-fit
+                        : root.path-mid != "" ? (mpathmid.preferred-width + self.path-pad <= self.cap-pos
+                            || mpathfull.preferred-width + self.path-pad <= self.cap-pos)
+                        : (self.folder-words && mpathfull.preferred-width + self.path-pad <= self.cap-pos)));
+                    property <bool> pill-show: self.cap-free >= 60px;
+                    property <bool> ctrl-show: self.width >= 76px + self.fixed-room;
+                    // Each member's mount condition, named once: the `if`s below read them, and so does the title bar's
+                    // glass mask (`tb-live`), which must know when a piece is gone (a piece that unmounts runs no code).
+                    property <bool> switch-mount: (root.library-view || root.front-page) && self.ctrl-show;
+                    property <bool> nav-mount: self.ctrl-show;
+                    property <bool> film-mount: root.count-all > 0 && self.ctrl-show && !root.library-view;
+                    property <bool> lib-mount: !root.library-view && root.count-all > 0 && self.ctrl-show;
+                    property <bool> pos-mount: root.count-all > 0 && self.pos-show && root.hud-pos != "";
+                    property <bool> counts-mount: root.count-all > 0 && self.chips-show;
+                    // Ways A and B: the row of folders stands in the piece while there is one (else the piece holds today's
+                    // words: a scan's sentence, an empty folder's path).
+                    property <bool> row-on: root.way != 0 && root.tb-row.length > 0;
+                    // The row's pointer: which item the pointer is on (-1 none), its path, what it is (0 a folder's
+                    // name, 1 the active folder's name, 2 the file's name, 3 a "…", 4 a folder's "›": its arrow),
+                    // whether that folder is the open folder's parent (its menu's marked row is the open folder), whether
+                    // it is the active folder itself, and where its highlight begins (x in the piece's pointer area). Set by the items; read by the press and
+                    // the tooltip.
+                    property <int> tb-hot: -1;
+                    property <string> tb-hot-path;
+                    property <int> tb-hot-kind: -1;
+                    property <bool> tb-hot-parent;
+                    property <bool> tb-hot-active;
+                    property <length> tb-hot-x;
+                    // The folder of the row the pointer is on (its name or its arrow), for Rust (`row-hover`).
+                    property <string> tb-hot-level: self.row-on && self.tb-hot >= 0 && (self.tb-hot-kind == 0 || self.tb-hot-kind == 1 || self.tb-hot-kind == 4) ? self.tb-hot-path : "";
+                    changed tb-hot-level => { root.row-hover(self.tb-hot-level); }
                     // ── v0.8.116 (D-A, owner ruling): the pill's THREE-TIER ELISION ──────────────
                     // Slint's `overflow: elide` cuts at the END, so the pill dropped the FILENAME
                     // first — the one thing v0.7.5 added it for (the folder prefix is composed first,
@@ -750,12 +1067,14 @@ export component MainToolbar inherits Rectangle {
                     // reads `pill-cap` — derived from hudclip's OWN width, an input — never the
                     // pill's rendered width, so a tier can never re-decide itself (an element feeding
                     // its own mount condition is the oscillation the four tiers are written against).
-                    // THE ARITHMETIC: the pill's cap is the band minus the 324 px cluster
-                    // reservation, floored at the 60 px min tier, so a candidate is chosen when
-                    // `measured + 4px ≤ cap` — the same 4 px slack the width ladder below adds. On
-                    // Windows the band is W − 466, so cap = max(60, W − 790): the FULL tier survives
-                    // to a window of (full width + 794) px, the MIDDLE to (mid width + 794) px, and
-                    // below that the folder alone — WHEN THE FOLDER ITSELF FITS.
+                    // THE ARITHMETIC: the pill's cap is the band less every other member's room (the tier
+                    // banner above: `cap-nums` while the three numbers are in the bar, `cap-pos` with the counter
+                    // alone, else `cap-free`), floored at the 60 px min tier, so a candidate is chosen when
+                    // `measured + 4px ≤ cap` — the same 4 px slack the width ladder below adds. The three numbers
+                    // stay only while the FULL tier fits beside them (`chips-show`), and the counter alone only
+                    // while the FULL or the MIDDLE tier fits beside it (`pos-show`), so beside the counter the FULL
+                    // tier is chosen where it fits `cap-pos` and else the MIDDLE one (which then fits), and the
+                    // FOLDER tier only in their absence, from `cap-free`: WHEN THE FOLDER ITSELF FITS.
                     // v0.8.117 (F1/F3): the three tiers are ordered by INFORMATION, not by width, and
                     // for a typical shoot layout the FOLDER tier is WIDER than the MIDDLE one
                     // ("D:\…\2026Shoot\101CANON" ≈ 160px against "…\HWU_7812.CR3" ≈ 116px). The old
@@ -775,23 +1094,94 @@ export component MainToolbar inherits Rectangle {
                     // SO, precisely: every arm that CAN fit is chosen with 4 px to spare; the ONE rung
                     // that may render elided is the MIDDLE tier at the very narrowest widths, and that
                     // is now a deliberate, measured backstop rather than an unmeasured accident.
-                    property <length> pill-cap: max(60px, self.pill-show ? self.width - 324px : self.width);
-                    mpathfull := Text { visible: false; text: root.path-text; font-size: Theme.font-body; }
-                    mpathmid := Text { visible: false; text: root.path-mid; font-size: Theme.font-body; }
-                    mpathdir := Text { visible: false; text: root.path-dir; font-size: Theme.font-body; }
+                    property <length> pill-cap: max(60px, self.pill-show
+                        ? (self.chips-show ? self.cap-nums : self.pos-show ? self.cap-pos : self.cap-free) : self.width);
+                    // A7 (16 November 2026; the chosen sketch's path, Figma `1248:11691`): as glass the path is Inter Regular 12
+                    // with 14 px of the piece's fill each side of the text, so a candidate fits when its width + 28 px
+                    // is within the cap (as before: 13 px text with 4 px to spare). The ladder below takes the same room.
+                    property <length> path-font: root.glass ? Theme.font-md : Theme.font-body;
+                    property <length> path-pad: root.glass ? 2 * 14px : 4px;
+                    mpathfull := Text { visible: false; text: root.path-text; font-size: hudclip.path-font; }
+                    mpathmid := Text { visible: false; text: root.path-mid; font-size: hudclip.path-font; }
+                    mpathdir := Text { visible: false; text: root.path-dir; font-size: hudclip.path-font; }
+                    // The title bar's way A: the line box of the words in "where am I" (its glass is measured on their rows).
+                    tbline := Text { visible: false; text: "D:"; font-size: hudclip.path-font; }
+                    // Ways A and B: the room the bar gives the piece (`pill-cap`, from the band's own width: never from the
+                    // piece, which follows the row), for Rust's choice of the names that show (`title_row::decide`).
+                    // Mounted in every way, so the room is known before a switch to A or B draws the row. The names' own
+                    // widths are measured by Rust the moment it publishes them, through the window's measuring text
+                    // (`title_row::measure`): a name's room is its own width, and for the file's name the widest of its name
+                    // and its two patterns (every digit as "8" and as "0", the counter's `widest-a` and `widest-b` idiom), so
+                    // every name of one pattern has one room.
+                    // And the three rooms the piece can have (with the numbers, with the counter alone, without them),
+                    // from which Rust decides, in the call that decides the row, whether the numbers stay
+                    // (`TbRow.nums-fit`, read by `chips-show`), whether the counter stays alone (`TbRow.pos-fit`, read
+                    // by `pos-show`) and so which room the row is decided for: the first frame that draws new names
+                    // draws the numbers and the row as they settle.
+                    Rectangle {
+                        width: 0px; height: 0px;
+                        property <length> avail: hudclip.pill-cap;
+                        property <length> avail-nums: hudclip.cap-nums;
+                        property <length> avail-free: hudclip.cap-free;
+                        // None while no counter can stand in the bar (`pos-mount`'s own two conditions, from the words alone):
+                        // then Rust decides the row as for no number (`TbRow.pos-fit` false), never by the rule beside the
+                        // counter (`title_row::beside_counter`).
+                        property <length> avail-pos: self.counter-on ? hudclip.cap-pos : 0px;
+                        // Whether a counter is mounted at all (its words and a count), as a fact for the row with no number:
+                        // after a counter has left, its open folder stays in the "…"; with no counter it gives way in the
+                        // free room as beside a counter (`title_row::decide`). A width cannot say it: `cap-pos` comes down
+                        // to 0 and below in a narrow window while a counter is mounted.
+                        property <bool> counter-on: root.count-all > 0 && root.hud-pos != "";
+                        init => { TbRow.avail = self.avail; TbRow.avail-nums = self.avail-nums; TbRow.avail-free = self.avail-free; TbRow.avail-pos = self.avail-pos; TbRow.counter-on = self.counter-on; }
+                        changed avail => { TbRow.avail = self.avail; }
+                        changed avail-nums => { TbRow.avail-nums = self.avail-nums; }
+                        changed avail-free => { TbRow.avail-free = self.avail-free; }
+                        changed avail-pos => { TbRow.avail-pos = self.avail-pos; }
+                        changed counter-on => { TbRow.counter-on = self.counter-on; }
+                    }
+                    // The piece with the row (the owner, 22 November 2026: "there's a lot of redundant spacing on the left and
+                    // right end of the new file path bar, remove it", and of its width: "why not just make the component
+                    // length into several fixed tiers so that only the text inside moves most of the time"; round 2's
+                    // sketches): the row as shown needs its own width, the counter's room at each end (`Theme.space-2h`,
+                    // `title_row::END_PAD`) and its frame's 4 px to spare (`title_row::SLACK`); the piece is that need
+                    // rounded up to the next whole `row-step` (16 px: at most 8 px more at each end, the names centred;
+                    // whole real pixels at every scale, as today's 72 px steps), never wider than the room the bar gives
+                    // it. Its neighbours stand beside it at the row's gap, so they move only when the tier changes. The
+                    // tier is a function of the names alone (never of the piece), so it cannot flap. `tbshown` measures
+                    // the row as shown (the row itself is mounted inside the piece, out of reach from here).
+                    property <length> row-step: 16px;
+                    tbshown := HorizontalLayout {
+                        visible: false; x: 0; y: 0; height: 0px;
+                        padding-left: Theme.space-2h; padding-right: Theme.space-2h; spacing: 0px;
+                        for it in root.tb-row : TbRowItem { it: it; way: root.way; }
+                    }
+                    property <length> row-need: tbshown.preferred-width + 4px;
+                    property <length> row-hug: Math.ceil(self.row-need / self.row-step - 0.001) * self.row-step;
                     // v0.8.117 (F4): the pill's FRAME is the FULL string's ladder rung. Published here
                     // because the width binding lives inside a mount-gated `if`, which cannot reach a
                     // measurer id declared out here — the same reason `path-shown` is a property too.
                     property <length> pill-full-w: mpathfull.preferred-width;
                     property <string> path-shown:
                         root.path-mid == "" ? root.path-text                                    // ABSENT ⇒ v0.8.115 verbatim
-                        : (mpathfull.preferred-width + 4px <= self.pill-cap) ? root.path-text    // FULL
+                        : (mpathfull.preferred-width + self.path-pad <= self.pill-cap) ? root.path-text    // FULL
                         : (root.path-dir == ""
-                           || mpathmid.preferred-width + 4px <= self.pill-cap                    // the middle tier FITS
-                           || mpathdir.preferred-width + 4px > self.pill-cap                     // …or the folder does NOT
+                           || mpathmid.preferred-width + self.path-pad <= self.pill-cap                    // the middle tier FITS
+                           || mpathdir.preferred-width + self.path-pad > self.pill-cap                     // …or the folder does NOT
                            || mpathdir.preferred-width >= mpathmid.preferred-width)              // …or it buys no width
                             ? root.path-mid                                                     // MIDDLE (filename kept)
                         : root.path-dir;                                                        // NARROW (folder alone)
+                    // THE PATH'S WORDS ARE SETTLED BEFORE THE DRAW (6 December 2026; the owner: "fix the legacy blur crash
+                    // case"). `path-shown` measures the middle and folder forms (`mpathmid`, `mpathdir`) only where the
+                    // whole path does not fit, and nothing else reads them, so the first evaluation after their words or
+                    // font changed (legacy blur started or switched to, the window narrowed, a longer path) came inside
+                    // `pathtxt`'s draw. Slint 1.17's text drawer evaluates a text's words while it holds the font context
+                    // (`sharedparley::draw_text`), and measuring another text takes it again (`sharedparley::text_size`):
+                    // "RefCell already borrowed". A `changed` handler's property is evaluated at the element's start and,
+                    // whenever it is dirty, before each draw (Slint's `draw_contents` runs pending handlers first), so
+                    // `pathtxt` draws `path-drawn`, which this empty handler keeps evaluated: the draw reads a settled value
+                    // and measures nothing. The same words as before; with the row of folders "" (nothing measured).
+                    property <string> path-drawn: self.row-on ? "" : self.path-shown;
+                    changed path-drawn => { }
                     // v0.8.117 (owner default, D-A rider): the pill's tooltip carries the FULL path as
                     // its FIRST line whenever there is one. At the MIDDLE and FOLDER tiers the folder
                     // chain is nowhere else on screen — the EXIF panel names the FILE, not the chain —
@@ -799,7 +1189,7 @@ export component MainToolbar inherits Rectangle {
                     // read it", which is the VISUAL-THINKERS/L25 complaint exactly. The ACTION label
                     // stays, as the second line: it is what the tip is for. Composed on hudclip rather
                     // than on the pill so the L22 unmount clear below compares against the SAME
-                    // expression the pill publishes — the two literals can no longer drift apart.
+                    // expression the pill publishes — the two cannot drift apart.
                     // v0.8.192 (owner order): the action is "Copy path" again — the chip grammar names
                     // what the click DOES ("Hide filmstrip", "Picks — open Review"), and the click does
                     // this now.
@@ -814,25 +1204,59 @@ export component MainToolbar inherits Rectangle {
                     property <string> film-show-tip: @tr("falcon" => "Show filmstrip");
                     property <string> grid-hide-tip: @tr("falcon" => "Hide photo grid");
                     property <string> grid-show-tip: @tr("falcon" => "Show photo grid");
-                    property <string> path-tip: root.path-text == ""
+                    // The Library button's tip and the switch's two (the words: SPEC-B3-step6bc 1.1). Plain text, as the
+                    // Library's other words are: they join the language packs when the Library is released.
+                    property <string> library-show-tip: "Show library view";
+                    property <string> library-photo-tip: "Back to photo view";
+                    property <string> library-here-tip: "Library view";
+                    // Back's and Forward's tooltips: where each goes.
+                    property <string> back-tip: @tr("falcon" => "Back to {0}", root.nav-back-label);
+                    property <string> forward-tip: @tr("falcon" => "Forward to {0}", root.nav-forward-label);
+                    // A folder's name: its path and "Open folder"; the active folder's name: its path alone (it is open
+                    // already). A "…" and a folder's "›" have no tooltip: their click opens a list.
+                    // And no tooltip of the row at all while a menu of it or a list is open (it would lie over the menu,
+                    // which hangs where the tooltip shows; the pointer may also rest on the row with no item under it,
+                    // where the path's own tooltip would show).
+                    property <string> path-tip: (root.row-menu-open || root.row-list-at >= 0) ? ""
+                        : (self.row-on && self.tb-hot >= 0 && self.tb-hot-kind == 0) ? self.tb-hot-path + "\n" + self.open-folder-word
+                        : (self.row-on && self.tb-hot >= 0 && self.tb-hot-kind == 1) ? self.tb-hot-path
+                        : (self.row-on && self.tb-hot >= 0 && (self.tb-hot-kind == 3 || self.tb-hot-kind == 4)) ? ""
+                        // Over a folder with no photos there is no photo path to copy (the click below copies nothing
+                        // there), so the row's bare parts promise nothing. Only where the row takes the pointer
+                        // there (`row-on`): the pill that goes inert keeps its text, which `changed pill-inert`
+                        // below compares with the tooltip on screen to take it down.
+                        : (self.row-on && root.empty-state) ? ""
+                        : root.path-tip-text == ""
                         ? @tr("falcon" => "Copy path")
-                        : @tr("falcon" => "{0}\nCopy path", root.path-text);
+                        : @tr("falcon" => "{0}\nCopy path", root.path-tip-text);
+                    // The row's tooltip on a folder's name (the main session's candidate, 22 November 2026; English while
+                    // the row is behind its developer row).
+                    property <string> open-folder-word: "Open folder";
                     // M7 (v0.8.19): the chips' POP decisions stay BINARY + INSTANT — the mount
-                    // conditions below and the path cap's 324px reservation (the `pill-show ?
-                    // hudclip.width - 324px : hudclip.width` binding) follow the TARGET
-                    // state the same frame, so the HUD text reflows once and never slides. ONLY chip
+                    // conditions below and the path's cap (`pill-cap`: `cap-nums` with the numbers,
+                    // `cap-free` without) follow the TARGET state the same frame, so the HUD text reflows once and never slides. ONLY chip
                     // OPACITY animates: fade-in on appear (threshold cross / first rating); the
                     // disappear stays instant WITH its width release — a lingering fade-out ghost
                     // would overlap the reclaiming path text. motion-ui OFF ⇒ pop, as v0.8.18.
                     property <float> chips-reveal: (self.chips-show && root.count-all > 0) ? 1.0 : 0.0;
                     animate chips-reveal { duration: (self.chips-show && root.count-all > 0) ? Theme.anim : 0ms; easing: ease-out; } // v0.8.20: enter-only (down-snap — same class as the panel reveals)
                     property <float> chips-eff: root.motion-ui ? self.chips-reveal : ((self.chips-show && root.count-all > 0) ? 1.0 : 0.0);
+                    // The counter's twin, on ITS mount edge (`pos-show`: it stays after the picks and the rejects leave).
+                    property <float> pos-reveal: (self.pos-show && root.count-all > 0) ? 1.0 : 0.0;
+                    animate pos-reveal { duration: (self.pos-show && root.count-all > 0) ? Theme.anim : 0ms; easing: ease-out; } // enter-only, the chips-reveal grammar verbatim
+                    property <float> pos-eff: root.motion-ui ? self.pos-reveal : ((self.pos-show && root.count-all > 0) ? 1.0 : 0.0);
                     // v0.8.82: the control-only twins — the SectionChips fade on THEIR mount edge
                     // (ctrl-show), not the full cluster's, so entering control-only from
                     // buttons-only fades the toggles in exactly like the old chips did.
                     property <float> ctrl-reveal: (self.ctrl-show && root.count-all > 0) ? 1.0 : 0.0;
                     animate ctrl-reveal { duration: (self.ctrl-show && root.count-all > 0) ? Theme.anim : 0ms; easing: ease-out; } // enter-only, the chips-reveal grammar verbatim
                     property <float> ctrl-eff: root.motion-ui ? self.ctrl-reveal : ((self.ctrl-show && root.count-all > 0) ? 1.0 : 0.0);
+                    // The Library's Photo | Library switch's twin of `ctrl-eff` (19 November 2026): the same fade on
+                    // the same seam, by the same rule, with NO count-all term, as the switch's own mount has none (it is
+                    // the way back to the photo view, shown in an empty folder too), so it never sits at 0 while mounted.
+                    property <float> view-reveal: self.ctrl-show ? 1.0 : 0.0;
+                    animate view-reveal { duration: self.ctrl-show ? Theme.anim : 0ms; easing: ease-out; } // enter-only, the chips-reveal grammar verbatim
+                    property <float> view-eff: root.motion-ui ? self.view-reveal : (self.ctrl-show ? 1.0 : 0.0);
                     // v0.8.87: the pill's twins — the path pill fades on ITS mount edge
                     // (pill-show, the T1 seam), the per-edge grammar v0.8.82 established for
                     // the SectionChips. NO count-all term: the pill's own mount gate has none
@@ -852,34 +1276,36 @@ export component MainToolbar inherits Rectangle {
                     // channel would strand this pill's string. Same ownership-guarded clear as the
                     // unmount edge below, on the inert edge. Mirrored as a local property because
                     // `changed` observers live on the element that declares the property.
-                    property <bool> pill-inert: root.empty-state;
+                    property <bool> pill-inert: root.empty-state && !self.row-on;
                     changed pill-inert => { if (self.pill-inert && Tip.text == self.path-tip) { Tip.text = ""; } }
-                    changed pill-show => { // v0.8.87: the T1 seam gets its own log edge, the chips-show precedent
+                    changed pill-show => { // v0.8.87: the pill's seam (T2's floor) gets its own log edge, the chips-show precedent
                         // L22 (v0.8.88): the path pill's pathta writes Tip.text = its pill-tip on hover
-                        // (the pill Rectangle's `pill-tip` binding below). When this T1 seam narrows past
-                        // 384 the pill UNMOUNTS mid-hover, and a destroyed TouchArea never fires
+                        // (the pill Rectangle's `pill-tip` binding below). When the band narrows past
+                        // this seam the pill UNMOUNTS mid-hover, and a destroyed TouchArea never fires
                         // `changed has-hover`, so the shared Tip channel strands the stale string until
                         // the next Tip host hovers. Clear it here on the hide edge, ownership-guarded on
                         // the text (a sentinel host may already own the channel) — the `changed immersive`
                         // / `changed sel-open` / meter ctrl-show clears, verbatim. cx/cy untouched: pathta
-                        // is a cx-only title-bar host (never writes Tip.cy). The literal MUST mirror the
-                        // pill's pill-tip source above. v0.8.117: it no longer IS a literal — both the
-                        // pill and this clear read hudclip's `path-tip`, so "keep the two in sync" is
-                        // now structural rather than a standing instruction to a future editor.
+                        // is a cx-only title-bar host (never writes Tip.cy). Both the pill and this clear
+                        // read hudclip's `path-tip` (v0.8.117), so the text compared here is by
+                        // construction the text the pill published.
                         if (!self.pill-show && Tip.text == self.path-tip) { Tip.text = ""; }
                         if (root.dbg-chrome) { root.dbg-chips-log(self.width / 1px, parent.width / 1px, root.width / 1px, self.pill-show, self.chips-show, self.chips-eff, root.count-all, root.hud-pos != "", root.cache-meter-show && self.ctrl-show); }
                     }
                     changed chips-show => {
-                        // L22 (v0.8.88): the T2 seam (≥316). The three count chips — position / picks /
-                        // rejects — each write Tip.text = their `tip:` string on hover (HudChip's observer,
-                        // hud.slint ~line 65). They unmount together on THIS seam; a mid-hover unmount
-                        // strands whichever tip is live, same class as the pill above. Clear on the hide
-                        // edge if the channel still holds one of theirs (ownership-guarded; the chips publish
-                        // hudclip's `pos-tip` / `picks-tip` / `rejects-tip`, the properties compared here). cx/cy untouched
-                        // (cx-only hosts).
-                        if (!self.chips-show && (Tip.text == self.pos-tip || Tip.text == self.picks-tip || Tip.text == self.rejects-tip)) { Tip.text = ""; }
+                        // L22 (v0.8.88): the numbers' seam (T1's floor). The count chips — picks / rejects — each
+                        // write Tip.text = their `tip:` string on hover (HudChip's observer, hud.slint ~line 65).
+                        // They unmount together on THIS seam; a mid-hover unmount strands whichever tip is live,
+                        // same class as the pill above. Clear on the hide edge if the channel still holds one of
+                        // theirs (ownership-guarded; the chips publish hudclip's `picks-tip` / `rejects-tip`, the
+                        // properties compared here). The counter has its own seam (`changed pos-show` below). cx/cy
+                        // untouched (cx-only hosts).
+                        if (!self.chips-show && (Tip.text == self.picks-tip || Tip.text == self.rejects-tip)) { Tip.text = ""; }
                         if (root.dbg-chrome) { root.dbg-chips-log(self.width / 1px, parent.width / 1px, root.width / 1px, self.pill-show, self.chips-show, self.chips-eff, root.count-all, root.hud-pos != "", root.cache-meter-show && self.ctrl-show); }
                     }
+                    // The counter's seam (it stays after the picks and the rejects): the same ownership-guarded clear of
+                    // its tip (`pos-tip`) on its hide edge.
+                    changed pos-show => { if (!self.pos-show && Tip.text == self.pos-tip) { Tip.text = ""; } }
                     changed ctrl-show => {
                         // v0.8.21 (moved to the ctrl edge, v0.8.82): the meter unmounts with the
                         // CONTROL-ONLY set now — a mid-hover unmount strands the tooltip flag true
@@ -896,6 +1322,9 @@ export component MainToolbar inherits Rectangle {
                         if (!self.ctrl-show) {
                             root.meter-hover(false, 0, root.height / 1px);
                             if (Tip.text == self.film-hide-tip || Tip.text == self.film-show-tip || Tip.text == self.grid-hide-tip || Tip.text == self.grid-show-tip) { Tip.text = ""; }
+                            // the Library button and the switch unmount on this seam too
+                            if (Tip.text == self.library-show-tip || Tip.text == self.library-photo-tip || Tip.text == self.library-here-tip) { Tip.text = ""; }
+                            if (Tip.text == self.back-tip || Tip.text == self.forward-tip) { Tip.text = ""; }
                         }
                         if (root.dbg-chrome) { root.dbg-chips-log(self.width / 1px, parent.width / 1px, root.width / 1px, self.pill-show, self.chips-show, self.chips-eff, root.count-all, root.hud-pos != "", root.cache-meter-show && self.ctrl-show); }
                     }
@@ -941,7 +1370,11 @@ export component MainToolbar inherits Rectangle {
                         // the height every member of this row already is (SectionChip, the path
                         // pill and HudChip are all 26px) — declared so the row can be centred as a
                         // unit instead of six children centring themselves inside a 44px box.
-                        property <length> row-h: 26px;
+                        // A2c (15 November 2026; the owner's "#3 1px wider/taller versions"): that height is an
+                        // EVEN number of real pixels at every scale (`Theme.even-px`; 40 at 150 %, was 39), and every
+                        // member takes it (SectionChip, HudChip, the path pill), so they stay one height.
+                        property <length> row-base: 26px;
+                        property <length> row-h: Theme.even-px(self.row-base);
                         width: min(self.preferred-width, parent.width);
                         // ── v1.0 MERGE (N13 / [A-2]): TWO ORTHOGONAL INTENTS, COMPOSED. ─────────
                         // WHICH CENTRE (mac, v0.9.59) x WHICH GRID (trunk, v0.8.188 L46). The inner
@@ -965,17 +1398,24 @@ export component MainToolbar inherits Rectangle {
                         // and an unsnapped origin hands its phase down to all of them. The snap moves
                         // the mac cluster by at most 1 logical px, so the branch's 0.5px-tolerance
                         // centre pins are RE-DERIVED in this same commit (step 10c).
-                        x: Math.round((root.native-window-controls
+                        //
+                        // A2c: and on a WHOLE REAL PIXEL at every scale (`Theme.on-px`, of the window position: this
+                        // row's parent, `hudclip`, is the bar's, which is the window's top edge). The even grid is
+                        // whole at 100, 150 and 200 %, so nothing moves there; at 125 and 175 % it fell on half pixels.
+                        // The row keeps its place: its y is today's rule over its 26 px design height (10), and the
+                        // real pixel the members grew by at 150 % is added below it, as the owner was shown.
+                        x: Theme.on-px(parent.x + Math.round((root.native-window-controls
                             ? clamp((root.width - self.width) / 2 - parent.x, 0px, max(0px, parent.width - self.width))
-                            : max(0px, (parent.width - self.width) / 2)) / 2px) * 2px;
-                        y: Math.round((parent.height - self.row-h) / 2 / 2px) * 2px;
+                            : max(0px, (parent.width - self.width) / 2)) / 2px) * 2px) - parent.x;
+                        y: Theme.on-px(parent.y + Math.round((parent.height - self.row-base) / 2 / 2px) * 2px) - parent.y;
                         height: self.row-h;
-                        spacing: Theme.space-2;
+                        spacing: hudclip.row-gap; // A7: 6 px between the glass pieces, as drawn (8 in legacy blur)
                     // v0.8.21 (field repro): the path pill joins the 250px auto-hide set (it was
                     // mount-unconditional — only its width CAP tracked chips-show, so a narrow
-                    // window kept a useless 60–250px elided sliver of path). v0.8.87 (owner:
-                    // four tiers): the pill gates on pill-show (≥384, the T1 seam) — ITS OWN
-                    // gate now; the count chips keep chips-show (≥316, T2) and OUTLIVE it.
+                    // window kept a useless 60–250px elided sliver of path). The pill gates on
+                    // pill-show (its least 60 px without the numbers) — ITS OWN gate; the picks and
+                    // rejects gate on chips-show and the counter on pos-show, and both leave BEFORE it
+                    // (the owner, 6 December 2026: the tier banner above).
                     // v0.8.52 (owner fix 4): the two SECTION INDICATORS — filmstrip + grid on/off,
                     // adjacent LEFT of the path (the owner's sketch). HudChip family + the panel
                     // buttons' accent-soft active state; click toggles the section (a deliberate
@@ -983,47 +1423,94 @@ export component MainToolbar inherits Rectangle {
                     // v0.8.82 (owner: two modes): these are the CONTROL-ONLY set — they gate on
                     // ctrl-show (≥76px) instead of the full cluster's chips-show, so a narrow
                     // window keeps its section toggles all the way down to the window minimum.
-                    if root.count-all > 0 && hudclip.ctrl-show : VerticalLayout {
+                    // The Library (17 November 2026): while the view is Library the switch stands here, where the three
+                    // section buttons stand in the photo view (they are not mounted then): FIRST in the row, and the row is
+                    // centred on the band, in every way and in legacy blur (the owner's pick of 22 November 2026 for
+                    // "Glass pills" and "Dark pills"; for "Today" and legacy blur their "yes" of 24 November 2026). It
+                    // shows and hides on their seam (`ctrl-show`) and fades in on it as they do (`view-eff`, their
+                    // `ctrl-eff`'s twin), and does not wait for a folder's photos as they
+                    // do: it is the way back to the photo view. Its height is the row's (`Theme.even-px` of 26 px, 40 real
+                    // pixels at 150 %), so it stands in the row as its neighbours, top and bottom level with them.
+                    // Back and Forward (`nav-back-on` above): FIRST in the row, always, before the view buttons and the
+                    // switch, on their seam (`ctrl-show`), fading in on it as the switch does (`view-eff`: no count-all term); in
+                    // "Glass pills" one piece of the bar's glass in its own slot 8.
+                    if hudclip.nav-mount : VerticalLayout {
+                        alignment: center;
+                        width: hudclip.nav-room - hudclip.nav-gap;
+                        navpair := NavPair {
+                            hit: !root.immersive; opacity: hudclip.view-eff; glass: root.glass;
+                            way: root.way; tb-slot: 8;
+                            back-on: root.nav-back-on; forward-on: root.nav-forward-on;
+                            back-tip: hudclip.back-tip; forward-tip: hudclip.forward-tip;
+                            go(forward) => { root.nav(forward); }
+                        }
+                    }
+                    if hudclip.switch-mount : VerticalLayout {
+                        alignment: center;
+                        ViewSwitch {
+                            hit: !root.immersive; opacity: hudclip.view-eff; glass: root.glass;
+                            way: root.way; tb-slot: 7; // its own slot: structs.slint, `TbGlass`
+                            library: root.library-view; cell-width: root.view-cell;
+                            photo-tip: hudclip.library-photo-tip; library-tip: hudclip.library-here-tip;
+                            // On a front page the Photo half is lit and the Library half opens the Library on the page.
+                            picked(lib) => {
+                                if (!lib && root.library-view) { root.action("photo-view", 0, root.height / 1px); }
+                                else if (lib && !root.library-view) { root.action("library", 0, root.height / 1px); }
+                            }
+                        }
+                    }
+                    if hudclip.film-mount : VerticalLayout {
                         alignment: center;
                         SectionChip {
-                            hit: !root.immersive; opacity: hudclip.ctrl-eff;
+                            hit: !root.immersive; opacity: hudclip.ctrl-eff; glass: root.glass;
+                            way: root.way; tb-slot: 0;
                             icon: 1; on: root.film-visible;
                             tip: root.film-visible ? hudclip.film-hide-tip : hudclip.film-show-tip;
                             clicked => { root.action("filmstrip", 0, root.height / 1px); } // v0.8.68 (D-audit FIX 4): close welcome first (no-op when closed) so the toggle's effect isn't hidden behind the modal; v0.8.120 (Y75): + the shared bar-menu close
                         }
                     }
-                    if root.count-all > 0 && hudclip.ctrl-show : VerticalLayout {
+                    if hudclip.film-mount : VerticalLayout {
                         alignment: center;
                         SectionChip {
-                            hit: !root.immersive; opacity: hudclip.ctrl-eff;
+                            hit: !root.immersive; opacity: hudclip.ctrl-eff; glass: root.glass;
+                            way: root.way; tb-slot: 1;
                             icon: 2; on: root.grid-open;
                             tip: root.grid-open ? hudclip.grid-hide-tip : hudclip.grid-show-tip;
                             clicked => { root.action("grid", 0, root.height / 1px); } // v0.8.68 (D-audit FIX 4): close welcome first (no-op when closed) so the grid dock isn't mounted behind the modal; v0.8.120 (Y75): + the shared bar-menu close
                         }
                     }
+                    // The Library button (17 November 2026; SPEC-B3-step6bc 1.3 and ruling 1): the third section
+                    // button, after grid, with its neighbours' form, spacing, fade and seam. Never lit: in the
+                    // Library the switch above stands in the three's place. In BOTH looks it is `lib-width` (38 px) wide
+                    // in `Theme.view-px`'s real pixels (odd at 150 %, for the icon's dots) and the row's height
+                    // (`Theme.even-px` of 26 px, 40 real pixels at 150 %), so it stands in the row as its neighbours
+                    // (the owner, 17 November 2026, of the 26 px square it was as glass: "widen the button to make the
+                    // spacing consistent. it's a bigger feature than filmstrip and grid so it is fine to be a bit
+                    // bigger - be consistent with what the photo|library switch's sizing is"): the 22 x 14 icon has 8 px
+                    // across and 6 down on each side. Its two neighbours keep their own size (26 px wide as glass).
+                    if hudclip.lib-mount : VerticalLayout {
+                        alignment: center;
+                        SectionChip {
+                            hit: !root.immersive; opacity: hudclip.ctrl-eff; glass: root.glass;
+                            way: root.way; tb-slot: 2;
+                            icon: 3; on: false;
+                            width: Theme.view-px(root.lib-width); height: Theme.even-px(26px);
+                            tip: hudclip.library-show-tip;
+                            clicked => { root.action("library", 0, root.height / 1px); }
+                        }
+                    }
                     if hudclip.pill-show : VerticalLayout {
                         alignment: center;
                         Rectangle {
-                            // v0.8.52 (owner fix 4): the chip reservation grows 200 → 280 (the two
-                            // section chips + their 8px gaps — 32px each then, 34px since the
-                            // v0.8.139 hotfix) so the path cap keeps clearing the whole chip
-                            // cluster; elision starts proportionally earlier.
-                            // v0.8.82: 280 → 324 — the reservation re-derived from the widest
-                            // realistic cluster (32+32 sections + 84 position + 68+68 counts +
-                            // 5·8 gaps = the FULL threshold 384 minus the pill's own 60 min tier),
-                            // keeping the invariant that the cap bottoms out at the min tier
-                            // exactly at the mode boundary. v0.8.87 (four tiers): the boundary
-                            // is the T1 (pill-show) seam — same 384, so 324 is UNCHANGED and
-                            // the cap still bottoms at 60 exactly where the pill mounts
-                            // (rig-pinned in hud_four_tier_flip_points).
-                            // v0.8.139 HOTFIX: the sections went 32+32 → 34+34, so this
-                            // reservation now sits 4px under the rounded allowance sum and 9px
-                            // over the measured need. It STAYS 324 for one reason: 384 − 324 =
-                            // 60 is the invariant, and moving one without the other breaks it
-                            // for a seam that has no defect. See the tier banner above.
+                            // The pill's room is the band less every other member's room (`pill-cap`; the
+                            // tier banner above has the arithmetic): with the three numbers in the bar the
+                            // band less 324 px (the view buttons' 80 and the numbers' 244), the Library
+                            // button's, the order icon's and Back and Forward's room; with the counter alone
+                            // the band less its room (`cap-pos`); without them the numbers' room too. Where the
+                            // pill mounts it has at least its 60 px min tier.
                             // v0.8.57 (owner): the pill's width QUANTIZES to a tier ladder — the
                             // smallest 72px step ≥ the rendered text (+4px pad), floored at the
-                            // 60px min tier, clamped at the unchanged cap. The path names the
+                            // 60px min tier, clamped at the cap. The path names the
                             // CURRENT photo (v0.7.5), so an exact-width pill re-measured every
                             // shot shifted the neighboring chips by a few px per filename and the
                             // whole cluster jittered during fast browsing; on the ladder, a folder
@@ -1031,9 +1518,7 @@ export component MainToolbar inherits Rectangle {
                             // lands in ONE tier — zero neighbor movement — while a much longer or
                             // shorter path still adapts by stepping whole tiers. 72px ≈ 10-11
                             // body-font chars: coarse enough that same-pattern names can't straddle
-                            // a boundary. The ladder stays coherent with the title-bar arithmetic:
-                            // at the 384px pill-show (T1) threshold the cap is max(60, 384−324) =
-                            // 60 = the min tier, and over-cap text keeps today's in-pill ellipsis.
+                            // a boundary. Over-cap text keeps the in-pill ellipsis.
                             // ONLY this outer width changed — text alignment/elide and the click/
                             // right-click zones (pathta fills the pill) are untouched.
                             // v0.8.116 (D-A) → v0.8.117 (F4, CORRECTED): the ladder measures the FULL
@@ -1053,9 +1538,11 @@ export component MainToolbar inherits Rectangle {
                             // therefore byte-identical to v0.8.115's again — same 72px quantisation,
                             // same 4px slack, same cap clamp — and the cluster slides 0.5px per px of
                             // drag through the seam instead of jumping.
-                            property <length> path-tier: 60px + Math.ceil(max(0px, hudclip.pill-full-w + 4px - 60px) / 72px) * 72px;
-                            width: min(self.path-tier, hudclip.pill-cap);
-                            height: 26px;
+                            property <length> path-tier: 60px + Math.ceil(max(0px, hudclip.pill-full-w + hudclip.path-pad - 60px) / 72px) * 72px;
+                            // Ways A and B: with the row of folders the piece is the row's tier (`row-hug`), never wider than
+                            // the bar's room for it; with today's words (a scan's sentence, an empty folder) today's steps.
+                            width: min(hudclip.row-on ? hudclip.row-hug : self.path-tier, hudclip.pill-cap);
+                            height: Theme.even-px(26px); // A2c: one height with the row's other members
                             opacity: hudclip.pill-eff; // v0.8.87: fade-in on the T1 seam (the per-edge twin grammar; unmount stays instant)
                             // v0.8.50 (G1 trigger, owner option (b) 2026-07-16) → v0.8.192 (owner
                             // order): the pill's click is CLICK-TO-COPY again. For 142 versions it was
@@ -1070,7 +1557,8 @@ export component MainToolbar inherits Rectangle {
                             // window-root tiplayer is the only tooltip that can show below the bar).
                             property <string> pill-tip: hudclip.path-tip; // v0.8.117: full path + the action label (composed on hudclip); v0.8.192: was `grid-tip` — renamed with the click (L42: the name said grid, the bytes said copy)
                             // v0.8.118 (V1) -- A DYNAMIC TIP MUST RE-PUBLISH ON THE FLIP. v0.8.117 made this tip
-                            // carry `path-text`, which is rewritten on EVERY shot change, while BOTH ownership
+                            // carry the original path (`path-tip-text`), which changes even when two photos have the
+                            // same shortened name, while BOTH ownership
                             // guards -- pathta's unhover branch below and the L22 unmount clear above -- clear only
                             // a tip they STILL own, i.e. one equal to the CURRENT expression. So a browse step with
                             // the pointer resting on the pill (hovering does not move focus off `keys`, so Left/
@@ -1086,83 +1574,191 @@ export component MainToolbar inherits Rectangle {
                             // entering this host), and a change handler runs before the layout has re-solved the
                             // new tier's width, so it would publish a centre the compositor has not produced yet.
                             changed pill-tip => { if (pathta.has-hover) { Tip.text = self.pill-tip; } }
-                            border-radius: Theme.radius-sm;
-                            background: pathta.has-hover ? Theme.hover : transparent;
+                            // A7: as glass, a piece of the chosen sketch (corner 8, `Theme.bar-piece`), the text 14 px in from
+                            // each side; as before otherwise (no fill, the hover wash only).
+                            border-radius: root.glass ? Theme.radius-ctrl : Theme.radius-sm;
+                            // (Way B: the piece's dark fill is drawn at the window's level just under the bar, `tbglass` below
+                            // as a fill: under a dialog's dim, as way A's glass is.)
+                            background: root.way == 1 ? (tbglass.ok ? transparent : Theme.bar-piece) : root.way == 2 ? transparent
+                                : root.glass ? Theme.bar-piece : (pathta.has-hover ? Theme.hover : transparent);
                             animate background { duration: Theme.anim; easing: ease; }
+                            // Way A: the piece's glass; its own look under the pointer only while it holds words (with the row,
+                            // each name takes the pointer on its own share).
+                            property <float> hov: pathta.has-hover && !hudclip.row-on ? 1.0 : 0.0;
+                            animate hov { duration: Theme.anim; easing: ease; }
+                            // Way A's glass is measured on the words' rows: the line box of the row's font (`tbline`; the
+                            // row's names and the sentence both stand at `path-font`, vertically centred as `pathtxt` is).
+                            tbglass := TbGlassPiece {
+                                x: 0; y: 0; width: parent.width; height: parent.height;
+                                slot: 3; shown: root.way != 0; glass: root.way == 1; fill: Theme.dark-glass;
+                                radius: parent.border-radius; hover: parent.hov; fade: parent.opacity;
+                                measure-height: tbline.preferred-height; measure-center-y: pathtxt.y + pathtxt.height / 2;
+                            }
+                            // A7 (P1 B): as glass, the hover wash over the piece's fill, below the text (way A: the glass's own
+                            // look; with the row: each name's own).
+                            if root.glass : Rectangle {
+                                border-radius: parent.border-radius;
+                                background: pathta.has-hover && root.way != 1 && !hudclip.row-on ? Theme.hover : transparent;
+                                animate background { duration: Theme.anim; easing: ease; }
+                            }
+                            // The row of folders (ways A and B).
+                            if hudclip.row-on : tbrowlay := HorizontalLayout {
+                                x: Theme.space-2h; width: parent.width - 2 * Theme.space-2h; height: parent.height;
+                                alignment: center; spacing: 0px;
+                                for it[i] in root.tb-row : TbRowItem {
+                                    it: it; way: root.way; motion: root.motion-ui;
+                                    // The item's hit zones. Its name's: from where the item before ends its arrow's part
+                                    // (5 px before the name; 6 px for the row's first) to where its own arrow's part
+                                    // begins; the file's name and a "…" 6 px past their words. A folder's arrow: its part.
+                                    property <length> mx: pathta.mouse-x - tbrowlay.x - self.x;
+                                    hot-part: !pathta.has-hover ? 0
+                                        : self.mx >= (it.first ? -6px : -TbRow.next-gap) && self.mx < self.name-end + (self.level ? TbRow.name-after : 6px) ? 1
+                                        : self.level && it.arrow && self.mx >= self.arrow-x && self.mx < self.arrow-x + TbRow.arrow-w ? 2
+                                        : 0;
+                                    held: it.kind == 1 && root.row-list-at == i;
+                                    menu-open: self.level && root.row-menu-open && it.path == root.row-menu-path;
+                                    changed hot-part => {
+                                        if (self.hot-part != 0) {
+                                            hudclip.tb-hot = i; hudclip.tb-hot-path = it.path;
+                                            hudclip.tb-hot-kind = self.hot-part == 2 ? 4 : it.kind == 1 ? 3 : it.active ? 1 : (it.file ? 2 : 0);
+                                            hudclip.tb-hot-parent = i + 1 < root.tb-row.length && root.tb-row[i + 1].active;
+                                            hudclip.tb-hot-active = it.active;
+                                            hudclip.tb-hot-x = tbrowlay.x + self.x + (self.hot-part == 2 ? self.arrow-x : -6px);
+                                        } else if (hudclip.tb-hot == i) { hudclip.tb-hot = -1; hudclip.tb-hot-kind = -1; }
+                                    }
+                                }
+                            }
                             pathtxt := Text {
-                                width: 100%; height: 100%;
+                                x: root.glass ? 14px : 0px;
+                                width: parent.width - 2 * self.x; height: 100%;
                                 // v0.8.116 (D-A): the chosen tier, not the raw path (see hudclip's
                                 // `path-shown`). v0.8.117 (F1/F3): `overflow: elide` is the backstop for
                                 // the MIDDLE tier at the very narrowest widths — the folder arm is taken
                                 // only when the folder measures clean, so the string that truncates is
-                                // the one that still names the photo.
-                                text: hudclip.path-shown;
+                                // the one that still names the photo. Read through `path-drawn`, settled before the
+                                // draw (see there).
+                                text: hudclip.path-drawn;
                                 horizontal-alignment: center; vertical-alignment: center;
-                                color: pathta.has-hover ? Theme.text : Theme.text-dim;
-                                font-size: Theme.font-body; overflow: elide;
+                                color: pathta.has-hover || root.way == 1 ? Theme.text : Theme.text-dim;
+                                font-size: hudclip.path-font; overflow: elide;
                             }
                             pathta := TouchArea {
-                                // v0.8.119 (design-sweep O36): DEAD in the empty state. On the default
-                                // first run the bar shows a centred pill reading the folder name —
-                                // indistinguishable from a window title in every other app — and
-                                // clicking it did three things, none of them visible: it dismissed the
-                                // first-run welcome AND latched onboarding-shown (so it never returns
-                                // on its own), it flipped `grid-open` and persisted that preference,
-                                // and it showed nothing, because the grid dock and BOTH edge-pill
-                                // reveals already carry `!empty-state`. The pill STAYS MOUNTED (it
-                                // names the folder, which is worth reading with zero shots) but stops
-                                // being an affordance: no hover wash, no pointer cursor, no tooltip
-                                // (`has-hover` cannot go true on a disabled TouchArea, so the two
-                                // Tip-channel writers below simply never fire), no welcome dismissal
-                                // and no persisted write. The tip's promise — "Copy path" — is false
-                                // only in this state and is gone by construction here, not by a second
-                                // literal that could drift.
-                                // v0.8.192: the gate KEEPS its job under the click's new payload. A pill
-                                // naming a folder with zero shots has no CURRENT PHOTO whose path could
-                                // be copied, so a click here would reach `on_copy_path`'s honest else-arm
-                                // and post "No photo open — nothing to copy" over a bar that is showing a
-                                // real path. The Rust else-arm stays the backstop (it also covers the
-                                // mid-swap race this gate cannot see); this is what stops the click.
-                                enabled: !root.immersive && !root.empty-state; mouse-cursor: pointer;
+                                // An empty plain path has no photo to copy. A folder row still owns its
+                                // presses, including right-click copy, even when it cannot connect any photos.
+                                enabled: !root.immersive && !hudclip.pill-inert; mouse-cursor: pointer;
                                 // v0.8.192 (owner order): LEFT click = copy the path. `close-bar-menus`
-                                // stays — every bar control calls it (Y75), and the sort / Open menus are
+                                // stays — every bar control calls it (Y75), and the sort menu is
                                 // still openable beside this pill. `welcome-open = false` stays for the
                                 // v0.8.68 FIX 4 reason, which applies to the confirmation TOAST exactly as
                                 // it applied to the dock: toasts draw UNDER the welcome scrim, so a copy
                                 // made through the first-run panel would confirm itself invisibly.
-                                clicked => { root.action("copy-path", 0, root.height / 1px); }
+                                // Ways A and B, the row (the owner, 22 November 2026: "2, but right click on it can copy the path until
+                                // the clicked folder level"): a folder's name opens that folder (the active folder's needs
+                                // a double click to connect its photos), a folder's "›" toggles that folder's menu and nothing else, a "…"
+                                // toggles the list of the names it stands for, the file's name (and the rest of the piece)
+                                // copies the full path as today; a right click on a folder's name (the active folder's too)
+                                // copies that folder's path, on the file's name the full path, on a "…" and on a "›" nothing.
+                                // THE NAME AND THE BUTTON ARE THOSE OF THE PRESS (review 61, D4). Every name of the row shares this
+                                // one pointer area, so a press on one name released on another would act on the second. The row acts
+                                // only when the release is on the part the press was on (`press-same`: the same item, the same
+                                // path, the same part: a name and its "›" are two)
+                                // and the pointer was not dragged between them (further than `drag-slack` from the press point, the
+                                // usual slack of a hand's click). Slint 1.17 sends clicked, then double-clicked, then
+                                // pointer up. All names share this area, even across a row rebuild. Save the last
+                                // completed name at down, before clicked records this one. Only up opens another
+                                // folder so a double click can spend its second release without a second open.
+                                property <string> last-name;
+                                property <int> last-kind: -1;
+                                property <bool> repeat-name;
+                                property <bool> open-name;
+                                property <length> drag-slack: 4px;
+                                property <int> press-hot: -1;
+                                property <string> press-path;
+                                property <int> press-kind: -1;
+                                property <length> press-x;
+                                property <length> press-y;
+                                property <bool> press-dragged;
+                                property <bool> press-same: !self.press-dragged && hudclip.tb-hot == self.press-hot
+                                    && (self.press-hot < 0 || (hudclip.tb-hot-path == self.press-path && hudclip.tb-hot-kind == self.press-kind));
+                                clicked => {
+                                    if (hudclip.row-on && !self.press-same) { }
+                                    else if (hudclip.row-on && self.press-hot >= 0 && (self.press-kind == 0 || self.press-kind == 1)) {
+                                        if (self.press-kind == 1 && root.bar-menu-open) { root.dismiss-bar-menus(); }
+                                        else {
+                                            self.last-name = self.press-path;
+                                            self.last-kind = self.press-kind;
+                                            self.open-name = self.press-kind == 0;
+                                        }
+                                    }
+                                    else if (hudclip.row-on && hudclip.tb-hot >= 0 && hudclip.tb-hot-kind == 4) {
+                                        root.row-menu(hudclip.tb-hot-path, hudclip.tb-hot-parent, hudclip.tb-hot-active, (self.absolute-position.x + hudclip.tb-hot-x) / 1px, root.height / 1px);
+                                    }
+                                    else if (hudclip.row-on && hudclip.tb-hot >= 0 && hudclip.tb-hot-kind == 3) {
+                                        root.row-list(hudclip.tb-hot, (self.absolute-position.x + hudclip.tb-hot-x) / 1px, root.height / 1px);
+                                    }
+                                    else if (!root.empty-state) { root.action("copy-path", 0, root.height / 1px); }
+                                }
+                                double-clicked => {
+                                    if (self.repeat-name && self.press-same && self.last-kind == 1) { root.row-photo(self.press-path); }
+                                    if (self.repeat-name) { self.open-name = false; }
+                                    self.last-kind = -1;
+                                }
+                                pointer-event(e) => {
+                                    if (e.kind == PointerEventKind.down) {
+                                        self.repeat-name = hudclip.row-on && !root.bar-menu-open && self.last-kind >= 0
+                                            && self.last-kind == hudclip.tb-hot-kind && self.last-name == hudclip.tb-hot-path;
+                                        self.last-kind = -1;
+                                        self.open-name = false;
+                                        self.press-hot = hudclip.tb-hot; self.press-path = hudclip.tb-hot-path; self.press-kind = hudclip.tb-hot-kind;
+                                        self.press-x = self.mouse-x; self.press-y = self.mouse-y; self.press-dragged = false;
+                                    } else if (e.kind == PointerEventKind.move) {
+                                        if (abs((self.mouse-x - self.press-x) / 1px) > self.drag-slack / 1px
+                                            || abs((self.mouse-y - self.press-y) / 1px) > self.drag-slack / 1px) { self.press-dragged = true; }
+                                    }
+                                    if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left && self.open-name) {
+                                        self.open-name = false;
+                                        root.crumb(0, self.press-path);
+                                    }
+                                    if (hudclip.row-on && e.button == PointerEventButton.right && e.kind == PointerEventKind.up && hudclip.tb-hot >= 0
+                                        && self.press-same) {
+                                        if (hudclip.tb-hot-kind == 2) { root.action("copy-path", 0, root.height / 1px); }
+                                        else if (hudclip.tb-hot-kind != 3 && hudclip.tb-hot-kind != 4) { root.crumb(1, hudclip.tb-hot-path); }
+                                    }
+                                }
                                 // delayed tooltip — the IconBtn Tip-channel grammar (observer on the owner;
                                 // the unhover branch only clears a tip it still owns).
                                 changed has-hover => {
                                     if (self.has-hover) { Tip.text = parent.pill-tip; Tip.cx = self.absolute-position.x + self.width / 2; }
                                     else if (Tip.text == parent.pill-tip) { Tip.text = ""; }
+                                    if (!self.has-hover) { hudclip.tb-hot = -1; hudclip.tb-hot-kind = -1; }
                                 }
                             }
                         }
                     }
-                    if root.count-all > 0 && hudclip.chips-show && root.hud-pos != "" : VerticalLayout {
+                    if hudclip.pos-mount : VerticalLayout {
                         alignment: center;
                         HudChip {
-                            hit: !root.immersive && !root.modal-blocking;
-                            opacity: hudclip.chips-eff * (root.modal-blocking ? 0.35 : 1.0); // same gate/mute as adjacent chips
+                            hit: !root.immersive && !root.modal-blocking; glass: root.glass;
+                            way: root.way; tb-slot: 4;
+                            opacity: hudclip.pos-eff * (root.modal-blocking ? 0.35 : 1.0); // its own seam's fade, the adjacent chips' mute
                             tip: hudclip.pos-tip; // G11 (v0.8.44): delayed tooltip; v0.8.49: the chip opens the sort menu now
                             label: root.hud-pos;
+                            order: root.order-in-use; // B3: the order's icon after the number (hud.slint, `order`)
                             // v0.8.58 (owner): folder-derived frame — browsing never re-sizes it
                             widest-a: root.hud-pos-widest-a;
                             widest-b: root.hud-pos-widest-b;
-                            // v0.8.49: opens the anchored sort menu. The v0.8.38 G7 re-centre action
-                            // moved to the menu's FIRST item ("Scroll to current") — still one click
-                            // away, and the menu names what the click used to do silently.
-                            // v0.8.66 (C3 audit): opening the sort menu closes the sibling title-bar
-                            // menus too (was one-way — only the Open menu closed the others).
-                            // v0.8.120 (Y75): the second hand-rolled site becomes a call to the one function.
+                            // Opens the anchored sort menu (v0.8.49); the re-centre is the menu's FIRST
+                            // item ("Scroll to current"), named there. Opening it closes the sibling
+                            // title-bar menus too (v0.8.66, C3 audit), through the one `action` function
+                            // every bar button calls (v0.8.120, Y75).
                             clicked => { root.action("sort", self.ax / 1px, root.height / 1px); }
                         }
                     }
-                    if root.count-all > 0 && hudclip.chips-show : VerticalLayout {
+                    if hudclip.counts-mount : VerticalLayout {
                         alignment: center;
                         HudChip {
-                            hit: !root.immersive && !root.modal-blocking;
+                            hit: !root.immersive && !root.modal-blocking; glass: root.glass; // in the Library too: the chip opens the Review panel over it
+                            way: root.way; tb-slot: 5;
                             opacity: hudclip.chips-eff * (root.modal-blocking ? 0.35 : 1.0); // M6 gate + M7 fade-in + v0.8.121 (F10) P5 mute
                             // v0.8.119 (design-sweep Y53): the cluster's own grammar — every
                             // other clickable chip beside this one names its ACTION ("Hide
@@ -1173,25 +1769,27 @@ export component MainToolbar inherits Rectangle {
                             tip: hudclip.picks-tip; // G11 (v0.8.44): delayed tooltip
                             // v0.8.121 (F10): P5 mute + the hit gate, so the dead state is VISIBLE
                             // rather than discovered by clicking (HudChip has no `enabled` of its
-                            // own, and the call site already owns this chip's opacity).
+                            // own, and the call site already owns this chip's opacity). In the Library
+                            // the two numbers count the whole Library (main_window.slint, `rv-count-picks`).
                             icon: 1; label: root.count-picks;
                             // v0.8.58 (owner): digit-count-quantized frame — a cull inside the same
                             // digit count moves nothing (count changes are rare; same tier principle)
-                            widest-a: root.count-picks >= 1000 ? "8888" : (root.count-picks >= 100 ? "888" : (root.count-picks >= 10 ? "88" : "8"));
-                            widest-b: root.count-picks >= 1000 ? "0000" : (root.count-picks >= 100 ? "000" : (root.count-picks >= 10 ? "00" : "0"));
+                            widest-a: hudclip.picks-a; // the digit-count patterns, measured by hudclip too (`nums-need`)
+                            widest-b: hudclip.picks-b;
                             clicked => { root.action("picks", 0, root.height / 1px); } // v0.8.120 (Y75): the shared bar-menu close; v0.8.121 (F10): the SHARED, modal-gated open body
                         }
                     }
-                    if root.count-all > 0 && hudclip.chips-show : VerticalLayout {
+                    if hudclip.counts-mount : VerticalLayout {
                         alignment: center;
                         HudChip {
-                            hit: !root.immersive && !root.modal-blocking; // v0.8.121 (F10): the twin of the picks chip above
+                            hit: !root.immersive && !root.modal-blocking; glass: root.glass; // v0.8.121 (F10): the twin of the picks chip above
+                            way: root.way; tb-slot: 6;
                             opacity: hudclip.chips-eff * (root.modal-blocking ? 0.35 : 1.0); // M6 gate + M7 fade-in + v0.8.121 (F10) P5 mute
                             tip: hudclip.rejects-tip; // G11 (v0.8.44): delayed tooltip (v0.8.119 Y53: names the click, as its twin above)
                             icon: 2; label: root.count-rejects;
                             // v0.8.58 (owner): digit-count-quantized frame (the picks chip's twin)
-                            widest-a: root.count-rejects >= 1000 ? "8888" : (root.count-rejects >= 100 ? "888" : (root.count-rejects >= 10 ? "88" : "8"));
-                            widest-b: root.count-rejects >= 1000 ? "0000" : (root.count-rejects >= 100 ? "000" : (root.count-rejects >= 10 ? "00" : "0"));
+                            widest-a: hudclip.rejects-a; // the digit-count patterns, measured by hudclip too (`nums-need`)
+                            widest-b: hudclip.rejects-b;
                             clicked => { root.action("rejects", 0, root.height / 1px); } // v0.8.120 (Y75): the shared bar-menu close; v0.8.121 (F10): the SHARED, modal-gated open body
                         }
                     }
@@ -1213,6 +1811,8 @@ export component MainToolbar inherits Rectangle {
                 // centre, so there is no lucky window size. The shared `AaHairline` is an
                 // anti-aliased STROKE and is invariant under the flip at any phase; the slot is
                 // byte-identical to the fill it replaces.
-                barrule := AaHairline { y: parent.height - 1px; height: 1px; width: 100%; tint: Theme.divider; }
+                // A7 (16 November 2026, the same leftover as the filmstrip's `fsrule`): drawn only while the bar is solid
+                // (the soft edge off); with the soft edge beneath the bar there is no rule (the chosen title bar draws none).
+                if root.solid : barrule := AaHairline { y: parent.height - 1px; height: 1px; width: 100%; tint: Theme.divider; }
 
 }

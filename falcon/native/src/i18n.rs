@@ -5,7 +5,7 @@
 //! messages keyed by the exact English text (docs/development/translations.md). `build.rs` embeds
 //! the packs; nothing is read from disk or the network at run time.
 //!
-//! Rust text is marked with `tr`, `tr_format!`, `tr_plural!` and `tr_noop!`; Slint text with
+//! Rust text is marked with `tr`, `tr_counted`, `tr_format!`, `tr_plural!` and `tr_noop!`; Slint text with
 //! `@tr("falcon" => …)`. The language is chosen once at startup (`init`) and applies until restart.
 //! Logs stay English: never mark a `log_event` line.
 
@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use std::fmt::{Display, Write as _};
 use std::sync::OnceLock;
 
-#[allow(dead_code)]
 #[path = "i18n_rules.rs"]
+#[expect(dead_code, reason = "the plural table is shared with the build scripts; the app reads its rules, the build scripts its .po half")]
 mod rules;
 
 /// One entry of `translations/languages.json`, embedded by `build.rs`.
@@ -130,6 +130,14 @@ pub(crate) fn plural_template(one: &'static str, other: &'static str, n: u64) ->
         }
     }
     if n == 1 { one } else { other }
+}
+
+/// A counted phrase without its number, which stands beside it in a text of its own (the confirm dialog's titles:
+/// "12" beside "rejects → move to ./Rejected"): the pack's form for `n`, keyed by the English singular, as Slint's
+/// `@tr("falcon" => one | other % n)` reads such a phrase. A marked message: the checker reads its two literals as a
+/// counted message. Not `tr_plural!`, whose plural form must hold `{n}`.
+pub(crate) fn tr_counted(one: &'static str, other: &'static str, n: u64) -> &'static str {
+    plural_template(one, other, n)
 }
 
 /// Put already formatted values into a template's `{name}` placeholders. `{{` and `}}` are literal

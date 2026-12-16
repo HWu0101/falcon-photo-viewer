@@ -25,9 +25,25 @@ pub struct Params {
     pub(crate) image_blur_filter_direction: [f32; 2],
     pub(crate) image_blur_filter_sigma: f32,
     pub(crate) image_blur_filter_coeff: [f32; 3],
+    /// Falcon patch (FALCON-CHANGES.md, 16 November 2026): `ShaderType::RoundRect`'s four corner radii (top left, top
+    /// right, bottom right, bottom left), device px. Unused by every other shader.
+    pub(crate) rrect_radii: [f32; 4],
 }
 
 impl Params {
+    /// Falcon patch (FALCON-CHANGES.md, 16 November 2026): the scissor's soft edge at `scissor_fringe` when the shape's
+    /// own fringe is `fringe` (`new` derives both from one width). Nothing changes when the two are equal or when there is
+    /// no scissor.
+    pub(crate) fn with_scissor_fringe(mut self, scissor: &Scissor, fringe: f32, scissor_fringe: f32) -> Self {
+        if let Some(ext) = scissor.extent {
+            if !(ext[0] < -0.5 || ext[1] < -0.5) && fringe != scissor_fringe {
+                let k = fringe / scissor_fringe;
+                self.scissor_scale = [self.scissor_scale[0] * k, self.scissor_scale[1] * k];
+            }
+        }
+        self
+    }
+
     pub(crate) fn new<T>(
         images: &ImageStore<T>,
         global_transform: &Transform2D,

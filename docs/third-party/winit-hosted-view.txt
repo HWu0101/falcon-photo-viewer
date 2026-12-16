@@ -1,4 +1,4 @@
-Falcon's Mac app includes a modified copy of winit 0.30.13.
+Falcon includes a modified copy of winit 0.30.13.
 Upstream: https://github.com/rust-windowing/winit
 Published source revision: e9809ef54b18499bb4f2cac945719ecc2a61061b
 License: Apache License 2.0 (bundled as winit LICENSE.txt).
@@ -21,9 +21,23 @@ Falcon modifications, 2026-09-25:
 Additional Falcon modification, 2026-10-05:
 - Hosted views refuse AppKit's mouseDownCanMoveWindow propagation. The toolbar
   owns its buttons, background drag and double-click, so AppKit cannot also
-  move or zoom the main window for the same mouse event. Unhosted views retain
-  the superclass behavior.
+  move or zoom the main window for the same mouse event.
+
+Additional Falcon modifications, 2026-12-08:
+- Unhosted views refuse it too: the main window draws its own title bar inside
+  its content and handles its buttons, drag and double-click itself.
+- A window created with a transparent title bar has no title-bar separator line.
 
 Normal and diagnostic Mac builds share the tested toolbar. Only its hidden
-window opts in. Windows and other non-Mac backend source files are unchanged.
-The full source and the recorded upstream file hashes are in the Falcon repository.
+window opts in. A separate Windows-only observer records original wheel amounts,
+axis, receive time, window ID, whole-notch classification and forwarded phase while
+Diagnostic logging is On. Its disabled path only tests a flag; it changes no event
+phase or amount itself. A Windows test instrument, FALCON_SCROLL, is selected once
+at startup and named in a boot line: unset or glide keeps Moved; touchpad uses
+Cancelled for raw amounts not divisible by 120; direct uses Cancelled for every
+message. Unknown values keep the glide. Both axes keep their amounts and sign
+rules, and Falcon's own wheel callbacks keep their deltas and motion. The observer
+records the actual selected phase. The Mac backend is unchanged by these Windows
+paths; this instrument does not change the default or provide an 80 ms ease in every list.
+The full source, FALCON-CHANGES.md and the recorded upstream file hashes are in the
+Falcon repository.

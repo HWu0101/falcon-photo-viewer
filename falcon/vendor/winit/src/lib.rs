@@ -207,6 +207,13 @@ pub mod error;
 mod cursor;
 pub mod event;
 pub mod event_loop;
+// Falcon patch: Windows-only wheel diagnostics and startup-selected scroll test phases.
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub mod falcon_scroll;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub mod falcon_pump;
 mod icon;
 pub mod keyboard;
 pub mod monitor;
@@ -215,3 +222,8 @@ mod utils;
 pub mod window;
 
 pub mod platform;
+
+// Falcon patch: native paint provenance, gated before TLS.
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub mod falcon_paint;

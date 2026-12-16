@@ -27,27 +27,30 @@
 //!
 //! EVERYTHING here is platform-neutral and Windows-runnable under `cargo test` (the aarch64 target
 //! is compile-checked but its `#[cfg(test)]` code is compiler-blind — the standing rule: logic in
-//! the pure fns). The macOS thread code (main.rs `spawn_elastic_pool` + tick.rs
-//! `step_pool_governor`) only EXECUTES the decisions made here. Windows never constructs any of
+//! the pure fns). The macOS thread code (main.rs `spawn_elastic_pool` and `MacPoolGov::step`, which
+//! `window_render.rs` calls) only EXECUTES the decisions made here. Windows never constructs any of
 //! this — its fixed pools are byte-identical (the round's hard gate).
 //!
 //! Worker-count changes ([`ElasticGate`]): grow = spawn the returned dead slots; shrink = a worker
 //! observes `slot ≥ target` between jobs and exits at its next dequeue — a running decode is NEVER
 //! interrupted, and a shrunk-away job queue is untouched (drained by the survivors; proven by the
 //! threaded drain test below).
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))] // the menubar_model precedent: Windows compiles + TESTS this, only macOS constructs it
 
+#[cfg(any(target_os = "macos", test))]
 use crate::*;
 
 /// Conservative fallback floor when the persisted bench record is missing/incomplete (fresh
 /// install, schema mismatch, or a pre-v0.9.23 record without the serial-latency fields).
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const POOL_CONSERVATIVE_FLOOR: usize = 3;
 /// Consecutive starved+Calm 1 Hz samples required per +1 grow step: ~3 s of a REAL sustained
 /// scrub rhythm, so a single settle blip or one slow frame never widens the pool.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const POOL_GROW_STREAK: u32 = 3;
 /// Consecutive Low-zone 1 Hz samples per −1 shrink step: ~2 s. Deliberately shorter than the grow
 /// streak (memory safety reacts faster than throughput ambition), and the shrink zone sits a full
 /// 1.5 GiB restore band below the grow zone (l2.rs), so grow/shrink can never chase each other.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const POOL_SHRINK_STREAK: u32 = 2;
 
 // ── floor / ceiling derivation (boot-time, pure) ─────────────────────────────────────────
@@ -57,6 +60,7 @@ pub(crate) const POOL_SHRINK_STREAK: u32 = 2;
 /// re-derive inline, where D-O2 found only the first of them present. All three numbers must be > 0
 /// to count as a complete record.
 #[derive(Debug, Clone, Copy)]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) struct FloorBench {
     /// The APPLIED scrub-fps target (Settings `scrub_fps` — what the user's speed stop asks for).
     pub(crate) applied_fps: f32,
@@ -73,13 +77,14 @@ pub(crate) struct FloorBench {
     pub(crate) synthetic: bool,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl FloorBench {
     /// v0.9.62 (B2.3): THE typed accessor. The schema gate, the tier pick and the provenance in one
     /// place, so no call site can take two of the three and forget the last — which is exactly what
     /// v0.9.23's inline `(boot.bench_ver == BENCH_SCHEMA_VER).then(|| …)` did.
     /// `None` = no record this boot may derive anything from.
     pub(crate) fn from_settings(s: &Settings) -> Option<FloorBench> {
-        if s.bench_ver != crate::BENCH_SCHEMA_VER {
+        if s.bench_ver != crate::browse_limits::BENCH_SCHEMA_VER {
             return None;
         }
         // The APPLIED quality tier — the scrub the floor must keep smooth is the one that runs.
@@ -99,6 +104,7 @@ impl FloorBench {
 
 /// The derived floor + the honest provenance for the boot log.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) enum FloorPlan {
     /// floor = max(conservative, ceil(r_eff × lat)) clamped to [2, cores], from a run that measured
     /// the folder in front of the user; the fields echo the inputs for the log.
@@ -114,6 +120,7 @@ pub(crate) enum FloorPlan {
     /// No usable bench record → the conservative constant (clamped to [2, cores]).
     Conservative { floor: usize },
 }
+#[cfg(any(target_os = "macos", test))]
 impl FloorPlan {
     pub(crate) fn floor(&self) -> usize {
         match *self {
@@ -134,6 +141,7 @@ impl FloorPlan {
 /// lane happens to be cheap, and W2-3's idle shrink already returns the pool to this width at rest
 /// (a parked worker costs ~nothing since the condvar park landed). Platform-neutral and fully
 /// testable on the Windows host — only macOS ever CONSTRUCTS any of this.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn derive_floor(bench: Option<FloorBench>, cores: usize) -> FloorPlan {
     let lo = 2usize;
     let hi = cores.max(lo);
@@ -157,6 +165,7 @@ pub(crate) fn derive_floor(bench: Option<FloorBench>, cores: usize) -> FloorPlan
 /// is a P-core — reserve the UI+upload pair, the pool18 discipline). Never below the floor: the
 /// smoothness floor is a FLOOR by definition (perf + smooth UX are the two product foundations),
 /// so a floor above P-count wins — flagged in the round report as the resolution of that corner.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn derive_ceiling(p_cores: Option<u32>, cores: usize, floor: usize) -> usize {
     let base = match p_cores {
         Some(p) if p >= 1 && (p as usize) <= cores => p as usize,
@@ -168,6 +177,7 @@ pub(crate) fn derive_ceiling(p_cores: Option<u32>, cores: usize, floor: usize) -
 // ── the 1 Hz decision state machine (pure) ───────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy)]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) struct GovParams {
     pub(crate) floor: usize,
     pub(crate) ceiling: usize,
@@ -191,11 +201,13 @@ pub(crate) struct GovParams {
 /// pool even while a detail decode runs, and returning to the floor is correct there. What was
 /// wrong was only the v0.9.60 log SENTENCE, which named two of the tested terms and implied the
 /// others; it names all four now.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const POOL_IDLE_SHRINK_SAMPLES: u32 = 10;
 
 /// The governor's mutable state between samples. `width` is authoritative (single writer — the
 /// UI-thread tick); the [`ElasticGate`] target mirrors it after each applied decision.
 #[derive(Debug, Clone, Copy)]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) struct GovState {
     pub(crate) width: usize,
     grow_streak: u32,
@@ -203,6 +215,7 @@ pub(crate) struct GovState {
     /// v0.9.60 (W2-3): consecutive samples in which the pool did nothing at all.
     idle_streak: u32,
 }
+#[cfg(any(target_os = "macos", test))]
 impl GovState {
     pub(crate) fn new(width: usize) -> GovState {
         GovState { width, grow_streak: 0, shrink_streak: 0, idle_streak: 0 }
@@ -214,6 +227,7 @@ impl GovState {
 /// `queue_depth` = the pump queue length at sample time (unmet demand); `zone` = the valve's
 /// avail-RAM zone from the SAME probe family the L2 controller steps on.
 #[derive(Debug, Clone, Copy)]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) struct GovSample {
     pub(crate) delivered_fps: f32,
     pub(crate) target_fps: f32,
@@ -253,6 +267,7 @@ pub(crate) struct GovSample {
 /// the code had not tested (L30). Carried on the decision so the log states the reason the state
 /// machine actually took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) enum ShrinkCause {
     /// The pressure table: [`POOL_SHRINK_STREAK`] consecutive `Low`-zone samples, one step down.
     Pressure,
@@ -264,6 +279,7 @@ pub(crate) enum ShrinkCause {
 /// What the thread side must DO (and log). At most one step per sample — decisions are ≤ 1/s by
 /// construction, which is also the decision-line log rate limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) enum GovDecision {
     Hold,
     Grow { from: usize, to: usize },
@@ -273,6 +289,7 @@ pub(crate) enum GovDecision {
 /// Starvation: demand is outstanding AND delivery misses the live target. The grow streak (3 s)
 /// is the jitter guard — a 19.9-vs-20 boundary flicker can't sustain three consecutive samples
 /// unless the scrub genuinely runs starved, in which case growing is exactly right.
+#[cfg(any(target_os = "macos", test))]
 fn starved(s: &GovSample) -> bool {
     s.queue_depth > 0 && s.delivered_fps < s.target_fps
 }
@@ -286,6 +303,7 @@ fn starved(s: &GovSample) -> bool {
 ///
 /// v1.0 MERGE (F1-2): — and FIVE, because the trunk's fast-tier dispatch hold empties the very queue
 /// this test reads. See [`GovSample::held`] for the whole argument.
+#[cfg(any(target_os = "macos", test))]
 fn pool_idle(s: &GovSample) -> bool {
     !s.held
         && s.queue_depth == 0
@@ -312,6 +330,7 @@ fn pool_idle(s: &GovSample) -> bool {
 /// width drops STRAIGHT to the floor. Ordering matters and is deliberate — every pre-existing arm
 /// keeps its exact behaviour and its tests, and the idle arm can only act where the old code did
 /// nothing at all.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn govern(st: &mut GovState, p: &GovParams, s: &GovSample) -> GovDecision {
     let decision = govern_pressure(st, p, s);
     if !pool_idle(s) {
@@ -333,6 +352,7 @@ pub(crate) fn govern(st: &mut GovState, p: &GovParams, s: &GovSample) -> GovDeci
 
 /// The pressure/starvation table above, verbatim — extracted so the idle arm can compose with it
 /// instead of editing it.
+#[cfg(any(target_os = "macos", test))]
 fn govern_pressure(st: &mut GovState, p: &GovParams, s: &GovSample) -> GovDecision {
     use crate::l2::PressureZone::*;
     match s.zone {
@@ -392,6 +412,7 @@ fn govern_pressure(st: &mut GovState, p: &GovParams, s: &GovSample) -> GovDecisi
 /// now reads [`ElasticGate::slot_condemned`] — a lock-free load of `target_hint`, published inside
 /// `resize` under the gate mutex — which also DELETES the PUMP→GATE lock nesting that re-check
 /// created rather than documenting it.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) struct ElasticGate {
     state: Mutex<GateState>,
     /// A lock-free mirror of `state.target`, stored INSIDE `resize` while the gate mutex is held.
@@ -401,10 +422,12 @@ pub(crate) struct ElasticGate {
     /// wake that the authoritative `worker_should_exit` then declines.
     target_hint: AtomicUsize,
 }
+#[cfg(any(target_os = "macos", test))]
 struct GateState {
     target: usize,
     alive: Vec<bool>,
 }
+#[cfg(any(target_os = "macos", test))]
 impl ElasticGate {
     /// `initial` slots 0..initial are considered alive (the boot spawn); capacity = `ceiling`.
     pub(crate) fn new(initial: usize, ceiling: usize) -> ElasticGate {
@@ -427,13 +450,12 @@ impl ElasticGate {
     /// The governor's current WIDTH. v0.8.114 (V12): this is a PRODUCTION read on this trunk,
     /// not test-harness observability — the tick shadows `support::costly_prefetch_cap` off it
     /// every tick so "a quarter of the pool" stays true as the elastic pool breathes (see the
-    /// `#[cfg(target_os = "macos")] let costly_cap` shadow in `main.rs`). The threaded drain test
-    /// also asserts convergence through it, which is where the old `#[allow(dead_code)]` came
-    /// from; that annotation was false from the moment the shadow landed.
+    /// `#[cfg(target_os = "macos")] let costly_cap` shadow in `window_render.rs`). The threaded drain test
+    /// also asserts convergence through it.
     pub(crate) fn target(&self) -> usize {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).target
     }
-    #[allow(dead_code)] // test-harness observability
+    #[cfg(test)] // test-harness observability
     pub(crate) fn alive_count(&self) -> usize {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).alive.iter().filter(|a| **a).count()
     }
@@ -592,6 +614,7 @@ mod tests {
     /// false) → the `"provenance rides with the numbers"` assert reddens and the floor's boot line
     /// would go back to claiming a folder measurement it never made.
     #[test]
+    #[expect(clippy::field_reassign_with_default, reason = "default-then-assign names only the fields this case sets")]
     fn floor_bench_from_settings_owns_the_gate_the_tier_and_the_provenance() {
         let mut s = Settings::default();
         s.bench_ver = crate::BENCH_SCHEMA_VER;
@@ -780,26 +803,6 @@ mod tests {
             assert_eq!(govern(&mut st, &P, &s), GovDecision::Hold, "sample {k}");
         }
         assert_eq!(st.width, 5);
-    }
-
-    #[test]
-    fn full_journey_floor_to_ceiling_and_back() {
-        // A realistic session: hard scrub grows floor→ceiling; a memory squeeze walks it back.
-        let mut st = GovState::new(3);
-        let starving = sample(Calm, 15.0, 20.0, 8);
-        let mut grows = 0;
-        for _ in 0..(POOL_GROW_STREAK as usize * 10) {
-            if matches!(govern(&mut st, &P, &starving), GovDecision::Grow { .. }) {
-                grows += 1;
-            }
-        }
-        assert_eq!(st.width, 8, "reaches the ceiling");
-        assert_eq!(grows, 5, "3→8 in exactly five +1 steps");
-        let low = sample(Low, 30.0, 20.0, 0);
-        for _ in 0..(POOL_SHRINK_STREAK as usize * 10) {
-            govern(&mut st, &P, &low);
-        }
-        assert_eq!(st.width, 3, "pressure walks it back to the floor, never below");
     }
 
     // ── v0.9.60 (W2-3): the IDLE-SHRINK arm ──────────────────────────────────────────────

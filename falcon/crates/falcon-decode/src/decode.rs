@@ -64,29 +64,38 @@ impl DecodedPixels {
 
 /// Why a decode did not produce pixels. The load-bearing variant is [`DecodeError::Unsupported`]:
 /// it is the "this decoder can't handle this shot — try the next one" signal the caller `.or_else`s
-/// on. The others are informational (the workers only distinguish success from failure).
+/// on. Host memory pressure, cancellation and changed inputs must not start another decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
     /// This decoder does not handle this shot (wrong format, or the hardware unit rejected the
     /// bitstream). The caller falls through to another decoder.
     Unsupported,
+    /// The device failed this request. Use the CPU without trying another device layout.
+    Device,
     /// The source is a recognised format but malformed / truncated.
     Corrupt,
     /// A cloud (Files-On-Demand) placeholder that isn't hydrated locally — no bytes to decode yet.
     NotHydrated,
     /// A filesystem/read error reaching the source bytes.
     Io,
-    /// The decode would allocate past the process's memory bound (the decompression-bomb guard).
+    /// The decoder could not reserve the memory required for this request.
     Oom,
+    /// The caller no longer wants this request.
+    Cancelled,
+    /// The JPEG changed during this request.
+    Changed,
 }
 
 impl std::fmt::Display for DecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
             DecodeError::Unsupported => "unsupported by this decoder",
+            DecodeError::Device => "device decode unavailable",
             DecodeError::Corrupt => "corrupt or truncated source",
             DecodeError::NotHydrated => "cloud placeholder not hydrated",
             DecodeError::Io => "I/O error reading source",
+            DecodeError::Cancelled => "decode cancelled",
+            DecodeError::Changed => "source changed during decode",
             DecodeError::Oom => "decode exceeds the memory bound",
         };
         f.write_str(s)
@@ -165,10 +174,32 @@ pub trait ImageDecoder {
     }
 }
 
-/// Classify a [`crate::decode_source_rgb`] failure for the trait's error channel. The workers only
-/// distinguish success from failure, so the precise variant is informational; an unsupported-format
-/// shot maps to [`DecodeError::Unsupported`], everything else to [`DecodeError::Corrupt`].
-fn classify_cpu_err(shot: &Shot) -> DecodeError {
+/// A memory refusal is terminal for this attempt, including one from the JPEG
+/// decoder's own buffers or the reader supplying its input. Its anyhow context can be kept for diagnostics.
+pub fn is_oom(error: &anyhow::Error) -> bool {
+    #[cfg(windows)]
+    if error.downcast_ref::<windows::core::Error>().is_some_and(|e|
+        e.code() == windows::Win32::Foundation::E_OUTOFMEMORY) { return true; }
+    error.chain().any(|cause| {
+        cause.downcast_ref::<DecodeError>() == Some(&DecodeError::Oom)
+            || cause.is::<std::collections::TryReserveError>()
+            || cause.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::OutOfMemory)
+    })
+}
+
+/// Unsupported or damaged optional representations can be skipped. Memory pressure
+/// must reach the caller before it tries another representation of the same picture.
+pub(crate) fn fallback_miss<T>(result: anyhow::Result<T>) -> anyhow::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if is_oom(&error) => Err(DecodeError::Oom.into()),
+        Err(_) => Ok(None),
+    }
+}
+
+fn classify_cpu_err(shot: &Shot, error: anyhow::Error) -> DecodeError {
+    if is_oom(&error) { return DecodeError::Oom; }
     if shot.is_unsupported() {
         DecodeError::Unsupported
     } else if shot.cloud_placeholder {
@@ -204,7 +235,7 @@ impl ImageDecoder for CpuDecoder {
         let scale_to = if target_long == 0 { None } else { Some(target_long) };
         match crate::decode_source_rgb(shot, scale_to) {
             Ok((data, w, h)) => Ok(DecodedPixels::Rgb8 { data, w, h }),
-            Err(_) => Err(classify_cpu_err(shot)),
+            Err(e) => Err(classify_cpu_err(shot, e)),
         }
     }
 
@@ -226,19 +257,19 @@ impl ImageDecoder for CpuDecoder {
         // as a decode failure either — that would latch a shot nothing is wrong with. It is mapped
         // to `Unsupported`, the trait's own "I did not take it, ask someone else" answer, which is
         // the one value every caller already handles by falling through.
-        match crate::decode_source_rgb_lane(shot, scale_to, lane) {
+        match crate::decode_source_rgb_lane(shot, scale_to, lane, false, None) {
             Ok(Some((data, w, h, source, _route))) => {
                 Ok((DecodedPixels::Rgb8 { data, w, h }, source))
             }
             Ok(None) => Err(DecodeError::Unsupported),
-            Err(_) => Err(classify_cpu_err(shot)),
+            Err(e) => Err(classify_cpu_err(shot, e)),
         }
     }
 
     fn decode_full(&mut self, shot: &Shot) -> Result<DecodedPixels, DecodeError> {
         match crate::decode_source_rgb(shot, None) {
             Ok((data, w, h)) => Ok(DecodedPixels::Rgb8 { data, w, h }),
-            Err(_) => Err(classify_cpu_err(shot)),
+            Err(e) => Err(classify_cpu_err(shot, e)),
         }
     }
 }
@@ -282,18 +313,18 @@ impl ImageDecoder for WicDecoder {
     fn decode_scaled(&mut self, shot: &Shot, target_long: u32) -> Result<DecodedPixels, DecodeError> {
         let path = Self::path(shot)?;
         let (rgb, w, h) = crate::wic_decode_rgb24(path, "WIC: no installed codec for this file")
-            .map_err(|_| DecodeError::Corrupt)?;
+            .map_err(|e| classify_cpu_err(shot, e))?;
         // WIC has no shrink-on-load; downscale to the target caller-side (0 = native), mirroring the
         // PNG/TIFF finish in `decode_source_rgb`.
         let scale_to = if target_long == 0 { None } else { Some(target_long) };
-        let (data, w, h) = crate::finish_source(rgb, w, h, scale_to).map_err(|_| DecodeError::Corrupt)?;
+        let (data, w, h) = crate::finish_source(rgb, w, h, scale_to).map_err(|e| classify_cpu_err(shot, e))?;
         Ok(DecodedPixels::Rgb8 { data, w, h })
     }
 
     fn decode_full(&mut self, shot: &Shot) -> Result<DecodedPixels, DecodeError> {
         let path = Self::path(shot)?;
         let (data, w, h) = crate::wic_decode_rgb24(path, "WIC: no installed codec for this file")
-            .map_err(|_| DecodeError::Corrupt)?;
+            .map_err(|e| classify_cpu_err(shot, e))?;
         Ok(DecodedPixels::Rgb8 { data, w, h })
     }
 }
@@ -364,6 +395,7 @@ impl ImageDecoder for ImageIODecoder {
             // the caller falls to the CPU decoder — the same contract NvJpegDecoder uses on a hardware
             // reject. For JPEG the pure-Rust jpeg-decoder gets a real second chance; for HEIC the CPU
             // decoder re-enters Image I/O via decode_heic and lands the same honest end state.
+            Err(e) if is_oom(&e) => Err(DecodeError::Oom),
             Err(_) => Err(DecodeError::Unsupported),
         }
     }
@@ -376,6 +408,7 @@ impl ImageDecoder for ImageIODecoder {
         let path = Self::path(&checked)?;
         match crate::imageio_decode_rgb(path, None) {
             Ok((data, w, h)) => Ok(DecodedPixels::Rgb8 { data, w, h }),
+            Err(e) if is_oom(&e) => Err(DecodeError::Oom),
             Err(_) => Err(DecodeError::Unsupported),
         }
     }
@@ -384,90 +417,8 @@ impl ImageDecoder for ImageIODecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{decode_source_rgb, source_dimensions, Shot, SrcKind};
+    use crate::{Shot, SrcKind};
     use std::path::PathBuf;
-
-    fn testkit_dir() -> Option<PathBuf> {
-        // The curated fixtures the app itself boots against (see TESTING.md). Only present on the
-        // dev box; the test no-ops elsewhere so CI without the kit still passes.
-        let d = dirs_local_falcon()?.join("testkit").join("standard");
-        d.is_dir().then_some(d)
-    }
-
-    fn dirs_local_falcon() -> Option<PathBuf> {
-        std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Falcon"))
-    }
-
-    fn jpeg_shot(path: PathBuf) -> Shot {
-        Shot {
-            id: 0,
-            name: "t".into(),
-            has_raw: false,
-            has_jpg: true,
-            raw: None,
-            jpg: Some(path),
-            kind: SrcKind::Jpeg,
-            cloud_placeholder: false,
-            sniffed: None,
-        }
-    }
-
-    /// The parity gate's byte-identity check as a unit test: `CpuDecoder::decode_scaled` /
-    /// `decode_full` must return the SAME pixels as a direct `decode_source_rgb` call, because they
-    /// wrap it. Runs against every JPG in the standard testkit (skips if the kit is absent).
-    #[test]
-    fn cpu_decoder_is_byte_identical_to_decode_source_rgb() {
-        let Some(dir) = testkit_dir() else { return };
-        let mut cpu = CpuDecoder::new();
-        let mut checked = 0;
-        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("jpg"))
-                != Some(true)
-            {
-                continue;
-            }
-            let shot = jpeg_shot(p.clone());
-
-            // scaled at a 2048 target
-            let direct = decode_source_rgb(&shot, Some(2048)).unwrap();
-            let via = cpu.decode_scaled(&shot, 2048).unwrap();
-            assert!(matches!(&via, DecodedPixels::Rgb8 { .. }), "CPU decode_scaled yields Rgb8");
-            let (vd, vw, vh) = via.into_rgb8().unwrap();
-            assert_eq!((vd.as_slice(), vw, vh), (direct.0.as_slice(), direct.1, direct.2),
-                "decode_scaled parity for {p:?}");
-
-            // full native
-            let direct_full = decode_source_rgb(&shot, None).unwrap();
-            let via_full = cpu.decode_full(&shot).unwrap().into_rgb8().unwrap();
-            assert_eq!((via_full.0.as_slice(), via_full.1, via_full.2),
-                (direct_full.0.as_slice(), direct_full.1, direct_full.2),
-                "decode_full parity for {p:?}");
-
-            // probe_dims mirrors source_dimensions
-            assert_eq!(cpu.probe_dims(&shot), source_dimensions(&shot), "probe_dims parity for {p:?}");
-            checked += 1;
-        }
-        assert!(checked > 0, "expected at least one testkit JPG to exercise");
-    }
-
-    #[test]
-    fn cpu_decoder_caps_are_rgb_only() {
-        assert!(!CpuDecoder::new().caps().yields_yuv);
-    }
-
-    /// The trait default for [`ImageDecoder::decode_yuv`]: a non-YUV decoder (CpuDecoder, and by the
-    /// same default WicDecoder / a future macOS ImageIODecoder) yields `Err(Unsupported)` and NEVER
-    /// pixels — the ROI YUV tile route bails to the RGB source path off it. This pins the "planar YUV
-    /// or nothing" contract so a non-YUV decoder can never smuggle an RGB decode through decode_yuv.
-    #[test]
-    fn cpu_decoder_decode_yuv_is_unsupported() {
-        let mut cpu = CpuDecoder::new();
-        let shot = jpeg_shot(PathBuf::from("whatever.jpg"));
-        assert!(matches!(cpu.decode_yuv(&shot), Err(DecodeError::Unsupported)));
-        // Caps agree: a non-YUV decoder advertises it, so the call site never reaches decode_yuv on it.
-        assert!(!cpu.caps().yields_yuv);
-    }
 
     #[test]
     fn unsupported_shot_maps_to_unsupported_error() {

@@ -26,3 +26,7 @@ developer's local profile path. This edit changes a comment only.
 
 The complete original file inventory is in `scripts/zune-jpeg-upstream-sha256.json` at the
 repository root. The accompanying patch check rejects undeclared changes or missing files.
+
+`Cargo.toml` also sets `[lints.rust] warnings = "allow"`: Cargo does not cap a path dependency's
+lints, and this copy's own warnings are not Falcon's to fix (Falcon's lint table covers only its
+workspace members). It changes no code. Keep it on a newer version.

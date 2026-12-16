@@ -1,0 +1,1171 @@
+// THE REVIEW PANEL, ONE COMPONENT WITH A DECLARED SOURCE (the clean-up's step 1.7, part B (c), 23 November 2026; the
+// owner's rules 1, 2, 5 and 6: one component a kind, a variation is a declared option, no second block).
+//
+// The Review panel (the list of chosen photos at the left, its chips, its jump list and its six buttons) shows in the
+// photo view and over the Library: the two views are two SOURCES of this one panel. Every fact from outside is a declared
+// input and every effect a declared callback; nothing here asks which view is shown. The host in `main_window.slint`
+// (`if root.review-mounted : selwrap := ReviewPanel { ... }`, `review-mounted` being `root.sel-open && !root.immersive`)
+// chooses each input by the view and writes
+// each effect into the view's own window property:
+//
+//     caps: root.rv-lib ? { ...the Library's... } : { ...the photo view's... };  // what the panel does in this view
+//     counts: { all: root.rv-count-all, ... };                                   // the cold numbers and labels
+//     rows: root.rv-rows; row-count: root.rv-row-count; ...                      // the list, flat
+//     scroll-y / scroll-seq / source / entry-y                                   // the scroller's source
+//     viewport-moved(y) => { ...the shown view's mirror... }                     // the scroller's pushes
+//     acted(e) => { root.review-tile-event(e); }                                 // a tile's act, unchanged
+//     asked(a) => { root.review-panel-event(a); }                                // every other press
+//
+// A THIRD SOURCE (a search result, a collection) is a third arm of each of the host's choices and of the window's
+// `review-tile-event` / `review-panel-event`; this file does not change for it.
+//
+// THE LIST IS FLAT INPUTS, NOT A STRUCT: a struct property marks every reader dirty when any one field changes, and the
+// list is a window of tiles kept small for the frame's cost (`review_rows.rs`): a tile that stays keeps its element. No
+// model and no value that changes with each scroll goes into a struct here.
+
+import { Theme, Tip, Gesture } from "theme.slint";
+import { MiniVBar, JumpLatch, PhotoJump } from "widgets.slint";
+import { PinGlyph } from "glyphs.slint";
+import { SelTileRow, GlassRect, BigGlass, BlockSlot } from "structs.slint";
+import { IconBtn, ActionBtn } from "controls.slint";
+import { GlassPanel, PanelHeader, HRule, PanelBottomFade, ListFadeGlass, ListTopFadeGlass, GlassSpot, GlassPicture } from "panels.slint";
+import { ToggleTrack, OptionChip, SelectedChip } from "settings.slint";
+import { ReviewTile, ReviewTileCtx, TileEvent } from "review_tile.slint";
+
+// THE WHEEL GOES TO THE LIBRARY (drift item 6, 2 December 2026; the owner, 22 November 2026, of the panel pinned over the
+// Library: "Q22 all arrow keys browse the review panel, mouse wheel scrolls the library"). Laid over the panel and over
+// its jump list while the host says so (`ReviewPanel.wheel-to-library`). Two empty scrollers, neither of which takes a
+// press, a click, a drag or the pointer's hover (a scroller that is not `interactive` hands every other event on to
+// what is under it), so the tiles, the buttons, the scroll bar and the jump list work as before:
+//  - `librarywheel`, on top: the Library's own scroller seen from here. Its position is the roll's (`band-y`, two-way: the
+//    window's `roll-band-y`, which the roll's `rollflick` holds too) and its range the roll's (`band-h` less the roll's
+//    height `view-h`, plus its own height, so its lowest position is the roll's own), so a wheel step over the panel
+//    moves the roll exactly as the same step over the roll does, with the same ease, and the roll's frame takes it as
+//    the person's scroll (`Gesture.input()`, as `rollflick`'s `flicked`). Only while the roll can scroll.
+//  - `wheelsink`, under it: takes every wheel step `librarywheel` does not (the roll at an end of its range, or too short to
+//    scroll), so no step reaches the panel's own list, as over the roll, where such a step moves nothing. It is a
+//    scroller with room both ways that is put back to its middle after every step (a wheel step is taken only by a
+//    scroller that can move that way).
+component WheelToLibrary inherits Rectangle {
+    in property <length> band-h;
+    in property <length> view-h;
+    in-out property <length> band-y;
+    wheelsink := Flickable {
+        width: 100%; height: 100%;
+        interactive: false;
+        viewport-width: self.width;
+        viewport-height: self.height + 20000px;
+        viewport-y: -10000px;
+        changed viewport-y => { if (self.viewport-y != -10000px) { self.viewport-y = -10000px; } }
+    }
+    if root.band-h > root.view-h : librarywheel := Flickable {
+        width: 100%; height: 100%;
+        interactive: false;
+        viewport-width: self.width;
+        viewport-height: root.band-h - root.view-h + self.height;
+        viewport-y <=> root.band-y;
+        flicked => { Gesture.input(); }
+    }
+}
+
+// WHAT THE PANEL DOES IN A VIEW, one named fact each (the host sets them once by view; each was a test of "is this the
+// Library" before).
+//  compare-marks      the tiles show Compare's A and B marks (the photo view; never over the Library)
+//  jump-list          the jump list opens beside the scroll bar (both views: each feeds the entries of its own list)
+//  folder-lines       a folder's first row stands lower by its line's room (`line-extra`; the Library's Folder view)
+//  copy, export, move-rejected, empty-rejected, apply-rotations, discard-rotations
+//                     each of the six buttons may take a press (else it is dimmed and inert whatever its own rule says)
+export struct ReviewCaps {
+    compare-marks: bool,
+    jump-list: bool,
+    folder-lines: bool,
+    copy: bool,
+    export: bool,
+    move-rejected: bool,
+    empty-rejected: bool,
+    apply-rotations: bool,
+    discard-rotations: bool,
+}
+
+// THE SOURCE'S COLD NUMBERS AND LABELS (they change with a mark or a selection, never with a scroll).
+//  all                  the photos the source holds (the empty state's words)
+//  selected             the photos chosen (the Selected chip shows while it is above 0)
+//  selected-chip-label  the Selected chip's words
+//  reviewed, rated, picks, rejects, rotated
+//                       the four tab chips' counts and the Rated pill's
+//  dchip-counts         the star numbers' counts (0 to 5) in the current tab
+//  dchip-landing-zero   what the 0 would show under the Rated tab (which a press of it leaves for Reviewed)
+export struct ReviewCounts {
+    all: int,
+    selected: int,
+    selected-chip-label: string,
+    reviewed: int,
+    rated: int,
+    picks: int,
+    rejects: int,
+    rotated: int,
+    dchip-counts: [int],
+    dchip-landing-zero: int,
+}
+
+// THE EMPTY STATE'S HINTS, one a tab (composed in Rust from the live keymap).
+export struct ReviewHints {
+    picks: string,
+    rejects: string,
+    rated: string,
+    rotated: string,
+    selected: string,
+    any: string,
+}
+
+// THE SIX BUTTONS' WORDS AND THE FACTS THEIR RULES READ.
+//  col1-title, copy-label, web-label   the first column's heading and its two buttons' words (they follow the tab)
+//  empty-label                         Empty → Bin's words (the platform's bin)
+//  col1-count                          the photos the first column acts on (Copy, Export)
+//  rejects, bin, rotated               Move rejected's, Empty → Bin's, the two rotation buttons' sets
+//  busy                                an operation runs: no button takes a press
+//  rotations-wait                      the folder's review file could not be read: Apply rotations waits
+export struct ReviewButtons {
+    col1-title: string,
+    copy-label: string,
+    web-label: string,
+    empty-label: string,
+    col1-count: int,
+    rejects: int,
+    bin: int,
+    rotated: int,
+    busy: bool,
+    rotations-wait: bool,
+}
+
+// A PRESS IN THE PANEL (every one but a tile's, which is `TileEvent`), for the window's `review-panel-event`.
+//  close               the header's ×
+//  pin                 the pin beside it
+//  filter              a tab chip, or the Selected chip (`value`: the tab, 0 Reviewed, 1 Picks, 2 Rejects, 4 Rotated, 5 Selected)
+//  clear-selection     the Selected chip's ×
+//  rated               the word Rated (the Rated tab, or back to Reviewed from it)
+//  digit               a star number (`value`: 0 to 5)
+//  xmp                 the XMP switch
+//  clear-bare          a click on the list's empty space
+//  copy, export, move-rejected, empty-rejected, apply-rotations, discard-rotations
+//                      the six buttons
+export enum PanelAct { close, pin, filter, clear-selection, rated, digit, xmp, clear-bare, copy, export, move-rejected, empty-rejected, apply-rotations, discard-rotations }
+export struct PanelAsk { act: PanelAct, value: int }
+
+export component ReviewPanel inherits Rectangle {
+    // ── THE SOURCE ──
+    in property <ReviewCaps> caps;
+    in property <ReviewCounts> counts;
+    // The list, as its producer publishes it (`review_rows.rs`): the window of real rows, the whole list's row count, the
+    // first real row, the two spacers' heights (0: none), the list's whole height (the scroller's extent), where each
+    // folder line stands in the scrolled list and the room a line's row stands lower by, and the outlined photo's place
+    // in the list (-1: not in it).
+    in property <[SelTileRow]> rows;
+    in property <int> row-count;
+    in property <int> first-row;
+    in property <length> pad-top;
+    in property <length> pad-bot;
+    in property <length> content-h: 18px;
+    in property <[length]> lines;
+    in property <length> line-extra;
+    in property <int> cur-idx: -1;
+    // The scroller's source: which source feeds the panel (a change is a change of list under the open panel), its
+    // producer's scroll request (the place, and the nonce that says "apply it now"), and where its list lands when it
+    // comes under the open panel (the host's rule for each source).
+    in property <int> source;
+    in property <length> scroll-y;
+    in property <int> scroll-seq;
+    in property <length> entry-y;
+
+    // ── THE PANEL'S OWN STATE AND WORDS ──
+    in property <int> filter-mode;
+    in property <int> rating-filter: -1;
+    in property <bool> pinned;
+    in property <string> pin-tip;
+    // THE WHEEL TO THE LIBRARY (`WheelToLibrary`, above): true while the panel is pinned over the Library (and Ctrl is
+    // not held: Ctrl + wheel is the Library's tile size, never its scroll); the roll's band, its height and its position.
+    // Then the panel's own list moves by its scroll bar, its jump list and the arrow keys (the pin's), never the wheel.
+    in property <bool> wheel-to-library: false;
+    in property <length> library-band-h;
+    in property <length> library-view-h;
+    in-out property <length> library-band-y;
+    in property <float> eff: 1.0;            // the panel's enter fade and slide (1: shown)
+    in property <bool> motion: true;         // "Interface motion" (the window's `motion-ui`): false, the jump list comes and goes at once
+    in property <bool> xmp-on;
+    in property <string> xmp-tip;
+    in property <ReviewHints> hints;
+    in property <ReviewButtons> buttons;
+    // What every tile takes beside the panel's glass: marking is possible (no dialog is open), Shift's and Ctrl's
+    // previews, and Compare with its two photos.
+    in property <bool> edits-enabled: true;
+    in property <bool> preview;
+    in property <bool> ctrl-preview;
+    in property <bool> compare;
+    in property <int> cmp-a-idx: -1;
+    in property <int> cmp-b-idx: -1;
+    // The jump list's entries (the shown view's): the row each entry goes to, the row count they were sampled for, each
+    // entry's tiles, the photos the list holds, and the key of the photos the panel holds.
+    in property <[int]> jump-rows;
+    in property <int> jump-basis;
+    in property <[SelTileRow]> jump-tiles;
+    in property <int> jump-photos;
+    in property <int> rows-key;
+    // WHERE THE ENTRIES' ROWS REALLY STAND, for a list whose rows are of unequal pitch (the Library's Folder view: a
+    // folder starts a new row, so its last row may hold one photo, and a folder line's room stands above its first
+    // row). Each is what an equal pitch of two photos a row leaves out, so a list of one run (the photo view's, the
+    // Library's Timeline) gives none of them and its places are exactly `row × pitch` and `2 × row`:
+    //  jump-lines       for each entry, the folder lines above its row (its row's share of the list starts
+    //                   `lines × line-extra` lower)
+    //  jump-singles     for each entry, the one-photo rows above its row (its first photo's place is `2 × row − singles`)
+    //  jump-from-lines  for each entry, the folder lines above the first row of its stretch (the rows whose entry it is)
+    //  line-count       the folder lines of the whole list (the rest of its height is `rows × pitch`)
+    in property <[int]> jump-lines;
+    in property <[int]> jump-singles;
+    in property <[int]> jump-from-lines;
+    in property <int> line-count;
+
+    // ── THE WINDOW'S SIZES, ITS FROST AND ITS GLASS ──
+    in property <length> content-top;        // the stage's top in the window
+    in property <length> stage-w;            // the frost's picture, its size
+    in property <length> stage-h;
+    in property <image> blur;                // the blurred picture behind the solid panel
+    in property <float> win-sf: 1.0;         // the display's scale
+    in property <bool> glass-look;           // the big panels' glass is chosen
+    // The panel's and its jump list's card's ids in the glass registry (`GlassIds`): each reports through its spot and
+    // draws through its picture (panels.slint), as the menu shell's do.
+    in property <int> glass-id: -1;
+    in property <int> jump-glass-id: -1;
+    in property <image> canvas-fade;         // the list fades' canvas
+    in property <float> blocks-tick: 1.0;
+    // Lane H's developer switches: the tile shown hovered, the jump list held open, the entry held hovered.
+    in property <int> debug-hover-tile: -1;
+    in property <bool> debug-jumplist;
+    in property <int> debug-jump-entry: -1;
+
+    // ── THE EFFECTS ──
+    // A tile's act (`TileEvent`), unchanged; every other press.
+    callback acted(e: TileEvent);
+    callback asked(a: PanelAsk);
+    // The rectangles the window and Rust read, at their first instant and at each change: the panel and the grid under
+    // the stage's top, the list's two soft edges, and whether the jump list is open (lane H; the window's mount of the
+    // card's host in the glass registry reads it).
+    callback backdrop-placed(geo: GlassRect);
+    callback grid-placed(geo: GlassRect);
+    callback fade-placed(geo: GlassRect);
+    callback top-fade-placed(geo: GlassRect);
+    callback jump-shown(open: bool);
+    // The jump list's tier (its entries' count) and its entries' pitch (the size their pictures are drawn at), whether it
+    // is open, and the entry its photos are asked for from.
+    callback jump-tier(n: int);
+    callback jump-pitched(p: length);
+    callback jump-opened(open: bool);
+    callback jump-focused(entry: int);
+    // The scroller: made (its height; the host zeroes the mirrors, which outlive the panel), its height changed, its
+    // place changed (the host writes the shown view's mirror and lets go of its hovered tile), a request taken (the
+    // host writes the mirror in the same frame and notes the nonce), a source's list come under the panel (the host
+    // notes the nonce it found).
+    callback scroller-made(h: length);
+    callback viewport-sized(h: length);
+    callback viewport-moved(y: length);
+    callback request-taken(y: length, seq: int);
+    callback list-entered(seq: int);
+
+    // 2026-10-29 (owner, testing 1.1.0-rc.1: the panel shows about six photos at a time) —
+    // THE REVIEW JUMP LIST. A plain frame the size of the window around the panel, so the list
+    // beside it (outside the panel, which clips its children) shares the panel's mount and can
+    // name its scroller. It draws nothing and takes no input, and the panel inside keeps the
+    // window-space geometry it always had (this frame is at 0,0 and as large as the window: the host gives it the
+    // window's size).
+    // What every tile of the panel's list takes (`ReviewTile`, review_tile.slint), once: the panel's glass
+    // (`selpanel.glass`) is one of its facts, so it stands here.
+    property <ReviewTileCtx> tile-ctx: {
+        glass-side: selpanel.glass, // A7 (P3 B): while the Review panel is glass (the main session's small choice)
+        cur-idx: root.cur-idx,
+        edits-enabled: root.edits-enabled,
+        pinned: root.pinned, // A5: while pinned the photo on screen's blue rim outranks the reject red
+        preview: root.preview, // v0.8.129 (W1-3)
+        ctrl-preview: root.ctrl-preview, // v0.8.133 (D): ANDed with this tile's own hover inside the component
+        lib: !root.caps.compare-marks, // the field's name is the tile's: no Compare marks
+        compare: root.compare,
+        cmp-a-idx: root.cmp-a-idx,
+        cmp-b-idx: root.cmp-b-idx,
+    };
+    // The scroll bar's band in window space (the bar's own snapped formula, below; its ids are
+    // inside its `if`), and its track: the band less the bar's 8 px pads.
+    property <float> jr-sfx: max(root.win-sf, 0.5);
+    property <bool> jr-bars: selflick.viewport-height > selflick.height;
+    property <length> jr-bx: Math.round((selpanel.x + selgrid.x + selgrid.width + 6px) / 1px * self.jr-sfx) / self.jr-sfx * 1px;
+    property <length> jr-bt: Math.round((selpanel.y + selgrid.y) / 1px * self.jr-sfx) / self.jr-sfx * 1px;
+    property <length> jr-bb: Math.round((selpanel.y + selgrid.y + selgrid.height) / 1px * self.jr-sfx) / self.jr-sfx * 1px;
+    property <length> jr-track: self.jr-bb - self.jr-bt - 16px;
+    // THE TIER (owner: a fixed count per tier, chosen by how big the bar really is in logical
+    // pixels, not the screen's): 24 px an entry at each step up, then the entries share the
+    // whole track exactly.
+    property <int> jr-n: self.jr-track < 408px ? 12 : self.jr-track < 600px ? 17 : self.jr-track < 960px ? 25
+        : self.jr-track < 1536px ? 40 : 64;
+    property <length> jr-pitch: self.jr-track / self.jr-n;
+    property <bool> jr-open: jrlatch.open;
+    init => { root.jump-tier(self.jr-n); root.jump-pitched(self.jr-pitch); root.jump-opened(false); root.jump-focused(self.jr-focus); }
+    changed jr-n => { root.jump-tier(self.jr-n); }
+    changed jr-pitch => { root.jump-pitched(self.jr-pitch); }
+    changed jr-open => { root.jump-opened(self.jr-open); if (!self.jr-open) { self.jr-under = -1; } }
+    // Opening reach: the band and 10 px either side of it, inside the panel, from the three
+    // surfaces under it (the bar itself, the grid's bare area, the panel's own) — pointer
+    // geometry only, no new hit surface over the tiles or the photo.
+    property <bool> jr-bar-hot: false;  // the bar's band (copied out of its `if`)
+    // A bar unmounted under the pointer (the rows came to fit) never reports its hover going:
+    // a destroyed TouchArea fires no `changed` (ledger L22). Without this the copy stayed true
+    // and, once the rows grew back, the list opened by itself.
+    changed jr-bars => { if (!self.jr-bars) { self.jr-bar-hot = false; } }
+    property <bool> jr-list-hot: false; // the open list's area (copied out of its `if`)
+    property <bool> jr-drag: false;     // the list is being dragged
+    property <int> jr-jumped: -1;       // the entry a jump went to, until the user scrolls
+    property <int> jr-jumped-row: -1;   // …the row it went to
+    property <int> jr-jumped-key: 0;    // …and the photos the panel held (`review-rows-key`)
+    pure function jr-reach(x: length, y: length) -> bool {
+        return x >= self.jr-bx - 10px && x <= self.jr-bx + 18px && y >= self.jr-bt && y <= self.jr-bb;
+    }
+    // Only a source with a jump list opens it (`caps.jump-list`: its entries, their tiles and their rows' places are fed
+    // for that source's list).
+    property <bool> jr-near: root.caps.jump-list && self.jr-bars && (self.jr-bar-hot
+        || (review-swallow.has-hover && self.jr-reach(selpanel.x + review-swallow.mouse-x, selpanel.y + review-swallow.mouse-y))
+        || (selbare.has-hover && self.jr-reach(selpanel.x + selgrid.x + selbare.mouse-x, selpanel.y + selgrid.y + selbare.mouse-y)));
+    // The rows: content height is exactly rows × pitch (the grid's 7 + 11 px pads equal one gap) and each folder line's
+    // room (`line-extra`, none in a list of one run).
+    property <length> jr-row-h: (selflick.viewport-height - root.line-count * root.line-extra) / max(1, root.row-count);
+    property <int> jr-m: root.jump-rows.length;
+    // Where entry i's row's share of the list starts (the real place: `jump-lines`, above).
+    pure function jr-top(i: int) -> length {
+        return root.jump-rows[i] * self.jr-row-h + root.jump-lines[i] * root.line-extra;
+    }
+    // THE STRETCHES. Row t is entry round(t × (m − 1) / (basis − 1))'s, on the spacing of the count the rows were
+    // sampled for (kept for a slightly different count; none published yet reads as the current one), or entry t when
+    // every row is an entry. So entry k's stretch starts at the first row t with that rounding at k or above, and
+    // where that row's share starts is the place from which entry k is the current one.
+    property <int> jr-basis: root.jump-basis > 1 ? root.jump-basis : root.row-count;
+    pure function jr-from(k: int) -> length {
+        return (root.row-count <= self.jr-m ? k : Math.ceil((2 * k - 1) * (self.jr-basis - 1) / (2 * (self.jr-m - 1))))
+            * self.jr-row-h + root.jump-from-lines[k] * root.line-extra;
+    }
+    // The entry whose stretch holds the place y: the last entry whose stretch starts at or above it, found in six
+    // halvings (a list has at most 64 entries).
+    pure function jr-entry-at(y: length) -> int {
+        let s32 = 32 < self.jr-m && self.jr-from(32) <= y ? 32 : 0;
+        let s16 = s32 + (s32 + 16 < self.jr-m && self.jr-from(s32 + 16) <= y ? 16 : 0);
+        let s8 = s16 + (s16 + 8 < self.jr-m && self.jr-from(s16 + 8) <= y ? 8 : 0);
+        let s4 = s8 + (s8 + 4 < self.jr-m && self.jr-from(s8 + 4) <= y ? 4 : 0);
+        let s2 = s4 + (s4 + 2 < self.jr-m && self.jr-from(s4 + 2) <= y ? 2 : 0);
+        return s2 + (s2 + 1 < self.jr-m && self.jr-from(s2 + 1) <= y ? 1 : 0);
+    }
+    // A jump puts the entry's row at the top, where row 0 sits at rest; rows near the end stop
+    // at the bottom of the scroll.
+    pure function jr-at(i: int) -> length {
+        return -clamp(self.jr-top(i), 0px, max(0px, selflick.viewport-height - selflick.height));
+    }
+    // Codex review R1: a jump is remembered only while what it was made on is unchanged: its
+    // entry still exists and still goes to the same row, and the panel holds the same photos.
+    // A new tier (the window's height), a filter or a new folder lets go of it for good (the
+    // handler, so a later coincidence cannot bring it back); a thumbnail landing, a rating in
+    // place, the Selected chip row or a resize within the tier keep it. Every scroll lets go of
+    // it where it happens (the wheel, the bar, a recentre). Nothing here reads the scroll
+    // position, so the Flickable's own clamp after a resize cannot decide it, in either order.
+    property <bool> jr-held: self.jr-jumped >= 0 && self.jr-jumped < self.jr-m
+        && root.jump-rows[self.jr-jumped] == self.jr-jumped-row
+        && root.rows-key == self.jr-jumped-key;
+    changed jr-held => { if (!self.jr-held) { self.jr-jumped = -1; } }
+    // THE CURRENT ENTRY: the one a jump went to, until the user scrolls; else, at the bottom of
+    // the scroll, the last; else the entry whose stretch holds the row at the top.
+    property <int> jr-current: self.jr-held ? self.jr-jumped
+        : selflick.viewport-y <= selflick.height - selflick.viewport-height + 0.5px ? self.jr-m - 1
+        : self.jr-entry-at(-selflick.viewport-y + 0.5px);
+    // Where the list's photos are asked for from, outward (Rust, `review_selection.rs`, through `jump-focused`).
+    property <int> jr-under: -1;        // the open list's entry under the pointer (copied out of its `if`)
+    property <int> jr-focus: self.jr-under >= 0 ? self.jr-under : self.jr-current;
+    changed jr-focus => { root.jump-focused(self.jr-focus); }
+    // Each view keeps its own list's state: the host writes the open list and its focus into the shown view's own
+    // properties, so a change of source under the open panel tells the new source where its list stands.
+    changed source => { root.jump-opened(self.jr-open); root.jump-focused(self.jr-focus); }
+    function jr-go(i: int) {
+        self.jr-jumped-row = root.jump-rows[i];
+        self.jr-jumped-key = root.rows-key;
+        self.jr-jumped = i;
+        selflick.viewport-y = self.jr-at(i);
+    }
+    function jr-wheel(dy: length) {
+        self.jr-jumped = -1;
+        if (self.jr-bars) {
+            selflick.viewport-y = clamp(selflick.viewport-y + dy, selflick.height - selflick.viewport-height, 0px);
+        }
+    }
+    // Lane G, G4: the panel's glass through the REAL BACKDROP, as Settings' (this frame is at the
+    // window's origin).
+    if root.glass-look : glasssel := GlassPicture {
+        id: root.glass-id; ox: 0px; oy: 0px;
+        opacity: selpanel.glass ? root.eff * root.blocks-tick : 0;
+    }
+    selpanel := GlassPanel {
+        property <length> backdrop-x: self.absolute-position.x;
+        property <length> backdrop-y: self.absolute-position.y - root.content-top;
+        // Lane G, G4: as Settings' (`setpanel`).
+        glass: root.glass-look && selspot.fits;
+        solid-rest: root.glass-look;
+        // The panel's report to the glass registry (a plain child filling it: `GlassSpot`).
+        selspot := GlassSpot { id: root.glass-id; width: 100%; height: 100%; }
+        // The view its blocks' glass is cut to (`BigGlass.sel-view`, window px: this frame lies at the window's origin).
+        property <GlassRect> glass-geo: { x: self.x, y: self.y, w: self.width, h: self.height };
+        // The panel under the stage's top, for the frost behind a tile's menu (`backdrop-placed`).
+        property <GlassRect> backdrop-geo: { x: self.backdrop-x, y: self.backdrop-y, w: self.width, h: self.height };
+        changed glass-geo => { BigGlass.sel-view = self.glass-geo; }
+        init => { root.backdrop-placed(self.backdrop-geo); BigGlass.sel-view = self.glass-geo; }
+        changed backdrop-geo => { root.backdrop-placed(self.backdrop-geo); }
+
+        // THE SLIDE IN WHOLE SCREEN PIXELS: the slide's OFFSET rounded to whole screen pixels and the resting place
+        // left exactly as it was, so its 8 px slide moves in steps of one screen pixel from the very place it rests
+        // at (the owner, 1 December 2026: "the panel could move in whole screen pixels instead"). The renderer draws
+        // a cached layer resampled only while its place within a screen pixel differs from the picture before (its
+        // change R5, `FALCON-CHANGES.md`): whole steps keep that place, so no picture of the slide is drawn resampled
+        // and none is drawn again when it stops, and no resting place moves.
+        property <float> sfx: max(root.win-sf, 0.5);
+        x: 3px;
+        y: root.content-top + 3px - Math.round((1.0 - root.eff) * 8 * self.sfx) / self.sfx * 1px;
+        width: 500px;
+        opacity: root.eff; // M5 enter-only fade+slide (eff snaps to 1 on a switch / motion off; hits NOT gated)
+        // docked under its Selection button; floats all-rounded (no conditional/sharp corner)
+        border-bottom-left-radius: Theme.radius; border-bottom-right-radius: Theme.radius;
+        // FILL the available height (from y:47 to 3px above the window bottom) rather than hugging
+        // content: with a tall stage + no filmstrip (nothing open), the old preferred-height ran the
+        // grid + actions past the window bottom and winroot's clip cut the last action button (v0.7.0).
+        height: parent.height - root.content-top - 6px;
+        backdrop: root.blur;
+        sw: root.stage-w; sh: root.stage-h; ox: 0px; oy: root.content-top;
+        // Review owns its area; stage stays live elsewhere. 2026-10-29 (the jump lists): by the
+        // scroll bar, where its jump list opens, the wheel scrolls the panel.
+        review-swallow := TouchArea { scroll-event(e) => { if (root.jr-near && !root.wheel-to-library) { root.jr-wheel(e.delta-y); } accept } }
+        selbox := VerticalLayout {
+            padding: Theme.space-5; spacing: Theme.space-3;   // standard tier = 20px
+            PanelHeader { vertical-stretch: 0; title: @tr("falcon" => "Review"); on-glass: selpanel.glass; dismiss => { root.asked({ act: PanelAct.close, value: 0 }); }
+                // A5: THE PIN, beside the ×: the ×'s own button (size, hover), the set's pin 16 px
+                // centred in it, blue and filled while on, the header's icon colour while off.
+                selpin := IconBtn {
+                    width: Theme.hit-primary; height: Theme.hit-primary; on-glass: selpanel.glass; // A7 (P1 B)
+                    tip: root.pin-tip;
+                    clicked => { root.asked({ act: PanelAct.pin, value: 0 }); }
+                    PinGlyph {
+                        width: 16px; height: 16px;
+                        x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2;
+                        tint: root.pinned ? Theme.accent : (selpanel.glass ? Theme.icon-glass : Theme.icon);
+                        fill-tint: root.pinned ? Theme.accent : transparent;
+                    }
+                }
+            }
+            // v0.8.129 (W1-4, owner ruling Q5) — THE HIDDEN "Selected" CATEGORY, mount-gated on a
+            // non-empty selection (L4: genuinely absent, not merely invisible). Its nested × is
+            // the in-panel clearing affordance.
+            //
+            // WHY ITS OWN ROW (ledger L5 — the widest state, measured, not eyeballed). The panel
+            // body is 500 − 2×20 = 460px. The four category chips are content-hugging at their
+            // MINIMUM (a Slint layout never shrinks a child below its content, and these Texts do
+            // not elide): 24px padding + label + 4px + count each, which measures ~382px for the
+            // four plus their three 8px gaps. "Selected: 8888" with its nested × needs ~122px
+            // plus a fourth gap — 512px against a 460px body, i.e. the fifth chip would push
+            // itself (or the Rotated chip) off the panel edge. So the chip takes the row above,
+            // which also keeps it FIRST in reading order, which is what "No.1 in the row" was
+            // for. Pinned by `the_selected_chip_row_fits_the_panel` in the rig.
+            if root.counts.selected > 0 : HorizontalLayout {
+                vertical-stretch: 0;
+                alignment: start;
+                SelectedChip { glass: BigGlass.sel;
+                    label: root.counts.selected-chip-label;
+                    active: root.filter-mode == 5;
+                    clicked => { root.asked({ act: PanelAct.filter, value: 5 }); }
+                    cleared => { root.asked({ act: PanelAct.clear-selection, value: 0 }); }
+                }
+            }
+            // filter bar — one aligned row; default 'Reviewed' = everything the user acted on.
+            HorizontalLayout {
+                vertical-stretch: 0;
+                spacing: Theme.space-2;
+                OptionChip { glass: BigGlass.sel; label: @tr("falcon" => "Reviewed"); count: root.counts.reviewed; active: root.filter-mode == 0; clicked => { root.asked({ act: PanelAct.filter, value: 0 }); } }
+                OptionChip { glass: BigGlass.sel; label: @tr("falcon" => "Picks"); icon: 1; count: root.counts.picks; active: root.filter-mode == 1; clicked => { root.asked({ act: PanelAct.filter, value: 1 }); } }
+                OptionChip { glass: BigGlass.sel; label: @tr("falcon" => "Rejects"); icon: 2; count: root.counts.rejects; active: root.filter-mode == 2; clicked => { root.asked({ act: PanelAct.filter, value: 2 }); } }
+                OptionChip { glass: BigGlass.sel; label: @tr("falcon" => "Rotated"); icon: 3; count: root.counts.rotated; active: root.filter-mode == 4; clicked => { root.asked({ act: PanelAct.filter, value: 4 }); } }
+            }
+            // Rating filter — ONE light-gray pill (Figma nested control). The LABEL toggles the
+            // "all rated (1–5)" filter (mode 3 — lights GOLD; click again → Reviewed default), with
+            // the 0–5 EXACT-rating chips nested INSIDE it (one tier darker). A digit shows shots rated
+            // exactly N (0 = unrated-but-reviewed), click again to clear; it ANDs with the mode.
+            HorizontalLayout {
+                vertical-stretch: 0;
+                ratedcard := Rectangle { // named for the walk of the blocks (stage_look_panel)
+                    horizontal-stretch: 0;
+                    // A7 batch 2 (K2b): the Review panel's one block (slot 64): on the panel's glass its own
+                    // frosted darkened glass is drawn under it (`SettingsGroup`'s mechanism, written out).
+                    BlockSlot { slot: 64; width: 100%; height: 100%; } // its rectangle into its slot (structs.slint)
+                    // v0.8.3: hard content pin - 22px digit chips + 5px pad x2. The centered
+                    // interior (alignment: center wrappers) reports max-height = inf, which
+                    // made this card the balloon's landing zone whenever the grid Flickable
+                    // couldn't absorb the panel's spare height.
+                    max-height: 32px;
+                    border-radius: Theme.radius-ctrl;
+                    background: BigGlass.sel ? transparent : Theme.block; // raised container on the base panel
+                    HorizontalLayout {
+                        padding-left: Theme.space-2h; padding-right: Theme.space-1h; padding-top: 5px; padding-bottom: 5px; spacing: 8px;
+                        // clickable label → toggle the all-rated (mode 3) filter, gold when active.
+                        // Wrapped in a Rectangle so it lightens on hover like the sibling filter
+                        // chips (the bare TouchArea had NO hover feedback — user report).
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                border-radius: Theme.radius-sm;
+                                background: rlblta.has-hover ? (BigGlass.sel ? Theme.hover : Theme.hover-flat-block) : transparent; // A7 sweep: the one hover on glass. v0.8.48: the v0.8.17 Fix-C opaque flatten of Theme.hover over the Theme.block card behind it is the hover-flat-block TOKEN now (recomputed from the TRANSFORMED hover/block) -- still pixel-identical to the translucent composite, artifact-safe if a lift returns (the only hover wash on a block card)
+                                animate background { duration: Theme.anim; easing: ease; }
+                                // v0.8.14 (Item 3): press-lift on the Rated pill
+                                HorizontalLayout {
+                                    padding: 3px; spacing: 5px;
+                                    Text { text: "★"; color: root.filter-mode == 3 ? Theme.star : Theme.text-dim;
+                                           font-size: Theme.font-md; vertical-alignment: center; }
+                                    Text { text: @tr("falcon" => "Rated"); color: root.filter-mode == 3 ? Theme.star : Theme.text;
+                                           font-size: Theme.font-md; font-weight: 600; vertical-alignment: center; }
+                                    Text { text: root.counts.rated; color: Theme.in-mute(BigGlass.sel);
+                                           font-size: Theme.font-sm; font-weight: 600; vertical-alignment: center; }
+                                }
+                                rlblta := TouchArea { clicked => { root.asked({ act: PanelAct.rated, value: 0 }); } }
+                            }
+                        }
+                        // nested 0–5 exact-rating chips — one tier darker than the pill
+                        VerticalLayout {
+                            alignment: center;
+                            HorizontalLayout {
+                                spacing: Theme.space-1h;
+                                // v0.8.119 (design-sweep Y59): named for the rig — the digit
+                                // chips' interaction with the Rated pill is a real predicate now
+                                // (clicking 0 while Rated is active drops the mode), and it can
+                                // only be pinned by clicking the chip the user clicks.
+                                for v in [0, 1, 2, 3, 4, 5] : dchip := Rectangle {
+                                    // v0.8.123 (I1d, L15/L21 — PER-DIGIT HONESTY): is there
+                                    // anything behind this digit in the CURRENT mode? The count
+                                    // comes from the tile feed's own mode arm
+                                    // (`support::sel_mode_ok`, via the gated count sweep), so a
+                                    // chip and the grid it builds cannot disagree. A lit control
+                                    // that can only produce an empty view is the enablement
+                                    // defect L15 names, and this panel had six of them.
+                                    //
+                                    // The ACTIVE chip is always live, whatever its bucket says:
+                                    // un-rate the last ★3 while the ★3 filter is on and the
+                                    // bucket empties under a chip that is the only way to clear
+                                    // it — an inert one would be a trap with no exit (L25).
+                                    // Muted, not unmounted: the row keeps its six chips and its
+                                    // geometry, so nothing reflows as ratings change (L4 is
+                                    // about mount-gating LAYOUT, and this is not layout).
+                                    // v0.8.124 (R3, the v0.8.123 audit): the predicate models
+                                    // the click's LANDING view, not the current one. Under
+                                    // "★ Rated" the mode arm is `r >= 1`, so `dchip-counts[0]`
+                                    // is STRUCTURALLY zero for every folder — I1d's gate
+                                    // therefore made the 0 chip permanently inert and killed
+                                    // the v0.8.119 (Y59) route the TouchArea below still
+                                    // implements and the I1g comment still documents as live.
+                                    // Clicking 0 under Rated does not build a Rated view: it
+                                    // drops the mode to Reviewed FIRST, so the honest question
+                                    // is how many shots that landing view would hold, which is
+                                    // `dchip-landing-zero` — computed Rust-side in the same
+                                    // gated sweep, through `support::sel_mode_ok`, so the chip
+                                    // still reads ONE number the tile feed's own arm produced.
+                                    // (The equivalent arithmetic `count-reviewed - count-rated`
+                                    // is exact, but writing it here would re-derive mode 0's
+                                    // arm in the UI layer — the divergence the extraction was
+                                    // for.)
+                                    property <bool> live: root.counts.dchip-counts[v] > 0
+                                        || root.rating-filter == v
+                                        || (v == 0 && root.filter-mode == 3 && root.counts.dchip-landing-zero > 0);
+                                    width: 22px; height: 22px; border-radius: Theme.radius-sm;
+                                    // a real rating (1–5) lights GOLD; 0 = unrated-but-reviewed stays BLUE (not a star rating)
+                                    border-width: 1px; border-color: root.rating-filter == v ? transparent : (BigGlass.sel ? Theme.dark-glass-rim : Theme.border-strong); // A7 batch 2: dark glass 55 on the panel's glass. v0.8.18 (rating-chip edge): constant hairline so the hovered chip keeps a defined edge -- well-hover #2e2e2e nearly matches the block #262626 card behind it; matches the sibling filter-chip rim (active gold/blue keeps no border)
+                                    // v0.8.124 (N18): the INERT state is TOKEN SUBSTITUTION, the
+                                    // house grammar (OptionChip: text-mute digit, rest fill, no
+                                    // hover step), not a 0.4 opacity fade. The fade was a fourth
+                                    // disabled idiom in this file (the three existing ones are
+                                    // 0.55 and 0.45), it composited the v0.8.18 hairline away
+                                    // into the card behind, and it dropped the digit to ~3:1.
+                                    // Keeping the chip opaque holds the rim and ~7.8:1, and the
+                                    // `enabled: parent.live` gate below already removes the
+                                    // hover step, so nothing else is needed to read as "off".
+                                    // v0.8.154 (A4, owner ruling Q12): …and the inert chip's FILL
+                                    // drops to the base colour too, "so empty digits read as
+                                    // empty". Theme.base IS the ruled #171717 (theme.slint:31) —
+                                    // the token, not the literal, because the ruling names the
+                                    // app's base colour and that is the property that carries it.
+                                    //
+                                    // ONE CORRECTION TO THE RULING'S WORDING, stated because it
+                                    // is a divergence: the ruling says "whose count is ZERO", and
+                                    // this keys on `!live` instead. The two sets differ in
+                                    // exactly one reachable case — the v0.8.119 Y59 escape, where
+                                    // the 0 chip under "★ Rated" has a count of zero and is still
+                                    // LIVE, because clicking it drops the mode to Reviewed and
+                                    // shows the unrated set. That chip is not empty in the sense
+                                    // the ruling is about (there IS something behind it), and
+                                    // painting a clickable chip as empty would be a fresh L20
+                                    // label-lies-about-state bug. `live` is also already the
+                                    // predicate the digit colour and the TouchArea's `enabled`
+                                    // read, so the fill now says exactly what those two say.
+                                    background: root.rating-filter == v ? (v == 0 ? Theme.accent : Theme.star)
+                                              : (!self.live ? (BigGlass.sel ? transparent : Theme.base)
+                                              : (dta.has-hover ? (BigGlass.sel ? Theme.dark-glass-hover : Theme.well-hover) : (BigGlass.sel ? Theme.dark-glass : Theme.well))); // solid one-step lift on hover (a wash barely showed). A7 batch 2 (item 4): on the panel's glass dark glass 55, an empty digit no fill
+                                    animate background { duration: Theme.anim; easing: ease; }
+                                    Text { text: v; color: root.rating-filter == v ? (v == 0 ? Theme.text-on-accent : Theme.text-on-star) : (!parent.live ? Theme.text-dim.with-alpha(0.35) : (dta.has-hover ? Theme.text : Theme.text-dim)); // CL3 (14 November 2026): an inert digit at 35 % of its ink (was the third grey). v0.8.18 (rating-chip legibility): hover bumps the digit to full Theme.text -- text-dim washed out on the well-hover fill that nearly matches the block card behind. v0.8.124 (N18): inert = Theme.text-mute, the house disabled token
+                                           font-size: Theme.font-md; font-weight: 600;
+                                           x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                                    // A press: the window's arm `digit` (`review-panel-event`), with its rule (Y59,
+                                    // I1g: the newest click wins).
+                                    //
+                                    // v0.8.123 (I1d): `enabled` mirrors the chip's own `live`
+                                    // — the L21 rule that a surface's enablement states the
+                                    // handler's guard rather than merely looking like it.
+                                    dta := TouchArea { enabled: parent.live; clicked => { root.asked({ act: PanelAct.digit, value: v }); } }
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; } // absorber — the pill holds left, the XMP control hugs right
+                // v0.8.75 (owner redesign): "Sync ratings to XMP" relocated from a full-width
+                // bottom ToggleRow + two-line caption to THIS compact right-aligned control (the
+                // owner circled the Rated row's empty trailing space). Backing is UNCHANGED:
+                // `on` mirrors the window's xmp-sync exactly as the old row did, click routes through the
+                // same toggle-xmp-sync (the window's arm `xmp`) — Rust still gates OFF→ON behind the kind-7 backfill
+                // confirm, whose body carries the sidecar explanation the removed caption held;
+                // OFF stays immediate. The pill is the shared ToggleTrack (the Settings toggle's
+                // exact 46×26 track / 20px knob), 3px slack in this 32px row. Discipline: the
+                // wrapper is max-height-pinned (v0.8.3 balloon class — its centered interior
+                // reports max=inf) and stretch-0 content-hugging (preferred width = label + 6px
+                // + 46px pill), so the filter pill at the left can never be pushed or crushed.
+                // Hover follows the toggle grammar: track border-strong (the ToggleRow track's
+                // own response) + the label lifts to full text (the v0.8.18 chip-legibility
+                // pattern) — no wash card, so the pill stays flush with the content right edge.
+                // It takes a press in both views (over the Library its catch-up counts the Library's folders,
+                // `xmp_catch_up.rs`; the owner, 7 December 2026: "if the user wants to sync, it syncs").
+                Rectangle {
+                    horizontal-stretch: 0;
+                    max-height: 32px;
+                    HorizontalLayout {
+                        spacing: Theme.space-1h;
+                        Text { text: @tr("falcon" => "XMP sync"); color: xmpta.has-hover ? Theme.text : Theme.on-mute(BigGlass.sel);
+                               font-size: Theme.font-sm; font-weight: 500; vertical-alignment: center; // v0.8.80 (3B rider): match the ToggleRow label weight — one toggle-label weight app-wide (this is the only label beside a ToggleTrack outside ToggleRow). Size unchanged.
+                               animate color { duration: Theme.anim; easing: ease; } }
+                        VerticalLayout {
+                            alignment: center;
+                            ToggleTrack { glass: BigGlass.sel; on: root.xmp-on; hovered: xmpta.has-hover; }
+                        }
+                    }
+                    xmpta := TouchArea {
+                        // v0.8.84: the shared-Tip hover report (IconBtn's G11 grammar) — the first
+                        // POSITIONED host. cy = this TouchArea's window-space bottom + space-2, so
+                        // the pill renders just BELOW the Rated row (above would cover the filter
+                        // chips; below sits over the HRule/grid top — display-only, steals nothing).
+                        // cx/cy read SELF — an x:0/y:0 fill child of the wrapper, the v0.8.45
+                        // absolute-position rule (the element's OWN offset is what double-counts).
+                        // No hand offsets: the panel moving/re-laying-out moves this anchor with it
+                        // (L7 derived-geometry discipline). The leave branch clears cy
+                        // UNCONDITIONALLY: on an A→B move to a sentinel host the text equality
+                        // guard keeps B's tip in EITHER handler order, but a stale cy > 0 would
+                        // re-anchor B's title-bar tip down here — cy belongs to the sole
+                        // positioned host, so a blanket reset is always correct.
+                        changed has-hover => {
+                            if (self.has-hover) {
+                                Tip.text = root.xmp-tip;
+                                Tip.cx = self.absolute-position.x + self.width / 2;
+                                Tip.cy = self.absolute-position.y + self.height + Theme.space-2;
+                            } else {
+                                if (Tip.text == root.xmp-tip) { Tip.text = ""; }
+                                Tip.cy = 0px;
+                            }
+                        }
+                        clicked => { root.asked({ act: PanelAct.xmp, value: 0 }); } // the tip's clear and the switch
+                    }
+                }
+            }
+            HRule { vertical-stretch: 0; tint: selpanel.rule-ink; } // A7 (FIXES-OWED 4a): white 30 % while the panel is glass (HAIRLINE 30)
+            // THE EMPTY STATE IS OUTSIDE THE VIEWPORT (v0.8.123, I1c): a SIBLING of `selflick`,
+            // gated on the row count, so it cannot be scrolled anywhere. Inside the scrolled
+            // Flickable, a residual scroll offset from the previous filter could carry the only
+            // thing explaining an empty grid out of view; and the scroller's extent is the list's
+            // rows alone, which is what `viewport-height` means.
+            // Placed BEFORE the Flickable so it reads at the TOP of the grid area: selflick
+            // is the panel body's one stretch-1 absorber and would otherwise push it down
+            // to the action row. stretch-0 here keeps that absorber uncontested (v0.8.3).
+            //
+            // v0.8.124 (N20) — WHAT IS AND IS NOT CLAIMED. v0.8.123 stated the residual-scroll
+            // case as the likeliest thing the owner saw. It is NOT measured, and i-slint-core
+            // 1.17's Flickable installs an out-of-bounds ChangeTracker that appears to clamp
+            // exactly that offset once `viewport-height` shrinks — so the honest rationale is
+            // the structural one, which stands on its own: `viewport-height` should mean the
+            // ROWS, an explanation is not scrolled content, and nothing on screen should depend
+            // on a Flickable's out-of-bounds recovery to be visible. The owner's reported cause
+            // was I1a, fixed separately; this hoist is a structural improvement.
+            //
+            // v0.8.124 (N4/N19) — AND IT IS MAX-BOUNDED, like every other stretch-0 sibling in
+            // this panel (the filter row 32px, the action captions 20px). Bare Texts report
+            // max=inf vertically; as a direct child of `selbox` this was the panel's only
+            // stretch-0 child with inf headroom, which is the v0.8.3 balloon this very panel
+            // has shipped twice, and its ~90-112px of preferred height was also entering a
+            // FIXED panel height that the action buttons have to fit inside at a 400px window.
+            // 120px degrades the copy on a short panel rather than clipping the actions, and a
+            // too-small max degrades to min, so a font bump cannot clip (the :5729 reasoning).
+            if root.row-count == 0 : VerticalLayout {
+                vertical-stretch: 0; max-height: 120px; padding-top: Theme.space-6; spacing: Theme.space-2;
+                Text {
+                    text: root.rating-filter >= 0 ? @tr("falcon" => "Nothing matches the rating filter.")
+                        : root.filter-mode == 1 ? @tr("falcon" => "No picks yet.")
+                        : root.filter-mode == 2 ? @tr("falcon" => "No rejects.")
+                        : root.filter-mode == 3 ? @tr("falcon" => "Nothing rated yet.")
+                        : root.filter-mode == 4 ? @tr("falcon" => "No rotations yet.")
+                        // v0.8.129 (W1-4): mode 5 has an arm of its own. It is a BELT — the chip
+                        // that reaches this view unmounts at count 0 and the A-4 fallback leaves
+                        // the category in the same event — but a category with no empty-state arm
+                        // would inherit "Nothing reviewed yet.", which is the Reviewed view's answer,
+                        // something else entirely.
+                        : root.filter-mode == 5 ? @tr("falcon" => "Nothing selected.")
+                        : (root.counts.all > 0 ? @tr("falcon" => "Nothing reviewed yet.") : @tr("falcon" => "Open a folder to start culling."));
+                    color: Theme.text; font-size: Theme.font-lg; font-weight: 600; horizontal-alignment: center;
+                }
+                Text {
+                    // v0.8.119 (design-sweep Y60): the four action hints are composed in
+                    // Rust from the LIVE keymap (see the sel-hint-* properties). They were
+                    // fixed strings naming P / X / R / 1–5 while all four actions are
+                    // rebindable — so a user who swapped Flag to K and Reject to P was
+                    // told "Press P on a photo to flag a keeper" by the one surface whose
+                    // whole job is to teach the empty state, and pressing P rejected the
+                    // photo. The rating-filter line names a CLICK, not a key, and stays.
+                    text: root.rating-filter >= 0 ? @tr("falcon" => "Click the highlighted digit chip again to clear it.")
+                        : root.filter-mode == 1 ? root.hints.picks
+                        : root.filter-mode == 2 ? root.hints.rejects
+                        : root.filter-mode == 3 ? root.hints.rated
+                        : root.filter-mode == 4 ? root.hints.rotated
+                        : root.filter-mode == 5 ? root.hints.selected
+                        : root.hints.any;
+                    color: Theme.on-mute(BigGlass.sel); font-size: Theme.font-sm; horizontal-alignment: center; wrap: word-wrap;
+                }
+                // v0.8.121 (Round-B fix F18 = audit Y15): the rotation-only dead end.
+                // Mode 0 ("Reviewed") is `rated || flagged || rejected` — rotation is
+                // mode 4 alone — so straightening twelve horizons and opening this panel
+                // the ORDINARY way says "Nothing reviewed yet." while the Rotated chip
+                // directly above it reads 12. O25 scoped the two REMINDER invokers to
+                // filter 4 and left the commoner door alone. Pure copy: naming the chip
+                // that IS the answer, not widening what Reviewed means (that is the
+                // queued Selection round's call).
+                if root.filter-mode == 0 && root.rating-filter < 0 && root.counts.rotated > 0 : Text {
+                    text: @tr("falcon" => "Rotations aren't in this view — see the Rotated filter above.");
+                    color: Theme.on-mute(BigGlass.sel); font-size: Theme.font-sm; horizontal-alignment: center; wrap: word-wrap;
+                }
+            }
+            // ── THE PANEL'S EMPTY SPACE CLEARS (v0.8.135, W2a) ─────────────────────────────
+            // The panel carries ONE bare `TouchArea {}` at its top (the swallow, so the stage
+            // under it stays inert). Every real control is declared after it and wins its own
+            // hits; without this wrapper everything else would be absorbed — including the
+            // grid's 18px gutters, its margins and the whole area past the last tile, which is
+            // the largest expanse of genuine empty space in the app and the one place the owner
+            // most expected a click to clear.
+            //
+            // The clearing TouchArea is the FIRST child of a Rectangle that holds the grid
+            // Flickable, so it covers exactly the grid's own rectangle and the tiles (declared
+            // after it, inside the Flickable) win every hit on themselves. It is deliberately
+            // NOT inside the Flickable's viewport — a viewport child SCROLLS, so the "empty
+            // space" would slide out from under the pointer with the rows and stop covering the
+            // gutters at any scroll offset.
+            //
+            // THE ABSORBER (ledger L1, the v0.8.3 balloon): this Rectangle is the panel's one
+            // unbounded stretch-1 child — stretch 1 plus the explicit 100000px max — and the
+            // Flickable fills it at 100%, with no stretch/max of its own.
+            selgrid := Rectangle {
+                vertical-stretch: 1;
+                max-height: 100000px;
+                selbare := TouchArea { clicked => { root.asked({ act: PanelAct.clear-bare, value: 0 }); } }
+            // tile grid (2 columns, row-chunked in Rust). Untouched photos are hidden here —
+            // selection happens while browsing; this panel confirms + refines.
+            selflick := Flickable {
+                width: 100%; height: 100%;
+                // Drag-to-SCROLL is OFF so a press-drag on a tile ALWAYS starts a drag-to-compare in ANY
+                // direction (a drag-scrolling vertical scroller would steal non-horizontal drags). The grid scrolls
+                // with the mouse WHEEL instead (user: "disable the panel up/down dragging when over image").
+                interactive: false;
+                // The jump lists round: a wheel is the user's own scroll, so the jump list's current
+                // entry follows the scroll again (an assignment never fires `flicked`).
+                flicked => { root.jr-jumped = -1; }
+                // Fill the panel's remaining height (below the filter/rating rows, above the pinned
+                // action buttons) so the actions stay visible + the grid scrolls — the clip fix (v0.7.0).
+                // `vertical-stretch` and the 100000px max are on `selgrid` (v0.8.135, W2a), the
+                // wrapper that is the panel's stretch-1 absorber; this fills it at 100%.
+                // v0.8.3 ROOT CAUSE of the twice-shipped balloon (8e23319 captions wedge,
+                // c7cea6d Rated card): Slint's flickable pass binds an unsized Flickable's
+                // max-height to its CONTENT's max-height, so with few grid rows this
+                // Flickable maxed out at ~one tile and left the growable set - and the box
+                // solver's zero-stretch fallback then splits the panel's spare height EQUALLY
+                // among stretch-0 siblings that still have max headroom (stretch is a
+                // PRIORITY, not a lock; only min/max actually bound). The explicit large max
+                // (MainWindow's 100000px idiom) keeps this the panel's one true unbounded
+                // stretch-1 absorber, so every sibling holds its preferred height. (v0.8.135:
+                // that role sits on `selgrid` now — see its note; the reasoning is unchanged,
+                // only the element it applies to moved out by one wrapper.)
+                property <length> backdrop-x: self.absolute-position.x;
+                property <length> backdrop-y: self.absolute-position.y - root.content-top;
+                // The grid under the stage's top, at its first instant and at each change (`grid-placed`).
+                property <GlassRect> grid-geo: { x: self.backdrop-x, y: self.backdrop-y, w: self.width, h: self.height };
+                changed grid-geo => { root.grid-placed(self.grid-geo); }
+                // The list's own height, from its producer (`review_rows.rs`, `Lay::content_h`), in both views. The
+                // rows are a window that a scroll request replaces in the frame it is made; while that frame's
+                // handlers run, the new rows and the spacer above them are not built yet, the grid's laid-out
+                // height is its two pads alone, and this scroller's own bounds check would pull the request back
+                // to the top.
+                viewport-height: root.content-h;
+                viewport-width: self.width;
+                // v0.8.42 (Item 1): mirror the grid viewport to the window (the host writes the shown view's
+                // mirror, `viewport-moved`) so the tick's Selection step can demand-load + pin EXACTLY the
+                // visible tiles (independent of the filmstrip window). init re-zeros the mirrors because they
+                // OUTLIVE this conditional element (`scroller-made`) — a re-opened panel must still start at
+                // the top (the fresh-element behaviour users have today). Both observers live HERE, on the
+                // property owner (the child-wrapper observer trap, v0.7.x memory).
+                //
+                // v0.8.123 (I1b) — ONE-WAY, BECAUSE ONE WAY IS THE DIRECTION THIS MIRROR HAS.
+                // Rust only ever READS it (`app.get_sel_vp_y()` in `review_selection::step_selection`), so
+                // the write-back half of `<=>` bought nothing and carried a real hazard: Slint's
+                // Flickable calls `viewport_y.remove_binding()` on every non-Ended wheel/touch
+                // phase (i-slint-core 1.17 `items/flickable.rs`), and with `interactive: false`
+                // there is no second writer that would ever re-establish a link it dropped. A
+                // `changed` handler is an observer, not a binding, so no assignment can remove
+                // it — the property that Rust reads cannot be orphaned by a gesture.
+                //
+                // MEASURED, and stated because the investigation this round acts on predicted
+                // otherwise: on Slint 1.17 the two-way form does NOT in fact freeze. Six wheel
+                // notches leave `sel-vp-y` at -720 under BOTH forms (the compiler resolves this
+                // alias to one property, so `remove_binding` and the following `set` land on the
+                // same storage the getter reads). So this is a direction/robustness change, NOT
+                // a fix for the reported "Selection tiles go dark" — the demand-loader really
+                // does see the live offset today, and that report's cause is still open.
+                // v1.0.0-rc (queue item 31, §3.A.4): …and it clears the hovered index. A
+                // scroll under a RESTING pointer changes which tile is under it with no pointer
+                // event of any kind, so `changed hot` never fires and the card would keep
+                // describing the tile that was there before the scroll. The next pointer motion re-arms it.
+                changed viewport-y => { root.viewport-moved(self.viewport-y); } // the shown view's mirror and hovered tile
+                init => { root.scroller-made(self.height); self.fed-source = root.source;
+                    root.grid-placed(self.grid-geo); }
+                changed height => { root.viewport-sized(self.height); }
+                // v0.8.154 (A3, ruling Q11): the RECENTER channel — Rust → this Flickable.
+                // Mirrored as a LOCAL property because a `changed` observer lives on the element
+                // that DECLARES the property (the child-wrapper observer trap), and this element
+                // is inside the panel's `if`. `scroll-y` is read at apply time, not latched, so the
+                // seq is the only thing that has to move. Assigning `viewport-y` directly is what the
+                // wheel path does internally — no binding to lose.
+                //
+                // ONE CHANNEL, THE SHOWN SOURCE'S (`scroll-y`, `scroll-seq`: the host chooses them by view, so a
+                // source's producer scrolls the panel only while its own list is shown), AND A CHANGE OF SOURCE
+                // UNDER THE OPEN PANEL (`source`), seen by ONE observer, so that the new source's nonce arriving
+                // with it is never taken for a request, whichever Slint would run first. Each source's list has its
+                // own place in this one scroller: a new source lands at `entry-y` (the host's rule: a request it
+                // made that this scroller has not taken, else where its list was left) and the host notes the
+                // nonce it found (`list-entered`); a request lands at once and the host writes its read mirror in
+                // the same frame and notes it taken (`request-taken`; this element's own `changed viewport-y`
+                // also fires). Either replaces a jump list jump (Codex review R1).
+                property <{ source: int, seq: int }> feed: { source: root.source, seq: root.scroll-seq };
+                property <int> fed-source;
+                changed feed => {
+                    if (self.feed.source != self.fed-source) {
+                        self.fed-source = self.feed.source;
+                        self.viewport-y = root.entry-y;
+                        root.list-entered(self.feed.seq);
+                    } else {
+                        self.viewport-y = root.scroll-y;
+                        root.request-taken(root.scroll-y, self.feed.seq);
+                    }
+                    root.jr-jumped = -1;
+                }
+                // ── v0.8.135 (W4, ruled geometry) — THE HALO GETS ITS CLEARANCE ──────────
+                // v0.8.133 made the glow renderable by casting it INWARD from an inset caster,
+                // which cost the photograph 6px on every side and put a permanent mat around
+                // every tile. The owner's second feel-test rejected the mat, so the halo goes
+                // back OUTWARD with the filmstrip's exact grammar (blur 9 / offset-y 2) and the
+                // GRID makes room for it instead of the tile shrinking around it.
+                //
+                // MEASURED, per side, against a 9px blur biased +2px down:
+                //   left / right  need 9   → 9px of padding on each flank
+                //   top           needs 9−2 = 7  → 7px of top padding
+                //   bottom        needs 9+2 = 11 → 11px of bottom padding
+                //   column gap    needs 2×9 = 18 (no horizontal bias) → 18px
+                //   row gap       needs 11 down + 7 up = 18 → 18px
+                // Zero overlap between two selected neighbours, and nothing for `selflick`'s
+                // clip to cut on any flank of any tile — which is what "the glow was half
+                // missing" was.
+                //
+                // THE PHOTOGRAPH IS THE SAME SIZE IT IS TODAY. The body is 460px; two 9px
+                // flanks and one 18px gutter leave (460 − 18 − 18) / 2 = 212px per tile, and
+                // 212px is EXACTLY what the v0.8.133 photograph measured (224px cell minus two
+                // 6px mat sides). The mat's removal pays for the clearance to the pixel — which
+                // is why 9/2 wins here and 12/3 would not have.
+                gridcol := VerticalLayout {
+                    width: parent.width;
+                    padding-left: 9px; padding-right: 9px; padding-top: 7px; padding-bottom: 11px;
+                    spacing: 18px;
+                    // v0.8.4 tile parity: every stretching cell in a row carries the IDENTICAL
+                    // constraint quadruple {min 0, preferred 0, max inf, stretch 1}. The solver
+                    // starts cells at PREFERRED and distributes only the surplus by stretch - a
+                    // tile's content-derived preferred (its caption row, ~125px) was a permanent
+                    // head start over the pref-0 filler, so a lone last tile rendered ~60% wide
+                    // vs the ~47% two-column tiles (the v0.8.3 stretch class, horizontal cut).
+                    // THE WINDOW OF ROWS: the rows above and below the real ones are one spacer each, so every real
+                    // row stands where the whole list has it (a spacer and the 18 px gap beside it are whole row
+                    // pitches in the photo view; over the Library they hold the folder lines' room too).
+                    if root.pad-top > 0px : Rectangle { height: root.pad-top; }
+                    for row[r] in root.rows : HorizontalLayout {
+                        spacing: 18px; // v0.8.135 (W4): two 9px haloes, edge to edge, zero overlap
+                        // A source with folder lines (`caps.folder-lines`, the Library's Folder view): the first row of a folder
+                        // stands lower by its line's room (the rule itself is drawn below, over the grid). Never in the photo view.
+                        padding-top: root.caps.folder-lines && row.a.divider-before ? root.line-extra : 0px;
+                        // The row's two tiles, each mounted by name (never a nested repeater: a rewritten row would rebuild
+                        // both and lose a hover, a held press or a drag in flight). One wiring: `tile-ctx`, and `acted`, which
+                        // the host hands to the window's `review-tile-event`.
+                        ReviewTile {
+                            item: row.a; context: root.tile-ctx; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px;
+                            dbg-hot: root.debug-hover-tile == 2 * (root.first-row + r); // lane H, H5: FALCON_DEBUG_HOVER_PREVIEW (the tile's place in the list)
+                            acted(e) => { root.acted(e); }
+                        }
+                        if row.has-b : ReviewTile {
+                            item: row.b; context: root.tile-ctx; horizontal-stretch: 1; preferred-width: 0px; min-width: 0px;
+                            dbg-hot: root.debug-hover-tile == 2 * (root.first-row + r) + 1; // lane H, H5
+                            acted(e) => { root.acted(e); }
+                        }
+                        if !row.has-b : Rectangle { horizontal-stretch: 1; }
+                    }
+                    if root.pad-bot > 0px : Rectangle { height: root.pad-bot; }
+                }
+                // THE LINE BETWEEN FOLDERS (the Library's Folder view): the panel's own rule, its own ink and length
+                // (the scroller is as wide as the panel's body, so the three rules line up), at the place the
+                // producer gives in the scrolled list (`lines`). None in the photo view, the Timeline, Months and Years.
+                for line-y in root.lines : HRule { x: 0px; y: line-y; width: selflick.width; tint: selpanel.rule-ink; }
+            }
+            } // selgrid — the clearing wrapper (v0.8.135, W2a)
+            HRule { vertical-stretch: 0; tint: selpanel.rule-ink; } // A7 (FIXES-OWED 4a): white 30 % while the panel is glass (HAIRLINE 30)
+            // hand-off / publish actions (safe ones first; destructive Move set apart below)
+            // Three captioned columns: Picks · Rejects · Rotations (small-card-title captions).
+            // v0.8.3: the caption Texts carry max-height 20px - a bare Text reports max=inf
+            // vertically, which left each column unbounded (caption + two fixed 34px buttons)
+            // and let this row silently share the v0.8.1 spare-height split with the Rated
+            // card (8e23319's caption wedge, round 2). A too-small max degrades to min, so a
+            // future font bump can't clip.
+            HorizontalLayout {
+                vertical-stretch: 0;
+                spacing: Theme.space-2;
+                VerticalLayout {
+                    horizontal-stretch: 1; vertical-stretch: 0; spacing: Theme.space-2;
+                    // v0.8.130 (W2-1, design section 6): THE ADAPTING COLUMN. Heading, both
+                    // labels and the enablement follow the active category, and the set they
+                    // act on is the panel's own DISPLAYED feed — so on "Selected" with a digit
+                    // chip lit the button targets selected∩rating and the confirm names that
+                    // count. The Rejects and Rotations columns beside it are untouched (the
+                    // standing 07-21 ruling): Move-rejected stays rejects-only whatever the
+                    // filter says.
+                    Text { text: root.buttons.col1-title; color: Theme.text; font-size: Theme.font-body; max-height: 20px; }
+                    ActionBtn { glass: BigGlass.sel;
+                        label: root.buttons.copy-label; variant: 0; primary: true;
+                        enabled: root.caps.copy && root.buttons.col1-count > 0 && !root.buttons.busy; // a source without it: dimmed and inert (over the Library, behind `review-lib-copy`)
+                        clicked => { root.asked({ act: PanelAct.copy, value: 0 }); }
+                    }
+                    ActionBtn { glass: BigGlass.sel;
+                        label: root.buttons.web-label; variant: 0; web: true;
+                        enabled: root.caps.export && root.buttons.col1-count > 0 && !root.buttons.busy;
+                        clicked => { root.asked({ act: PanelAct.export, value: 0 }); }
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1; vertical-stretch: 0; spacing: Theme.space-2;
+                    Text { text: @tr("falcon" => "Rejects"); color: Theme.text; font-size: Theme.font-body; max-height: 20px; }
+                    ActionBtn { glass: BigGlass.sel;
+                        label: @tr("falcon" => "Move rejected"); variant: 1;
+                        enabled: root.caps.move-rejected && root.buttons.rejects > 0 && !root.buttons.busy;
+                        clicked => { root.asked({ act: PanelAct.move-rejected, value: 0 }); }
+                    }
+                    ActionBtn { glass: BigGlass.sel;
+                        label: root.buttons.empty-label; variant: 1; // v0.8.119 (O24): platform-routed noun
+                        // W3d: red only when ./Rejected actually has files (probed on panel-open / op-finish).
+                        // v0.8.119 (Y45): the probe returns a COUNT now — `> 0` is the same set.
+                        enabled: root.caps.empty-rejected && root.buttons.bin > 0 && !root.buttons.busy;
+                        clicked => { root.asked({ act: PanelAct.empty-rejected, value: 0 }); }
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1; vertical-stretch: 0; spacing: Theme.space-2;
+                    Text { text: @tr("falcon" => "Rotations"); color: Theme.text; font-size: Theme.font-body; max-height: 20px; }
+                    // ── v0.8.163 (§7 item 4, OWNER RULING): THE TWO ROTATION ACTIONS GET RIMS.
+                    // "blue-apply, red-discard, no need for inner fill color just the rim …
+                    // still fade like empty->bin if there's nothing to rotate." `rim` is
+                    // ActionBtn's own border override (see its note): the variant-2 fill, hover
+                    // lift and label are untouched, and the enabled arm is the only place the
+                    // colour is stated — so with no pending rotations both fall to the same
+                    // `Theme.well` + transparent-border fade "Empty → Bin" wears beside them,
+                    // which is what the ENABLEMENT (unchanged: `count-rotated > 0 &&
+                    // !sel-busy`) has always produced.
+                    ActionBtn { glass: BigGlass.sel;
+                        label: @tr("falcon" => "Apply rotations"); variant: 2; rim: 1; // blue — the destination the rotations travel to
+                        // Safety round review R2 (1 November, owner: grey it out): the same fade while
+                        // the folder's review file couldn't be read. Discard below stays: it writes no photo.
+                        enabled: root.caps.apply-rotations && root.buttons.rotated > 0 && !root.buttons.busy && !root.buttons.rotations-wait;
+                        clicked => { root.asked({ act: PanelAct.apply-rotations, value: 0 }); }
+                    }
+                    ActionBtn { glass: BigGlass.sel;
+                        label: @tr("falcon" => "Discard rotations"); variant: 2; rim: 2; // red — the same rim "Move rejected" wears, for the same reason
+                        enabled: root.caps.discard-rotations && root.buttons.rotated > 0 && !root.buttons.busy;
+                        clicked => { root.asked({ act: PanelAct.discard-rotations, value: 0 }); }
+                    }
+                }
+            }
+            // (Op results now surface in the unified top-right events centre, not an inline banner.)
+            // v0.8.75: the XMP-sync ToggleRow + caption that closed the panel here moved up into
+            // the Rated filter row as the compact right-aligned control — the action grid ends
+            // the panel now (selbox's own 20px bottom padding closes it; no orphaned rule).
+        }
+        // v0.8.65 (C3, owner rule): panel-bottom fade over the tile grid — sized to the grid
+        // Flickable's own edges by id (the actions row below keeps its full contrast), painted
+        // after selbox so it overlays the scrolled tiles. Pure paint; `more` hides it when the
+        // grid is at (or fits within) its bottom, so drag-to-compare targets never sit under a
+        // permanent smudge.
+        // v0.8.135 (W2a): the fade's RECTANGLE is `selgrid`'s (the Flickable is that wrapper's
+        // 100%-sized child now, so `selflick.x/y` are 0 relative to it); the SCROLL question it
+        // asks is still the Flickable's own.
+        // A7 (P2 C): only while the panel is solid; on its glass the grid fades by itself (`selfade`).
+        if !selpanel.glass : PanelBottomFade {
+            x: selgrid.x; width: selgrid.width;
+            y: selgrid.y + selgrid.height - self.height;
+            more: selflick.viewport-height + selflick.viewport-y > selflick.height + 1px;
+        }
+        // ── v1.0.0-rc (queue item 37, sheet 2.9) — THE REVIEW PANEL'S MINI SCROLL BAR ────────
+        // The owner, verbatim: "the review panel does not have the scroll bar like the
+        // filmstrip/grid, add it". This is the dock grid's own bar (`MiniVBar`, widgets.slint)
+        // in the panel's 20px right pad, driven by the panel's own Flickable. The fade above and
+        // this bar answer different questions and coexist: the fade says "there is more", the
+        // bar says where you are and how much. Wheel scrolling is untouched.
+        //
+        // WHERE (sheet 2.9a, ★ (a) — centred in the right pad): `selgrid`'s right edge + 6px, so
+        // the 8px band runs 486..494 in panel space — 6px clear of the panel's rounded edge at
+        // 500 and 6px clear of the 9px halo clearance the tiles reserve at 451. It overlays no
+        // tile, steals no tile hit and moves nothing: the body stays 460px, the tiles 212px.
+        // Declared at the GlassPanel's level after `selbox`, beside `PanelBottomFade`, which
+        // already reads `selgrid` and `selflick` by id from this exact scope — and OUTSIDE
+        // `selflick`, so it does not scroll away with the rows it measures.
+        //
+        // THE SNAP (ledger L48). The panel sits at window x 3 and this band at panel x 486, so
+        // the band's WINDOW x is 489 — 733.5 device px at the owner's 150%, a half column under a
+        // 4px track and a 6px thumb, which is the class that made round 31 snap every edge of the
+        // hover card. `parent.x` / `parent.y` are the panel's own origin, so the rounding happens
+        // on the WINDOW-space edge and is then carried back into the panel's frame: that is the
+        // frame `HoverPreview` and the modal dialogs snap in, and the frame the rig measures.
+        // The HEIGHT comes from snapping the bottom edge too, never from carrying
+        // `selgrid.height` through — that height is layout-derived and fractional, so a snapped
+        // top over a raw height would put the bottom straight back off the device grid. Measured
+        // cost, at 100 / 125 / 150 / 200%: the band moves 0 / 0.2 / 0.333 / 0 logical px, all
+        // under the half-pixel the design brief allowed (§C.1).
+        // NOT CLAIMED: the enclosing `GlassPanel` is a clip+radius LAYER host and its own origin
+        // (window x 3 → device 4.5 at 150%) is not something this markup can move. The band is
+        // exactly as crisp as the panel that holds it; no row here asserts more than that.
+        if selflick.viewport-height > selflick.height : MiniVBar {
+            property <float> sfx: max(root.win-sf, 0.5);
+            property <length> snap-top: Math.round((parent.y + selgrid.y) / 1px * self.sfx) / self.sfx * 1px;
+            property <length> snap-bot: Math.round((parent.y + selgrid.y + selgrid.height) / 1px * self.sfx) / self.sfx * 1px;
+            x: Math.round((parent.x + selgrid.x + selgrid.width + 6px) / 1px * self.sfx) / self.sfx * 1px - parent.x;
+            width: 8px;
+            y: self.snap-top - parent.y;
+            height: self.snap-bot - self.snap-top;
+            vp-h: selflick.height; content-h: selflick.viewport-height; vp-y: selflick.viewport-y;
+            soft: selpanel.glass; // A7 (P6 B): the light bar with its thin dark edge while the panel is glass
+            lit: root.jr-drag; // pressed look while the jump list is dragged
+            changed engaged => { root.jr-bar-hot = self.engaged; }
+            seek(y) => { selflick.viewport-y = y; root.jr-jumped = -1; } // the recenter channel's own spelling: a direct write, no binding to lose
+        }
+        // Last in the panel, so the wheel meets it first (`WheelToLibrary`).
+        if root.wheel-to-library : WheelToLibrary {
+            x: 0px; y: 0px; width: 100%; height: 100%;
+            band-h: root.library-band-h; view-h: root.library-view-h;
+            band-y <=> root.library-band-y;
+        }
+    }
+    // A7 (P2 C): the tile grid's last fade (`Theme.list-fade`) into the panel's own glass, after the panel, outside its
+    // rounded clip (this frame is the window's origin, as `glasssel`'s). B4: its first one too while it is
+    // scrolled down (`seltopfade` below).
+    if selpanel.glass : selfade := ListFadeGlass {
+        fade-h: Theme.list-fade(BigGlass.sel); // A7 batch 2 (ruling B)
+        source: root.canvas-fade; band: 1; ox: 0px; oy: 0px;
+        init => { root.fade-placed(self.geo); }
+        changed geo => { root.fade-placed(self.geo); }
+        list-x: selpanel.x + selgrid.x; list-w: selgrid.width;
+        list-bottom: selpanel.y + selgrid.y + selgrid.height;
+        more: selflick.viewport-height + selflick.viewport-y > selflick.height + 1px;
+        k: root.eff;
+    }
+    // B4 (19 November 2026; the owner: "use a soft falloff for the top too"): the tile grid's TOP edge, the bottom
+    // edge mirrored (`ListTopFadeGlass`), right after it: the jump list still floats over both.
+    if selpanel.glass : seltopfade := ListTopFadeGlass {
+        fade-h: Theme.list-fade(BigGlass.sel);
+        source: root.canvas-fade; band: 1; ox: 0px; oy: 0px;
+        init => { root.top-fade-placed(self.geo); }
+        changed geo => { root.top-fade-placed(self.geo); }
+        list-x: selpanel.x + selgrid.x; list-w: selgrid.width;
+        list-top: selpanel.y + selgrid.y;
+        more: selflick.viewport-y < -1px;
+        k: root.eff;
+    }
+    jrlatch := JumpLatch {
+        near: root.jr-near;
+        zone: root.jr-near || root.jr-list-hot;
+        held: root.jr-drag;
+        force: root.debug-jumplist; // lane H: FALCON_DEBUG_JUMPLIST
+        fades: root.glass-look && root.motion; // the owner, 27 November 2026: "I want fade animations" (the new glass only)
+        // The card's glass stays planned for as long as the list is mounted, its fade-out included.
+        init => { root.jump-shown(self.shown); } // lane H
+        changed shown => { root.jump-shown(self.shown); }
+    }
+    // Declared after the panel, so it draws over the photo and takes the pointer first. Its
+    // element is the list's whole keep-open area, from the panel's edge (see PhotoJump).
+    // Lane H: the list and its card's glass share one plain frame (the panel's root frame's size and place, the
+    // window's origin; no fill, no clip, no opacity: not a layer), so the glass follows the card's own
+    // `glass`. Both carry the latch's fade as their own opacity (`JumpLatch`): they come and go as one.
+    if jrlatch.shown : Rectangle {
+        x: 0px; y: 0px; width: 100%; height: 100%;
+        // The card's glass through the REAL BACKDROP, just under the list (its registry row's material,
+        // hover held at 1). The card moves and grows with every pointer move
+        // (the Dock zoom): its spot reports its rectangle in that frame (`GlassSpot`, `GlassReg.fits`).
+        if root.glass-look : glassjump := GlassPicture {
+            id: root.jump-glass-id; ox: 0px; oy: 0px;
+            opacity: jumplist.glass ? jrlatch.amount : 0;
+        }
+        jumplist := PhotoJump {
+            opacity: jrlatch.amount;
+            live: jrlatch.open;
+            x: Math.round((selpanel.x + selpanel.width + 8px) / 1px * root.jr-sfx) / root.jr-sfx * 1px - 8px;
+            y: root.jr-bt + 8px - self.top; // the first entry level with the track's top
+            rows: root.jump-tiles;
+            picks: root.jump-rows;
+            singles: root.jump-singles;
+            pitch: root.jr-pitch;
+            current: root.jr-current;
+            photos: root.jump-photos;
+            sfx: root.jr-sfx;
+            hold-entry: root.debug-jump-entry; // lane H: FALCON_DEBUG_JUMPLIST=<ms>:<entry>
+            // Lane H: the card's glass while its slot was planned for exactly the card's rectangle
+            // (window px, its spot's report); then the card has no fill and no shadow of its own; otherwise today's card.
+            glass: root.glass-look && jumpspot.fits;
+            jump(i) => { root.jr-go(i); }
+            scrolled(dy) => { root.jr-wheel(dy); }
+            changed hot => { root.jr-list-hot = self.hot; }
+            changed dragging => { root.jr-drag = self.dragging; }
+            changed under => { root.jr-under = self.under; }
+        }
+        // The card's report to the glass registry: a plain sibling over the card (the card is drawn inside the list's
+        // element, which takes no child), at the card's place in this frame (the window's origin).
+        jumpspot := GlassSpot {
+            id: root.jump-glass-id;
+            x: jumplist.x + jumplist.card-x; y: jumplist.y + jumplist.card-y; width: jumplist.card-w; height: jumplist.card-h;
+        }
+        // Over the jump list's whole area too (`WheelToLibrary`): its own wheel steps would move the panel's list.
+        if root.wheel-to-library : WheelToLibrary {
+            x: jumplist.x; y: jumplist.y; width: jumplist.width; height: jumplist.height;
+            band-h: root.library-band-h; view-h: root.library-view-h;
+            band-y <=> root.library-band-y;
+        }
+    }
+}

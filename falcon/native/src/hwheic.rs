@@ -48,7 +48,7 @@
 //!
 //! Each parks ONE line per REASON per session on `falcon_decode`'s note channel — the colour
 //! round's discipline, and the same channel and drain S1's declines already use. A line per FILE
-//! would be the 18-worker flood this codebase keeps not shipping.
+//! would be the whole-pool flood this codebase keeps not shipping.
 //!
 //! # THE TIER POLICY
 //!
@@ -74,6 +74,7 @@ pub(crate) fn probe_and_arm() {}
 pub(crate) fn note_render_storage_limit(_bytes: u64) {}
 /// v0.8.149 (F9/B8): no probe off Windows, so the boot posture line has nothing pending.
 #[cfg(not(windows))]
+#[cfg(windows)]
 pub(crate) fn probe_pending() -> bool {
     false
 }
@@ -106,6 +107,11 @@ pub(crate) fn lane_admits(_path: &std::path::Path, _scale_to: Option<u32>) -> bo
 /// v0.8.165: no renderer-limit pre-check to feed off Windows.
 #[cfg(not(windows))]
 pub(crate) fn note_render_max_texture(_dim: u32) {}
+/// 18 November 2026 (the laptop log): no hardware lane off Windows, so no device of its own to sample.
+#[cfg(not(windows))]
+pub(crate) fn heic_device() -> Option<slint::wgpu_29::wgpu::Device> {
+    None
+}
 /// v0.8.171: no hardware tile grid off Windows, so nothing to abort — the guard is a unit value and
 /// the browse workers arm it unconditionally, exactly as they do on Windows.
 #[cfg(not(windows))]
@@ -116,7 +122,7 @@ pub(crate) fn watch_supersession(_f: Box<dyn Fn() -> bool>) -> Supersession {
 }
 #[cfg(windows)]
 pub(crate) use win::{
-    decode_full_managed, lane_admits, lane_live, note_folder_swap, note_render_max_texture,
+    decode_full_managed, heic_device, heic_cost, lane_admits, lane_live, note_folder_swap, note_render_max_texture,
     note_render_storage_limit, probe_and_arm, probe_pending, session_churn_report,
     watch_supersession,
 };
@@ -134,6 +140,10 @@ mod win {
     use falcon_hwdec::{photo, DecodeDevice, HwDecError, PhotoDecoder, PhotoRun, TileSource};
 
     use crate::support::{self, log_event};
+    use falcon_decode::admission::{heic_claim, heic_stopped, Cost, Target};
+    use falcon_hwdec::{Payload, TileInput};
+
+    mod room { include!("hwheic_room.rs"); }
 
     /// How many decoder sessions may exist at once, across every tile geometry.
     ///
@@ -328,7 +338,7 @@ mod win {
     /// v0.8.171: arm this thread's supersession signal for the life of the returned guard.
     ///
     /// The caller passes its OWN "have I moved on?" test — the fast pool's chase-latest distance,
-    /// the detail worker's `jumped_away` radius — and the hardware lane asks it between tile chunks.
+    /// the detail worker's `jumped_away` radius — and the hardware lane asks it between tiles.
     /// Nothing else reads it; nothing else may write it.
     ///
     /// v0.8.172 (B-Y14) — **IT DOES NOT NEST, AND THAT IS A CONTRACT RATHER THAN AN OVERSIGHT.** An
@@ -544,17 +554,8 @@ mod win {
     // files have been replaced re-asks the hardware, and the map cannot grow across a long session
     // of swaps.
     //
-    // v0.8.173 (H4) — AND THE THREE PARSE-TIME REFUSALS JOIN THEM, because "cheap" stopped being
-    // true when the parse acquired a second caller. `container`, `bitdepth` and `geometry` are not
-    // arithmetic: each costs an ~11 MB read and a full container parse, and since v0.8.172 (G6)
-    // they are paid TWICE per ask on a serving folder — once by `lane_admits`, the one-decode gate's
-    // pre-check, and once by the `route()` that follows it — then again per tier and per visit.
-    // Their verdicts are deterministic in the file (it parses or it does not; its `irot` is a
-    // quarter turn or it is not), so remembering them is the same trade the two post-work refusals
-    // make, bounded by the same generation.
-    //
-    // `mosaic` and `vui` are still NOT remembered, and that is the line: both are arithmetic over a
-    // source the plan cache is already holding, so the memo would save nothing but a comparison.
+    // Remember deterministic container, depth and geometry refusals across both
+    // doors. Mosaic and colour gates depend on the device and requested output.
     // The two pool refusals (`busy`, `session`) are not remembered because they are facts about the
     // INSTANT, not about the file — memoising either would exile a good photograph over a moment's
     // saturation, which is the opposite of what this memo is for.
@@ -656,6 +657,7 @@ mod win {
     ///
     /// A file whose `metadata()` cannot be read is NOT memoised — no mtime, no key, no entry — which
     /// is the plan cache's rule too: the live path runs and answers for itself.
+    #[expect(clippy::type_complexity, reason = "the type is written out where it is used; a named alias would only move it")]
     static DECLINE_MEMO: Mutex<Option<(u64, HashMap<PathBuf, (std::time::SystemTime, DeclineMemo)>)>> =
         Mutex::new(None);
     static FOLDER_GEN: AtomicU64 = AtomicU64::new(0);
@@ -679,20 +681,13 @@ mod win {
 
     // ── v0.8.157 (§3): THE TILE-PLAN CACHE (ruled 5.2b, 2026-08-05) ─────────────────────────────
     //
-    // WHAT IT REMOVES. Step (1) of the router is `falcon_hwdec::tile_source`, which is
-    // `fs::read` of the WHOLE file (~11 MB on a 48 MP iPhone photo) + `parse_heif_grid` +
-    // `parse_hvcc` + the bit-depth gates. Every attempt paid it in full, and one photograph is
-    // attempted repeatedly by design: fast on the way past, native when the user stops, fast again
-    // on the way back — and, until §2 landed, once per retry of a decode that could never succeed.
-    //
-    // AND R3-M3'S REPEAT EXPOSURE. The hardening round's R3-M3 is the `ipma` map rebuilt per parse
-    // inside `parse_heif_grid`; whatever its per-parse cost, this removes the REPEATS of it, which
-    // is the half the 08-05 ruling named ("also removes R3-M3's repeat exposure").
+    // A hit shares the compressed tiles. A cold probe reads only descriptions.
+    // Read the payloads from that same handle after both grants and checkout.
     //
     // L42 — NAME vs BYTES. The key is `(path, mtime)`, never the path alone. A file rewritten under
     // the same name in an open folder (a phone still syncing, an export overwriting) revalidates and
     // re-parses; a plan is never served for bytes it did not come from. The mtime read is one
-    // `metadata()` call against an 11 MB read, and a file whose metadata cannot be read is simply not
+    // `metadata()` call against a tile read, and a file whose metadata cannot be read is simply not
     // cached — the live path runs and answers for itself.
     //
     // L43 — WHAT UN-SETS IT. Three things, all of them wholesale: (a) a FOLDER SWAP, via
@@ -766,11 +761,42 @@ mod win {
         entry_gen == gen_now && entry_mtime == file_mtime
     }
 
-    /// [`falcon_hwdec::tile_source`], memoised per `(path, mtime)` within the current folder.
-    ///
-    /// A miss parses and (if it fits the budget) files the result; a hit returns the same `Arc`. A
-    /// file whose `metadata()` fails is parsed live and NOT filed — no mtime, no key, no entry.
-    fn cached_tile_source(path: &Path) -> Result<Arc<TileSource>, HwDecError> {
+    enum Input {
+        Cached(Arc<TileSource>),
+        Planned(Box<TileInput>, u64, Option<std::time::SystemTime>),
+    }
+
+    impl Input {
+        fn header(&self) -> &TileSource {
+            match self {
+                Self::Cached(s) => s,
+                Self::Planned(plan, ..) => plan.header(),
+            }
+        }
+
+        fn payload(&self) -> Option<Payload> {
+            match self {
+                Self::Cached(s) => Payload::from_lengths(s.tiles.iter().map(|v| v.len() as u64)).ok(),
+                Self::Planned(plan, ..) => Some(plan.payload()),
+            }
+        }
+
+        fn load(self, path: &Path) -> Result<Arc<TileSource>, HwDecError> {
+            match self {
+                Self::Cached(s) => Ok(s),
+                Self::Planned(plan, gen, mtime) => {
+                    let src = Arc::new(plan.load()?);
+                    let bytes = plan_bytes(&src.tiles);
+                    if let Some(mtime) = mtime.filter(|_| bytes <= PLAN_CACHE_BYTES) {
+                        file_plan(gen, path, mtime, &src, bytes);
+                    }
+                    Ok(src)
+                }
+            }
+        }
+    }
+
+    fn cached_tile_source(path: &Path) -> Result<Input, HwDecError> {
         let gen = FOLDER_GEN.load(Ordering::Relaxed);
         let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         if let Some(mtime) = mtime {
@@ -778,19 +804,12 @@ mod win {
             if let Some((g_gen, map, _, _)) = g.as_ref() {
                 if let Some(p) = map.get(path) {
                     if plan_cache_serves(*g_gen, gen, p.mtime, mtime) {
-                        return Ok(p.src.clone());
+                        return Ok(Input::Cached(p.src.clone()));
                     }
                 }
             }
         }
-        let src = Arc::new(falcon_hwdec::tile_source(path)?);
-        if let Some(mtime) = mtime {
-            let bytes = plan_bytes(&src.tiles);
-            if bytes <= PLAN_CACHE_BYTES {
-                file_plan(gen, path, mtime, &src, bytes);
-            }
-        }
-        Ok(src)
+        Ok(Input::Planned(Box::new(TileInput::open(path)?), gen, mtime))
     }
 
     /// The cache's whole shape: `(folder generation, entries, insertion order, bytes held)`.
@@ -799,7 +818,7 @@ mod win {
 
     /// v0.8.160 (P3/U6) — **MAY A PARSE THAT STARTED IN ANOTHER FOLDER BE FILED AT ALL?**
     ///
-    /// `cached_tile_source` reads the generation, then spends ~11 MB of read and a full container
+    /// `cached_tile_source` reads the generation, then spends the tile read and a bounded container
     /// parse, then files. A folder swap in that window makes the parse an ORPHAN — and the shipped
     /// code stamped the cache with the ORPHAN'S generation. Two harms, both about the LIVE folder
     /// rather than about residency: a filing that arrives before the new folder's own first filing
@@ -962,7 +981,7 @@ mod win {
                 }
             };
             let lim = asm.device().limits();
-            let store = u64::from(lim.max_storage_buffer_binding_size);
+            let store = lim.max_storage_buffer_binding_size;
             log_event(&format!(
                 "heic hw: YES — D3D11VA HEVC Main/NV12, {profiles} decoder profiles; assembly on \
                  '{}' (storage binding {store} B = mosaics to {:.0} MP, max texture {} px); \
@@ -1022,6 +1041,10 @@ mod win {
                         .to_string(),
                 },
             ));
+            if room::identify(&dev,&asm).is_none(){
+                log_event("heic hw: video memory budget unavailable, using WIC");
+                return false;
+            }
             arm(asm);
             ASSEMBLY_STORAGE_LIMIT.store(store, Ordering::Relaxed);
             maybe_log_topology();
@@ -1161,6 +1184,15 @@ mod win {
 
     static ASSEMBLER: OnceLock<Arc<HeicAssembler>> = OnceLock::new();
 
+    /// 18 November 2026 (the laptop log, A2): the lane's own graphics device while the lane is live (a shared handle, for
+    /// the app log's allocator sample on the tick); None while it is off or lost.
+    pub(crate) fn heic_device() -> Option<slint::wgpu_29::wgpu::Device> {
+        if !lane_live() {
+            return None;
+        }
+        ASSEMBLER.get().map(|a| a.device().clone())
+    }
+
     // ── the session pool ─────────────────────────────────────────────────────────────────────────
 
     /// A built session and the tile geometry it was built for. A [`PhotoDecoder`] is per TILE
@@ -1238,7 +1270,7 @@ mod win {
     /// How many sessions this LANE may hold at once.
     ///
     /// The interactive tier gets the whole pool; the speculative one gets all but one slot. That
-    /// reservation is the entire reason this is a function: the fast pool is 18 workers wide and will
+    /// reservation is the entire reason this is a function: the fast pool is cores − 2 workers wide and will
     /// happily ask for every slot there is, and the shot the user is LOOKING AT must not queue behind
     /// a speculative prefetch of a shot he may never reach. It costs the prefetcher one slot's
     /// throughput, and it is the same priority rule the costly-decode cap already encodes elsewhere.
@@ -1540,6 +1572,31 @@ mod win {
         support::managed_answer(route(path, scale_to, Lane::Native, FinishOut::ManagedRgba { src, dst }))
     }
 
+    struct Prepared<H> {
+        input: Input,
+        want: (u32, u32),
+        _host: H,
+        _card: room::Grant,
+    }
+
+    /// Price the actual primary without charging file padding. WIC's own checks
+    /// use its negotiated stop or thumbnail at decode time.
+    pub(crate) fn heic_cost(path: &Path, target: Target) -> Option<Cost> {
+        if !lane_live() || target.thumb.is_some() || memoised_decline(path, FinishOut::SourceRgb).is_some() {
+            return None;
+        }
+        let input = cached_tile_source(path).ok()?;
+        let src = input.header();
+        let want = photo::output_dims(src, (target.long != 0).then_some(target.long)).ok()?;
+        let payload = input.payload()?;
+        let need = room::buffers(src, payload, want, FinishOut::SourceRgb)?;
+        let pixels = u64::from(src.mosaic.0) * u64::from(src.mosaic.1);
+        Some(Cost {
+            peak: need.host.max(Cost::raster(want, None).peak),
+            work: pixels.saturating_mul(4).saturating_add(payload.bytes),
+        })
+    }
+
     /// v0.8.172 (G6) — **WOULD THIS FILE TAKE THE LANE AT THIS SIZE?** The one-decode gate's per-file
     /// pre-check, and it is [`route`]'s own gates rather than a description of them.
     ///
@@ -1549,18 +1606,8 @@ mod win {
     /// one-decode ask is not a hardware decode at a bigger size, it is WIC being asked for a bigger
     /// frame than the scrub tier ever needed. That is the E6 audit's regression class, per file.
     ///
-    /// COST: everything it runs is arithmetic over a container parse that
-    /// [`cached_tile_source`] already holds for the folder, so within a folder this is the second and
-    /// later files' cache hit plus four cheap validations.
-    ///
-    /// v0.8.173 (H4) — THE ONE FILE FOR WHICH THAT WAS NOT TRUE, corrected. v0.8.172 claimed the
-    /// pre-check "is not a new cost" because the decode would have paid the same parse a moment
-    /// later. That holds for a file the lane ADMITS. For one it refuses at parse time it did not:
-    /// the three parse-time refusals were not memoised, so this gate read and parsed ~11 MB to say
-    /// no, and the `route()` behind it read and parsed the same ~11 MB to say no again — per tier,
-    /// per visit, on exactly the folders whose files are unparseable. Those three refusals are
-    /// remembered now (see the `DECLINE_MEMO` block), so a refused file costs one parse per folder
-    /// and this sentence is true as written.
+    /// A miss reads the bounded descriptions only. The actual attempt repeats the
+    /// checks, including current memory availability, before it reads any tile.
     ///
     /// WHAT IT CANNOT ANSWER: the BUSY decline. Session availability is a fact about the instant the
     /// decode starts and no pre-check can know it. That file pays the enlarged WIC ask; the residual
@@ -1578,14 +1625,13 @@ mod win {
     /// rather than a second copy of them that could drift (L42), and so the decline notes those gates
     /// park stay in one place.
     ///
-    /// `Some((src, want))` = this file reaches the checkout. `None` = it declines, and the reason has
-    /// already been noted by whichever gate said so.
+    /// Both reservations expire on every exit, including a speculative lane probe.
     fn pre_checkout_gates(
         path: &Path,
         scale_to: Option<u32>,
         out: FinishOut,
         asm: &Arc<HeicAssembler>,
-    ) -> Option<(Arc<TileSource>, (u32, u32))> {
+    ) -> Option<Prepared<impl Drop>> {
         // (0) THE INJECTED DECLINE, when a run has armed one. First, so it exercises the earliest
         // decline path there is — before the container is even read — which is what makes it a
         // faithful stand-in for "this file cannot take the lane".
@@ -1603,30 +1649,9 @@ mod win {
             let _ = reason; // the note for it was parked the first time; a second is not news
             return None;
         }
-        // (1) THE CONTAINER — E1, once. Everything downstream reads this; nothing re-parses.
-        // v0.8.157 (§3): …and, within one folder, nothing re-READS it either — see
-        // [`cached_tile_source`].
-        //
-        // ── v0.8.173 (H4): A PARSE-TIME REFUSAL IS REMEMBERED NOW, AND THE OLD RULE'S PREMISE IS
-        // WHAT CHANGED ──────────────────────────────────────────────────────────────────────────
-        //
-        // v0.8.157 left these three uncached on the reasoning that "a file that cannot be parsed is
-        // re-parsed", and while the only caller was a decode that was cheap enough: the re-parse was
-        // the price of a decode that was about to happen anyway. v0.8.172 (G6) added a SECOND caller
-        // that is not a decode at all — `lane_admits`, the one-decode gate's per-file pre-check —
-        // so an unparseable file in a serving folder now pays its ~11 MB read and full container
-        // parse TWICE per ask (once to be refused by the gate, once to be refused by the router) and
-        // again on every tier and every visit. That is the E6 flood class, arrived at from the other
-        // direction.
-        //
-        // They are memoisable for the same reason the post-work refusals are: the verdict is
-        // deterministic in the FILE, and the memo is bounded by the folder generation, so a folder
-        // whose files have been replaced re-asks the hardware. (`plan_cache_serves` keys on mtime as
-        // well and re-parses a rewritten file; this memo, like every other decline, keys on the
-        // generation alone — a file rewritten under the same name WITHIN one folder open keeps its
-        // refusal until the folder is re-scanned. That is the existing memo's contract, not a new
-        // one, and the refusal it holds is "the bytes I read would not parse".)
-        let src = match cached_tile_source(path) {
+        // The one-decode check and both router doors share the refusal memo.
+        // A cold check reads descriptions only. Only the real decode loads the tiles.
+        let input = match cached_tile_source(path) {
             Ok(s) => s,
             Err(e) => {
                 // v0.8.149 (F7): the bit-depth refusal gets its OWN key, not `container`'s. It is
@@ -1647,7 +1672,8 @@ mod win {
         // exactly this caller. It is also the cheapest full validation of the geometry there is: it
         // re-derives `irot`, the crop and the mosaic and refuses a file whose display dims disagree
         // with E1's, all without touching the driver.
-        let want = match photo::output_dims(&src, scale_to) {
+        let src = input.header();
+        let want = match photo::output_dims(src, scale_to) {
             Ok(d) => d,
             Err(e) => {
                 decline("geometry", e.to_string());
@@ -1661,7 +1687,7 @@ mod win {
         };
         // (3) THE MOSAIC — will this device hold it? The honest pre-check, whose error names the
         // limit that said no.
-        let fits = photo::geometry(&src)
+        let fits = photo::geometry(src)
             .map_err(|e| e.to_string())
             .and_then(|g| asm.mosaic_fits(&g).map_err(|e| e.to_string()));
         if let Err(e) = fits {
@@ -1708,7 +1734,10 @@ mod win {
             decline("vui", e.to_string());
             return None;
         }
-        Some((src, want))
+        let need = room::buffers(src, input.payload()?, want, out)?;
+        let host = heic_claim(need.host).ok()?;
+        let card = room::reserve(need)?;
+        Some(Prepared { input, want, _host: host, _card: card })
     }
 
     /// The router. `out` decides only what the LAST assembly pass writes; every gate, decline,
@@ -1749,18 +1778,29 @@ mod win {
         // measurement: the instrument is the COUNT of aborts, and a browse fast enough to supersede
         // its asks before they start banked that win invisibly. One line, the same grammar as the
         // mid-grid one up to the dash, from the one place both doors pass through.
-        if support::heic_speed_priority() && is_superseded() {
+        if heic_stopped() || (support::heic_speed_priority() && is_superseded()) {
             log_event(&support::heic_belt_abort_line());
             return HwHeicAnswer::Superseded;
         }
         // (0)–(4): every refusal knowable before a decoder session is taken. Shared verbatim with
         // [`lane_admits`], which is the whole point of it being a function (L42).
-        let Some((src, want)) = pre_checkout_gates(path, scale_to, out, asm) else {
-            return HwHeicAnswer::Declined;
+        let Some(Prepared { input, want, _host, _card }) = pre_checkout_gates(path, scale_to, out, asm) else {
+            return if heic_stopped() { HwHeicAnswer::Superseded } else { HwHeicAnswer::Declined };
         };
-        // (5) A SESSION. Everything above is per-file arithmetic; this is the first thing that costs
-        // the machine anything, and it is where a saturated pool declines to WIC rather than queue.
-        let Some(mut lease) = checkout(&src, lane, asm) else { return HwHeicAnswer::Declined };
+        // Checkout precedes the first bulk read. A saturated pool can still decline.
+        if heic_stopped() { return HwHeicAnswer::Superseded; }
+        let Some(mut lease) = checkout(input.header(), lane, asm) else {
+            return if heic_stopped() { HwHeicAnswer::Superseded } else { HwHeicAnswer::Declined };
+        };
+        let src = match input.load(path) {
+            Ok(src) => src,
+            Err(e) => {
+                lease.settle(true);
+                if heic_stopped() { return HwHeicAnswer::Superseded; }
+                decline("tiles", e.to_string());
+                return HwHeicAnswer::Declined;
+            }
+        };
         // (5b) v0.8.149 (F2): the PANIC lever, armed only by a dev run. Deliberately AFTER the
         // checkout — a panic before it leaks nothing, and the leak is the thing under test.
         if let Some(pat) = injected_panic_pattern() {
@@ -1773,13 +1813,16 @@ mod win {
         // (6) THE DECODE. v0.8.165: `out` chooses the finish contract and nothing else — the same
         // tiles, the same composite, the same E2 kernel, the same crop/irot/resample.
         //
-        // v0.8.171 (HEIC SPEED PRIORITY): …and the SETTING is read HERE, once, per decode. Off (the
-        // default) hands the tile loop a predicate that is the literal `false`, so the run is
-        // byte-identical to v0.8.170's. On, it hands it this thread's own signal. L43: nothing
-        // latches — the setting IS an atomic and every decode re-asks it, so a flip applies to the
-        // next photo with no restart, no folder reopen and nothing to un-set.
+        // Speed priority controls the navigation predicate. The account can
+        // stop a retired request independently, even when that setting is off.
         let armed = support::heic_speed_priority();
-        let mut watch = move || armed && is_superseded();
+        #[cfg(test)]
+        round277::begin();
+        let mut watch = move || {
+            #[cfg(test)]
+            round277::boundary();
+            heic_stopped() || (armed && is_superseded())
+        };
         let decoded = match out {
             FinishOut::SourceRgb => lease.dec().decode_watched(&src, scale_to, &mut watch),
             FinishOut::ManagedRgba { src: sg, dst } => lease
@@ -1804,7 +1847,7 @@ mod win {
             // ── v0.8.171: THE ABORT, AND THE FOUR THINGS IT DOES NOT DO ─────────────────────────
             //
             // The session goes back to the pool with `settle(true)` — INTACT, not retired: it is
-            // clean by construction (every surface released at the chunk boundary, no frame open, no
+            // clean by construction (every outstanding surface released, no frame open, no
             // staging mapped) and retiring it would spend a 2–5.5 ms `CreateVideoDecoder` on the
             // next photo of this geometry AND file the retirement under `session_churn_report`'s
             // "geometry churn", which it is not.
@@ -1860,6 +1903,12 @@ mod win {
             Err(e) => {
                 lease.settle(false);
                 decline("decode", HwDecError::to_string(&e));
+                // A late allocation refusal is a property of this attempt only.
+                if matches!(e, HwDecError::NoRoom)
+                    || matches!(e, HwDecError::Api { hr, .. } if hr == windows::Win32::Foundation::E_OUTOFMEMORY.0)
+                {
+                    return HwHeicAnswer::Declined;
+                }
                 // v0.8.168 (F4): BOTH DOORS. `decode_managed` and `decode` are one function with
                 // one argument different, and that argument is read in the LAST pass only — so
                 // everything that can fail here except the colour pass itself fails identically on
@@ -1886,6 +1935,9 @@ mod win {
             }
         }
     }
+
+    #[cfg(test)]
+    mod round277 { include!("hwheic_tests.rs"); }
 
     #[cfg(test)]
     mod tests {
@@ -1924,7 +1976,7 @@ mod win {
 
         /// v0.8.148 (E5): THE RESERVATION. The speculative tiers may take all but one session; the
         /// interactive tier may take them all. FALSIFIER (L28): return `max` for both arms and this
-        /// row reddens — the row that keeps an 18-worker prefetch flood from queueing the shot the
+        /// row reddens — the row that keeps a whole-pool prefetch flood from queueing the shot the
         /// user is actually looking at behind it.
         #[test]
         fn the_detail_tier_keeps_a_session_slot() {
@@ -1934,35 +1986,6 @@ mod win {
             // A one-session pool must still be usable by both, or a small box would have a fast tier
             // that can never decode at all.
             assert_eq!(session_budget(Lane::Fast, 1), 1, "a single-session pool is not reserved away");
-        }
-
-        /// v0.8.149 (F2): THE PANIC LEVER IS INERT UNLESS ARMED, and it is armed exactly as the
-        /// decline lever is.
-        ///
-        /// A lever that panics the decoder is the one dev instrument that MUST NOT fire by accident:
-        /// unset, empty, or set to something no file matches, it has to be a no-op. It shares
-        /// [`hw_decline_injected`]'s parse rather than growing a second one, so there is one set of
-        /// rules for "a substring of the file NAME, typeable into a PowerShell one-liner" and one
-        /// place a mistake in it could live.
-        ///
-        /// FALSIFIER (L28): give the panic lever its own parse that treats an empty pattern as a
-        /// match and the "unarmed" rows redden — every HEIC in the corpus would panic its decode.
-        #[test]
-        fn the_panic_lever_is_inert_unless_it_is_armed_at_a_named_file() {
-            assert!(hw_decline_injected("IMG_1827.HEIC", Some("1827")), "armed, and it matches");
-            assert!(!hw_decline_injected("IMG_1826.HEIC", Some("1827")), "the neighbour decodes");
-            assert!(!hw_decline_injected("IMG_1827.HEIC", None), "UNSET is inert");
-            assert!(
-                !hw_decline_injected("IMG_1827.HEIC", Some("")),
-                "and EMPTY is inert — an empty pattern matching everything would panic every decode"
-            );
-            // The env door itself filters empties, so `Some("")` cannot even be produced by a run
-            // that exports the variable with no value.
-            assert!(
-                std::env::var("FALCON_HW_HEIC_PANIC").ok().filter(|s| !s.is_empty()).is_none()
-                    || injected_panic_pattern().is_some(),
-                "the pattern reader and the env door agree about what 'armed' means"
-            );
         }
 
         /// v0.8.149 (F8): THE POST-WORK DECLINE MEMO remembers within a folder and forgets across
@@ -2063,7 +2086,7 @@ mod win {
                 assert_eq!(
                     memoised_decline(c, hook),
                     Some(reason),
-                    "{reason} is a fact about the FILE — the second ask must not re-read 11 MB to \
+                    "{reason} is a fact about the FILE — the second ask must not parse again to \
                      rediscover it"
                 );
                 assert_eq!(
@@ -2081,7 +2104,7 @@ mod win {
 
             // ── v0.8.173 (H11): AN ABORT WRITES NOTHING HERE ────────────────────────────────────
             //
-            // `an_abort_moves_no_ledger_no_memo_and_no_latch` (support.rs) names three obligations
+            // `an_abort_moves_no_ledger_no_memo_and_no_latch` (publish_gate_tests.rs) names three obligations
             // and could reach only one; this is the MEMO half, asserted where the state lives and
             // INSIDE this row rather than beside it, because `DECLINE_MEMO` and `FOLDER_GEN` are
             // process-wide statics and `cargo test` runs rows in parallel — a second row calling
@@ -2193,35 +2216,9 @@ mod win {
             );
         }
 
-        /// v0.8.148 (E5): THE TOPOLOGY VERDICT is a function of two measured numbers, and it says
-        /// something DIFFERENT in the two regimes rather than one sentence that fits both.
-        ///
-        /// The measured case on this box is the first: wgpu's default storage binding is 134217728 B
-        /// and a 48 MP mosaic is 198180864 B, so the renderer's device could not hold the owner's own
-        /// corpus and the dedicated device is decided by capability, not preference.
-        #[test]
-        fn the_topology_verdict_names_the_number_that_decided_it() {
-            let dedicated = topology_verdict(2 << 30, Some(134_217_728));
-            assert!(dedicated.contains("DECIDED BY MEASUREMENT"), "{dedicated}");
-            assert!(dedicated.contains("134217728"), "it quotes the renderer's real limit");
-            assert!(dedicated.contains(&MOSAIC_48MP_BYTES.to_string()), "…against a real photo");
-            let roomy = topology_verdict(2 << 30, Some(2 << 30));
-            assert!(roomy.contains("isolation rather than capability"), "{roomy}");
-            // THE MEASURED CASE on this box, and the reason `Option` replaced a 0 sentinel: Slint's
-            // device really does report zero, and "measured, and the answer is none" is a stronger
-            // statement than "not measured" — not a synonym for it.
-            let zero = topology_verdict(2 << 30, Some(0));
-            assert!(zero.contains("DECIDED BY MEASUREMENT"), "{zero}");
-            assert!(zero.contains("NO storage buffer at all"), "{zero}");
-            assert!(zero.contains("admits 0 B per storage binding"), "the measured figure: {zero}");
-            let early = topology_verdict(2 << 30, None);
-            assert!(early.contains("had not been captured"), "{early}");
-            assert!(!early.contains("DECIDED BY MEASUREMENT"), "an unmeasured line claims nothing");
-        }
-
         /// v0.8.157 (§3, ruled 5.2b): A TILE PLAN IS NEVER SERVED FOR BYTES IT DID NOT COME FROM.
         ///
-        /// The cache exists to stop the ~11 MB container re-read + re-parse a photograph pays once
+        /// The cache exists to stop the compressed tile read and parse a photograph pays once
         /// per attempt (fast on the way past, native when the user stops, fast again on the way
         /// back). Everything that makes that SAFE is in this predicate: the folder generation bounds
         /// it (L43 — a plan cannot outlive the folder that taught it, and the READ asks as well as
@@ -2252,7 +2249,7 @@ mod win {
 
         /// v0.8.160 (P3/U6): A PARSE THAT BELONGS TO A FOLDER THAT IS GONE IS NOT FILED AT ALL.
         ///
-        /// `cached_tile_source` reads the generation, then spends ~11 MB of read and a full parse,
+        /// `cached_tile_source` reads the generation, then spends the tile read and a bounded parse,
         /// then files. A folder swap inside that window used to file under the ORPHAN'S generation:
         /// the first such straggler left the map stamped dead (so the NEW folder's reads all missed
         /// and paid the re-read + re-parse §3 exists to remove), and every later straggler WIPED

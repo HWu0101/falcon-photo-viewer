@@ -14,12 +14,15 @@ libloading = "0.8"
 falcon-decode = { path = "../falcon-decode" }
 
 [features]
+# Enable the one-shot hardware faults in native worker tests only.
+routing-test-probe = []
 # BENCH-ONLY (spikes-decode-bench, PLAN §38.2): adds a planar-YUV full-res decode used
 # to measure the no-colour-convert / half-the-bytes output path. Never enabled by the
 # app — the shipping decode path is unaffected.
 bench-yuv = []
 
 [dev-dependencies]
+falcon-decode = { path = "../falcon-decode", features = ["jpeg-allocation-test-probe"] }
 # The probe example reads the test JPG + writes a PNG to eyeball nvJPEG colour,
 # and uses the pure-Rust decoder as a CPU timing baseline.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
@@ -30,3 +33,6 @@ jpeg-decoder = "0.3"
 [[example]]
 name = "nvjpeg_probe"
 path = "examples/probe.rs"
+
+[lints]
+workspace = true

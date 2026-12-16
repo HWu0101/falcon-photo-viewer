@@ -16,8 +16,7 @@ mod fixture_paths;
 // `test result: ok` while a third of it declined is not reporting what it did. The reason was
 // already named at every site; what was missing is that nothing COUNTED them, so a green run on a
 // box without the corpus and a green run that actually gated the epic were indistinguishable at a
-// glance. `skip!` numbers each one and points at the inventory in TESTING.md §8h, and
-// `the_skip_audit_states_what_this_machine_could_not_run` prints the total.
+// glance. `skip!` numbers each one and points at the inventory in TESTING.md §8h.
 static SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 macro_rules! skip {

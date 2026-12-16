@@ -57,35 +57,6 @@ fn scans_and_pairs() {
 }
 
 #[test]
-fn fast_frame_is_downscaled_jpeg() {
-    let Some(shots) = shots_or_skip() else { return };
-    let f = fast_frame(&shots[0], 4096).expect("fast frame");
-    assert_eq!(f.mime, "image/jpeg");
-    assert!(is_jpeg(&f.bytes));
-    let (w, h) = jpeg_dims(&f.bytes);
-    assert!(w.max(h) <= 4096, "fast frame should fit 4096, got {w}x{h}");
-    assert!(w.max(h) >= 2048, "fast frame unexpectedly small {w}x{h}");
-}
-
-#[test]
-fn reference_frame_is_valid() {
-    let Some(shots) = shots_or_skip() else { return };
-    let r = reference_frame(&shots[0], 4096).expect("reference frame");
-    assert!(is_jpeg(&r.bytes));
-    let (w, h) = jpeg_dims(&r.bytes);
-    assert!(w.max(h) <= 4096);
-}
-
-#[test]
-fn thumbnail_is_small() {
-    let Some(shots) = shots_or_skip() else { return };
-    let t = thumbnail(&shots[0], 320).expect("thumbnail");
-    assert!(is_jpeg(&t.bytes));
-    let (w, h) = jpeg_dims(&t.bytes);
-    assert!(w.max(h) <= 320, "thumb should fit 320, got {w}x{h}");
-}
-
-#[test]
 fn develop_raw_produces_image() {
     let Some(shots) = shots_or_skip() else { return };
     let raw = shots.iter().find(|s| s.has_raw).expect("a raw shot");

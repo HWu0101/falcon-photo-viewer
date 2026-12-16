@@ -212,7 +212,7 @@ fn compose_canvas(
             }
         }
         // Each patch contains only photo pixels; chrome never passes through a source gamut.
-        let patch = crate::tick::frost_mip_for_display(std::borrow::Cow::Owned(patch), *src, dst);
+        let patch = crate::window_glass::frost_mip_for_display(std::borrow::Cow::Owned(patch), *src, dst);
         let stride = ((x1 - x0) * 4) as usize;
         for (row, y) in (y0..y1).enumerate() {
             let p = ((y * w + x0) * 4) as usize;
@@ -236,6 +236,38 @@ fn compose_canvas(
         Blur::Gaussian(sigma) => crate::glass_blur::gaussian_blur(&mut buf, w, h, sigma),
     };
     (buf, w, h)
+}
+
+/// The longest side of a frost-sized copy of a tile's own picture (the frost's canvas is 192 to 256 px for the whole
+/// window, so a tile covers a few dozen of its pixels).
+pub(crate) const OWN_MIP_SIDE: u32 = 64;
+
+/// A box-filtered copy of `src` (`w` x `h`, RGBA) at most [`OWN_MIP_SIDE`] px on its longest side, in the colour `out`.
+pub(crate) fn frost_copy(src: &[u8], w: u32, h: u32, out: falcon_color::Gamut) -> Option<Mip> {
+    if src.len() < w as usize * h as usize * 4 {
+        return None;
+    }
+    let scale = (OWN_MIP_SIDE as f32 / w.max(h) as f32).min(1.0);
+    let (mw, mh) = (((w as f32 * scale).round() as u32).max(1), ((h as f32 * scale).round() as u32).max(1));
+    let mut mip = Vec::with_capacity((mw * mh * 4) as usize);
+    for my in 0..mh {
+        let (y0, y1) = (my * h / mh, ((my + 1) * h / mh).max(my * h / mh + 1));
+        for mx in 0..mw {
+            let (x0, x1) = (mx * w / mw, ((mx + 1) * w / mw).max(mx * w / mw + 1));
+            let mut sum = [0u32; 4];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = ((y * w + x) * 4) as usize;
+                    for (total, &v) in sum.iter_mut().zip(&src[p..p + 4]) {
+                        *total += v as u32;
+                    }
+                }
+            }
+            let n = (y1 - y0) * (x1 - x0);
+            mip.extend(sum.iter().map(|&v| ((v + n / 2) / n) as u8));
+        }
+    }
+    Some((Arc::from(mip), mw, mh, out))
 }
 
 fn bounds(r: Rect, s: f32, w: u32, h: u32) -> (u32, u32, u32, u32) {

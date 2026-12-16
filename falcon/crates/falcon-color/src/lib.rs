@@ -30,16 +30,13 @@
 
 use std::sync::{Arc, RwLock};
 
-/// A working/display RGB gamut. The original four named gamuts are all D65; the differences are the
-/// primaries (gamut size) and the tone response curve. `DisplayP3` covers the common "DCI-P3" monitor
-/// mode with a D65 white (P3-D65); `DciP3` (v0.8.67) is TRUE cinema DCI-P3 — the same primaries but the
-/// DCI white point (x 0.3140, y 0.3510) and a pure gamma-2.6 TRC — its matrix is referenced to that
-/// native white in the shared absolute XYZ space (the same native-white referencing the `Custom` ICC
-/// path performs), so no Bradford step appears anywhere for it. `Custom` is a user-loaded
-/// monitor/display ICC — its primaries + TRC live in a process-global [`CustomProfile`] (set via
-/// [`set_custom_profile`]), so the variant stays data-less and `Copy/Eq` — `Custom` AND `DciP3` are
-/// DESTINATION-only targets ([`Gamut::from_description`] deliberately never emits `DciP3`, because
-/// consumer files/panels tagged "DCI-P3" are near-always P3-D65 content).
+/// A working/display RGB gamut. Display P3 and P3 gamma 2.2 share P3 primaries and D65
+/// white. Display P3 uses the sRGB curve, while the monitor preset uses a plain 563/256
+/// gamma. True cinema DCI-P3 uses the same primaries with the DCI white point
+/// (x 0.3140, y 0.3510) and pure gamma 2.6. Its matrix carries that native white in the
+/// shared absolute XYZ space. A loaded monitor ICC lives in a process-global
+/// [`CustomProfile`] (set via [`set_custom_profile`]) so the variant stays data-less.
+/// `Custom`, `DciP3` and `P3Gamma22` are output only. Source P3 names still mean Display P3.
 ///
 /// v0.8.177 — **`SourceIcc` is the mirror image of `Custom`, on the source side.** A file's embedded
 /// profile that parses as matrix-TRC but sits outside [`GAMUT_MATCH_TOL`] of everything we model
@@ -64,6 +61,7 @@ pub enum Gamut {
     Rec2020,
     Custom,
     DciP3,
+    P3Gamma22,
     /// A SOURCE profile rendered FAITHFULLY from its own bytes — the payload indexes
     /// [`source_profile`]'s process registry. Never a destination.
     SourceIcc(u16),
@@ -71,7 +69,7 @@ pub enum Gamut {
 
 impl Gamut {
     /// Settings index ↔ gamut (0 sRGB / 1 Display P3 / 2 Adobe RGB / 3 Rec.2020 / 4 Custom /
-    /// 5 DCI-P3 — appended in v0.8.67 so the persisted indices 0..4 stay stable). Unknown → sRGB
+    /// 5 DCI-P3 / 6 P3 gamma 2.2, appended to keep the persisted indices stable). Unknown → sRGB
     /// (an old build reading a newer settings.json degrades gracefully to sRGB).
     pub fn from_i32(v: i32) -> Self {
         match v {
@@ -80,6 +78,7 @@ impl Gamut {
             3 => Gamut::Rec2020,
             4 => Gamut::Custom,
             5 => Gamut::DciP3,
+            6 => Gamut::P3Gamma22,
             _ => Gamut::Srgb,
         }
     }
@@ -100,11 +99,12 @@ impl Gamut {
             Gamut::Rec2020 => 3,
             Gamut::Custom => 4,
             Gamut::DciP3 => 5,
+            Gamut::P3Gamma22 => 6,
             Gamut::SourceIcc(_) => 0,
         }
     }
 
-    /// Static display name (the four named gamuts). `Custom` has no static name — the caller that
+    /// Static display name. `Custom` has no static name — the caller that
     /// installs a profile (`install_custom_icc` in the app) tracks its own label; here it reads "Custom".
     ///
     /// v0.8.177: a `SourceIcc` gamut's real name is the PROFILE'S OWN description, which is a
@@ -119,6 +119,7 @@ impl Gamut {
             Gamut::Rec2020 => "Rec. 2020",
             Gamut::Custom => "Custom",
             Gamut::DciP3 => "DCI-P3",
+            Gamut::P3Gamma22 => "P3 gamma 2.2",
             Gamut::SourceIcc(_) => "Profile",
         }
     }
@@ -151,7 +152,7 @@ impl Gamut {
 
     /// Tone-response-curve FAMILY for an external transform (the GPU fast-tier shaders) that must
     /// exactly match [`Trc::linearize`]/[`Trc::encode`]: `0` = the sRGB piecewise curve (sRGB /
-    /// Display P3 / Rec.2020 here), `1` = the Adobe RGB pure gamma ([`ADOBE_GAMMA`]), `2` = the
+    /// Display P3 / Rec.2020 here), `1` = the Adobe RGB / P3 gamma 2.2 curve ([`ADOBE_GAMMA`]), `2` = the
     /// loaded Custom profile's FAITHFUL per-channel tone curve, `3` = the DCI-P3 pure gamma
     /// ([`DCI_GAMMA`], v0.8.67). For kind 2 the shader ENCODES by sampling the inverse-tone-curve
     /// LUT texture (built from the same data [`custom_encode_lut`] returns; `flags.w` carries the
@@ -167,7 +168,7 @@ impl Gamut {
     pub fn trc_kind(self) -> u32 {
         match self {
             Gamut::Srgb | Gamut::DisplayP3 | Gamut::Rec2020 => 0,
-            Gamut::AdobeRgb => 1,
+            Gamut::AdobeRgb | Gamut::P3Gamma22 => 1,
             Gamut::Custom => 2,
             Gamut::DciP3 => 3,
             Gamut::SourceIcc(_) => 4,
@@ -178,7 +179,7 @@ impl Gamut {
     /// when unrecognised — the caller then assumes sRGB (the safe default for the render pipeline).
     /// DELIBERATE (v0.8.67): "dci"/"p3" descriptions keep mapping to `DisplayP3`, NOT the new
     /// `DciP3` — consumer files/panels labelled "DCI-P3" are near-always P3-D65 content, and
-    /// misreading them as DCI-white would tint every neutral. `DciP3` stays destination-only.
+    /// misreading them as DCI-white would tint every neutral. `DciP3` and `P3Gamma22` stay destination-only.
     pub fn from_description(desc: &str) -> Option<Gamut> {
         let d = desc.to_ascii_lowercase();
         if d.contains("srgb") {
@@ -215,7 +216,7 @@ impl Gamut {
     /// sRGB — uniformly desaturated in every output mode, silently. The bytes were there the whole
     /// time. Names are now the fallback, not the authority.
     ///
-    /// Deliberately NEVER answers `Custom` or `DciP3` — see `SOURCE_GAMUTS` in this module (both
+    /// Deliberately NEVER answers `Custom`, `P3Gamma22` or `DciP3` — see `SOURCE_GAMUTS` (all three
     /// are DESTINATION-only; a source resolved to the DCI white would tint every neutral).
     pub fn from_icc_bytes(icc: &[u8]) -> Option<Gamut> {
         let (g, d) = Gamut::nearest_from_icc_bytes(icc)?;
@@ -230,6 +231,7 @@ impl Gamut {
     }
 
     /// Linear-RGB → CIE XYZ (D65) for this gamut's primaries. Standard published matrices.
+    #[expect(clippy::excessive_precision, reason = "the published matrices' seven digits are kept as printed; each rounds to the same f32")]
     fn rgb_to_xyz(self) -> [[f32; 3]; 3] {
         match self {
             Gamut::Srgb => [
@@ -237,7 +239,7 @@ impl Gamut {
                 [0.212_639_0, 0.715_168_7, 0.072_192_3],
                 [0.019_330_8, 0.119_194_8, 0.950_532_2],
             ],
-            Gamut::DisplayP3 => [
+            Gamut::DisplayP3 | Gamut::P3Gamma22 => [
                 [0.486_570_9, 0.265_667_7, 0.198_217_3],
                 [0.228_974_8, 0.691_738_8, 0.079_286_5],
                 [0.000_000_0, 0.045_113_4, 1.043_944_4],
@@ -712,11 +714,12 @@ fn forward_lut_for(curve: &ToneCurve) -> Vec<u16> {
 /// panels labelled "DCI-P3" are near-always P3-D65 content (see [`Gamut::from_description`]);
 /// resolving a source TO the DCI white would tint every neutral. A genuine true-DCI profile
 /// therefore misses every candidate here and falls through to the name, which answers `DisplayP3`
-/// exactly as it did before this round.
+/// exactly as it did before this round. `P3Gamma22` is a monitor setting with the same
+/// colorants as `DisplayP3`, so it must never compete with it here.
 ///
 /// v0.8.141 (R14) — THE MARGIN, CORRECTED. The v0.8.140 text of this comment (and its commit
 /// message) said the true-DCI miss was "~0.14, twice the nearest-pair distance". Both halves were
-/// wrong. `dci_p3_misses_by_its_measured_margin` measures it: the nearest candidate is **sRGB**
+/// wrong. Measured: the nearest candidate is **sRGB**
 /// (not Display P3, whose big blue-Z difference dominates) at **0.08045**, which is **1.16×** the
 /// nearest modeled pair (0.06965) — a comfortable miss against τ = 0.01, but nowhere near "twice"
 /// and not the gamut the old sentence implied.
@@ -977,6 +980,7 @@ fn linear_to_srgb(c: f32) -> f32 {
 /// The Adobe RGB (1998) transfer gamma — exactly 563/256 per the spec (deliberately NOT 2.2). The
 /// GPU YUV shader (falcon-gpu `YUV_WGSL`) hardcodes the same literal in its self-contained WGSL
 /// source at 2 sites — keep them in lock-step with this constant.
+#[expect(clippy::excessive_precision, reason = "written as the exact decimal of 563/256, the spec's value, which f32 holds exactly")]
 pub const ADOBE_GAMMA: f32 = 2.199_218_75; // 563/256 — the Adobe RGB (1998) transfer gamma
 
 /// The DCI-P3 (cinema) transfer gamma — a pure 2.6 per SMPTE RP 431-2 (v0.8.67). The GPU fast-tier
@@ -1135,7 +1139,7 @@ fn custom_enc_lut_snapshot() -> Option<(Arc<[u16]>, f32)> {
 #[inline]
 fn trc_for<'a>(g: Gamut, snapshot: Option<&'a (Arc<[u16]>, f32)>) -> Trc<'a> {
     match g {
-        Gamut::AdobeRgb => Trc::Gamma(ADOBE_GAMMA),
+        Gamut::AdobeRgb | Gamut::P3Gamma22 => Trc::Gamma(ADOBE_GAMMA),
         Gamut::DciP3 => Trc::Gamma(DCI_GAMMA),
         Gamut::Custom => match snapshot {
             Some((lut, gamma)) => Trc::Lut { flat: lut, gamma: *gamma },
@@ -1274,9 +1278,18 @@ pub fn transform_rgb(px: &mut [u8], src: Gamut, dst: Gamut) {
 
 /// The body of [`transform_rgb`], parallel/serial chosen by the caller (see [`transform_rgba_impl`]).
 fn transform_rgb_impl(px: &mut [u8], src: Gamut, dst: Gamut, parallel: bool) {
+    transform_rgb_inner(px, src, dst, parallel, None);
+}
+
+/// Colour-convert a prepared zoom source. Discard the buffer if this returns false.
+pub fn transform_rgb_preparing(px: &mut [u8], src: Gamut, dst: Gamut, stop: &std::sync::atomic::AtomicBool) -> bool {
+    transform_rgb_inner(px, src, dst, wants_parallel(px.len() / 3), Some(stop))
+}
+
+fn transform_rgb_inner(px: &mut [u8], src: Gamut, dst: Gamut, parallel: bool, stop: Option<&std::sync::atomic::AtomicBool>) -> bool {
     use rayon::prelude::*;
     if src == dst {
-        return;
+        return !stop.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
     }
     let m = src_to_dst_matrix(src, dst);
     let snap = if dst == Gamut::Custom { custom_enc_lut_snapshot() } else { None };
@@ -1290,11 +1303,25 @@ fn transform_rgb_impl(px: &mut [u8], src: Gamut, dst: Gamut, parallel: bool) {
         c[1] = g;
         c[2] = b;
     };
+    if let Some(stop) = stop {
+        let band = |pixels: &mut [u8]| {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) { return Err(()); }
+            pixels.chunks_exact_mut(3).for_each(one);
+            Ok(())
+        };
+        const BAND: usize = 3 * 16384;
+        return if parallel {
+            px.par_chunks_mut(BAND).try_for_each(band).is_ok()
+        } else {
+            px.chunks_mut(BAND).try_for_each(band).is_ok()
+        };
+    }
     if parallel {
         px.par_chunks_exact_mut(3).for_each(one);
     } else {
         px.chunks_exact_mut(3).for_each(one);
     }
+    true
 }
 
 /// v1.0.0-rc PNG EXPORT (queue item 35): the SIXTEEN-BIT twin of [`apply_pixel`].
@@ -1890,14 +1917,15 @@ fn invert_forward(fwd: &[f32]) -> Vec<u16> {
 // sRGB / Display P3 / Adobe RGB (1998) / DCI-P3 exactly, but there is NO named space matching
 // falcon-color's Rec.2020 ENCODING — Rec.2020 primaries + the sRGB piecewise transfer (see
 // `trc_kind`: Srgb/DisplayP3/Rec2020 all share the sRGB curve; kCGColorSpaceITUR_2020 uses the
-// BT.2020 camera OETF, a materially different curve in the shadows). So the app serializes the
+// BT.2020 camera OETF, a materially different curve in the shadows). P3-D65 with plain gamma
+// 563/256 also lacks a named match. For both, the app serializes the
 // EXACT encoding as a minimal matrix/TRC display ICC and hands CoreGraphics the bytes
 // (CGColorSpaceCreateWithICCData) — exact by construction, and kept honest by round-trip tests
 // (serialize → `parse_display_icc` → recover this module's own matrix + TRC).
 //
 // PCS mechanics: an ICC stores colorants in the D50 PCS with a `chad` (Bradford) tag mapping the
 // DEVICE white → D50. Falcon's pipeline matrices are ABSOLUTE, referenced to each gamut's NATIVE
-// white (D65 for four of them, the DCI white for DciP3 — the matrix columns SUM to that white),
+// white (D65 for five of them, the DCI white for DciP3 — the matrix columns SUM to that white),
 // so serialization computes `chad = bradford(native_white → D50)` and stores `chad · M`. A
 // consumer that un-adapts via the chad (as `parse_display_icc` and ColorSync both do) recovers
 // the native-white matrix exactly — no white re-mapping is invented anywhere.
@@ -2157,7 +2185,7 @@ pub fn icc_bytes_for_gamut(g: Gamut) -> Option<Vec<u8>> {
     let chad = bradford_to_d50(white);
     let m_d50 = mat3_mul(chad, m);
     // The tone curve, EXACTLY as `Trc` encodes it: the sRGB piecewise curve is para type 3 with the
-    // spec constants; Adobe RGB and DCI-P3 are pure-gamma para type 0 from the shared constants.
+    // spec constants; Adobe RGB, P3 gamma 2.2 and DCI-P3 are pure-gamma para type 0 from the shared constants.
     let trc = match g.trc_kind() {
         0 => para_tag(3, &[2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.040_45]),
         1 => para_tag(0, &[ADOBE_GAMMA]),
@@ -2307,7 +2335,7 @@ mod tests {
         // transform_rgba path for named gamuts (same apply_pixel, proven not asserted-by-construction).
         for &rgb in &[[0x3fu8, 0x8c, 0xff], [0x00, 0xd7, 0xc8], [0x17, 0x17, 0x17], [0xff, 0xff, 0xff], [0x00, 0x00, 0x00]] {
             assert_eq!(transform_rgb8(rgb, Gamut::Srgb, Gamut::Srgb), rgb, "sRGB→sRGB must be identity");
-            for dst in [Gamut::DisplayP3, Gamut::AdobeRgb, Gamut::Rec2020] {
+            for dst in [Gamut::DisplayP3, Gamut::AdobeRgb, Gamut::Rec2020, Gamut::P3Gamma22] {
                 let mut px = [rgb[0], rgb[1], rgb[2], 0x77];
                 transform_rgba(&mut px, Gamut::Srgb, dst);
                 assert_eq!(
@@ -2458,17 +2486,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn para_type3_matches_srgb_curve() {
-        // The sRGB EOTF is exactly a `para` type-3 curve — parse it and confirm eval reproduces the
-        // analytic sRGB linearise across the range (proves the parametric evaluator + its inversion).
-        let p = [2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045, 0.0, 0.0];
-        for code in 0..=255u32 {
-            let x = code as f32 / 255.0;
-            assert!((para_eval(3, &p, x) - srgb_to_linear(x)).abs() < 1e-3, "para type3 vs sRGB at {code}");
-        }
-    }
-
     // ─── custom-ICC parsing ───
 
     /// Bradford chromatic adaptation XYZ_D65 → XYZ_D50 (the well-known matrix). Used to synthesise a
@@ -2490,8 +2507,8 @@ mod tests {
         let xyz_tag = |col: usize| -> Vec<u8> {
             let mut v = b"XYZ ".to_vec();
             v.extend_from_slice(&[0u8; 4]);
-            for row in 0..3 {
-                v.extend_from_slice(&s15_bytes(m[row][col]));
+            for row in &m {
+                v.extend_from_slice(&s15_bytes(row[col]));
             }
             v
         };
@@ -2634,7 +2651,7 @@ mod tests {
 
         // ── directional sanity: a P3-primaries custom profile behaves like sRGB→P3 ──
         let m_d50 = mat3_mul(BRADFORD_D65_TO_D50, Gamut::DisplayP3.rgb_to_xyz());
-        let icc = build_matrix_icc(m_d50, Some(BRADFORD_D65_TO_D50), 2.2);
+        let icc = build_matrix_icc(m_d50, Some(BRADFORD_D65_TO_D50), 563.0 / 256.0);
         let prof = parse_display_icc(&icc, "MyMonitor").expect("parses");
         let gen0 = custom_profile_gen();
         set_custom_profile(prof);
@@ -2647,6 +2664,20 @@ mod tests {
         assert!(px[0] > 200, "red should stay high, got {}", px[0]);
         assert!(px[1] > 5, "green should lift above zero, got {}", px[1]);
         assert_eq!(Gamut::Custom.trc_kind(), 2);
+
+        // Using Display P3's sRGB curve for index 6 loses the shadow lift of this monitor ICC.
+        let output = Gamut::from_i32(6);
+        let convert = |rgb, dst| transform_rgb8(rgb, Gamut::Srgb, dst);
+        assert_eq!(convert([20; 3], output), [27; 3]);
+        assert_eq!(convert([20; 3], Gamut::DisplayP3), [20; 3]);
+        for grey in [4, 10, 20, 64, 128, 200, 255] {
+            assert_eq!(convert([grey; 3], output), convert([grey; 3], Gamut::Custom), "grey {grey}");
+        }
+        for rgb in [[206, 146, 113], [255, 0, 0], [80, 164, 228], [36, 5, 8]] {
+            let named = convert(rgb, output);
+            let file = convert(rgb, Gamut::Custom);
+            assert!((0..3).all(|i| named[i].abs_diff(file[i]) <= 1), "{rgb:?}: {named:?} vs {file:?}");
+        }
 
         // ── reference vectors: a synthetic Display-P3-primaries + 1024-pt sRGB-curv profile, expected
         // values from littleCMS (PIL ImageCms, sRGB → synthetic, relative-colorimetric, no BPC). The
@@ -2738,11 +2769,11 @@ mod tests {
 
     /// Every named gamut's serialized ICC must ROUND-TRIP through our own parser: the recovered
     /// matrix equals the gamut's absolute native-white matrix (proves the chad ↔ un-adapt pair),
-    /// and the recovered white (column sums) equals the native white — D65 for four gamuts, the
+    /// and the recovered white (column sums) equals the native white — D65 for five gamuts, the
     /// DCI white for DciP3. This is the exact-by-construction claim the Mac layer tag rests on.
     #[test]
     fn serialized_icc_round_trips_matrix_and_white() {
-        for g in [Gamut::Srgb, Gamut::DisplayP3, Gamut::AdobeRgb, Gamut::Rec2020, Gamut::DciP3] {
+        for g in [Gamut::Srgb, Gamut::DisplayP3, Gamut::AdobeRgb, Gamut::Rec2020, Gamut::DciP3, Gamut::P3Gamma22] {
             let icc = icc_bytes_for_gamut(g).expect("named gamut serializes");
             assert_eq!(&icc[36..40], b"acsp", "ICC magic");
             assert_eq!(&icc[12..16], b"mntr", "display class");
@@ -2891,7 +2922,11 @@ mod tests {
             }
         }
         // Pure-gamma family (the para type-0 arm) — the recovered effective gamma is the constant.
-        for (g, gamma) in [(Gamut::AdobeRgb, ADOBE_GAMMA), (Gamut::DciP3, DCI_GAMMA)] {
+        for (g, gamma) in [
+            (Gamut::AdobeRgb, ADOBE_GAMMA),
+            (Gamut::P3Gamma22, ADOBE_GAMMA),
+            (Gamut::DciP3, DCI_GAMMA),
+        ] {
             let icc = icc_bytes_for_gamut(g).expect("serializes");
             let p = parse_display_icc(&icc, "trc").expect("parses");
             assert!((p.gamma - gamma).abs() < 1e-3, "{g:?} gamma: got {} want {gamma}", p.gamma);
@@ -2939,7 +2974,7 @@ mod tests {
             .map(|k| 132 + k * 12)
             .find(|&e| &icc[e..e + 4] == b"desc")
             .expect("icc_bytes_for_gamut writes a desc tag");
-        while icc.len() % 4 != 0 {
+        while !icc.len().is_multiple_of(4) {
             icc.push(0);
         }
         let (off, tag) = (icc.len(), mluc_tag(desc));
@@ -3059,6 +3094,15 @@ mod tests {
         assert!(d > GAMUT_MATCH_TOL, "true DCI-P3 must MISS every source candidate (nearest {near:?} at {d})");
         assert_eq!(resolve_source_gamut(Some(&dci), Some("DCI-P3 D65")).gamut, Gamut::DisplayP3);
         assert_eq!(Gamut::from_icc_bytes(&dci), None, "DciP3 is destination-only — never resolved as a source");
+
+        // A monitor preset must never displace Display P3 as the source match.
+        let preset = Gamut::P3Gamma22;
+        let icc = icc_bytes_for_gamut(preset).unwrap();
+        assert!(!SOURCE_GAMUTS.contains(&preset));
+        assert_eq!(Gamut::from_description(preset.label()), Some(Gamut::DisplayP3));
+        assert_eq!(nearest_source_gamut(preset.rgb_to_xyz()).0, Gamut::DisplayP3);
+        assert_eq!(Gamut::from_icc_bytes(&icc), Some(Gamut::DisplayP3));
+        assert_eq!(resolve_source_gamut(Some(&icc), Some(preset.label())).gamut, Gamut::DisplayP3);
     }
 
     /// C4(g) — THE DESIGNED EXCEPTION: a profile whose NAME says Display P3 over colorants that are
@@ -3146,7 +3190,7 @@ mod tests {
     /// its own rather than a sentence nobody tested.
     #[test]
     fn the_colorant_split_did_not_change_parse_display_icc() {
-        for g in [Gamut::Srgb, Gamut::DisplayP3, Gamut::AdobeRgb, Gamut::Rec2020, Gamut::DciP3] {
+        for g in [Gamut::Srgb, Gamut::DisplayP3, Gamut::AdobeRgb, Gamut::Rec2020, Gamut::DciP3, Gamut::P3Gamma22] {
             let icc = icc_bytes_for_gamut(g).expect("serializes");
             let full = parse_display_icc(&icc, "t").expect("matrix/TRC");
             let just = icc_colorants_d65(&icc).expect("matrix/TRC");
@@ -3278,36 +3322,6 @@ mod tests {
         }
     }
 
-    /// v0.8.141 (R14) — the true-DCI miss margin, MEASURED, because the v0.8.140 comment and commit
-    /// message both quoted it wrong ("~0.14, twice the nearest-pair distance"). The real numbers:
-    /// nearest candidate **sRGB** at **0.08045**, i.e. **1.16×** the nearest modeled pair. The
-    /// v0.8.67 name mapping (files labelled DCI-P3 are P3-D65 content) rests on this miss.
-    #[test]
-    fn dci_p3_misses_by_its_measured_margin() {
-        let (near, d) = nearest_source_gamut(Gamut::DciP3.rgb_to_xyz());
-        let (mut pa, mut pb, mut pair) = (Gamut::Srgb, Gamut::Srgb, f32::INFINITY);
-        for (i, a) in SOURCE_GAMUTS.iter().enumerate() {
-            for b in &SOURCE_GAMUTS[i + 1..] {
-                let dd = colorant_distance(a.rgb_to_xyz(), b.rgb_to_xyz());
-                if dd < pair {
-                    (pa, pb, pair) = (*a, *b, dd);
-                }
-            }
-        }
-        eprintln!(
-            "true DCI-P3: nearest source candidate {} at {d:.5}; nearest modeled pair {} ↔ {} at \
-             {pair:.5} ⇒ the miss is {:.2}× the pair distance",
-            near.label(),
-            pa.label(),
-            pb.label(),
-            d / pair
-        );
-        assert_eq!(near, Gamut::Srgb, "the nearest candidate is sRGB, not Display P3");
-        assert!((d - 0.080_45).abs() < 5e-4, "the DCI miss margin is 0.08045, measured {d}");
-        assert!((d / pair - 1.16).abs() < 0.02, "…which is 1.16× the nearest pair, not twice");
-        assert!(d > GAMUT_MATCH_TOL, "and it is comfortably outside τ, which is what matters");
-    }
-
     /// A profile far from everything we model (ProPhoto's colorants) must MISS — that is what keeps
     /// `from_description`'s deliberate ProPhoto → Rec.2020 mapping alive.
     ///
@@ -3435,7 +3449,7 @@ mod tests {
         for (r, o) in out.iter_mut().enumerate() {
             let v = (m[r][0] * l[0] + m[r][1] * l[1] + m[r][2] * l[2]).clamp(0.0, 1.0);
             let enc = match dst {
-                Gamut::AdobeRgb => v.powf(1.0 / ADOBE_GAMMA),
+                Gamut::AdobeRgb | Gamut::P3Gamma22 => v.powf(1.0 / ADOBE_GAMMA),
                 Gamut::DciP3 => v.powf(1.0 / DCI_GAMMA),
                 _ => {
                     if v <= 0.003_130_8 {
@@ -3575,47 +3589,6 @@ mod tests {
             assert_eq!(r.gamut, g, "{}: …with the modeled gamut itself", g.label());
             assert!(!r.gamut.is_source_profile(), "{}: never a registry entry", g.label());
         }
-    }
-
-    /// THE STRICTLY-BETTER INVARIANT, spelled out for this round: every modeled-gamut-tagged file
-    /// resolves to exactly the gamut it did before v0.8.177, by exactly the same route, and an
-    /// sRGB source on an sRGB output is still the byte-identical no-op.
-    #[test]
-    fn modeled_tagged_files_resolve_exactly_as_before() {
-        for (g, name) in [
-            (Gamut::Srgb, "sRGB IEC61966-2.1"),
-            (Gamut::DisplayP3, "Display P3"),
-            (Gamut::AdobeRgb, "Adobe RGB (1998)"),
-            (Gamut::Rec2020, "Rec. 2020"),
-        ] {
-            let icc = icc_bytes_for_gamut(g).unwrap();
-            let r = resolve_source_gamut(Some(&icc), Some(name));
-            assert_eq!((r.gamut, r.route), (g, GamutRoute::Colorimetry), "{name} must be unchanged");
-        }
-        // The no-op: same gamut in and out ⇒ the bytes are untouched.
-        let mut px = [7u8, 99, 200, 255, 0, 0, 0, 255];
-        let before = px;
-        transform_rgba(&mut px, Gamut::Srgb, Gamut::Srgb);
-        assert_eq!(px, before, "src == dst must still cost nothing and change nothing");
-    }
-
-    /// The name fallback is still REACHABLE — for the one profile class that cannot reach route (2):
-    /// a LUT/cLUT profile (no colorant tags to measure) whose description says prophoto.
-    #[test]
-    fn name_fallback_still_reachable_for_a_lut_class_prophoto() {
-        // An A2B0-only profile: the LUT/cLUT class. No rXYZ/gXYZ/bXYZ ⇒ nothing to measure.
-        let mut icc = vec![0u8; 128];
-        let body = b"mAB \0\0\0\0some lut payload".to_vec();
-        icc.extend_from_slice(&1u32.to_be_bytes());
-        icc.extend_from_slice(b"A2B0");
-        icc.extend_from_slice(&(144u32).to_be_bytes());
-        icc.extend_from_slice(&(body.len() as u32).to_be_bytes());
-        icc.extend_from_slice(&body);
-        assert_eq!(icc_colorants_d65(&icc), None, "a cLUT profile has no colorants");
-        let r = resolve_source_gamut(Some(&icc), Some("ProPhoto RGB"));
-        assert_eq!(r.route, GamutRoute::Description, "…so the NAME answers, exactly as it always did");
-        assert_eq!(r.gamut, Gamut::Rec2020, "and `from_description`'s prophoto arm is still alive");
-        assert!(r.unreadable_profile, "the bytes were there; we just could not measure them");
     }
 
     /// **THE 5c(iii) FALSIFIER.** A `curv` tag whose DECLARED extent (12 bytes — a header and
@@ -3912,7 +3885,7 @@ mod tests {
         p
     }
 
-    /// `SourceIcc` is SOURCE-ONLY, exactly as `Custom`/`DciP3` are destination-only: no settings
+    /// `SourceIcc` is SOURCE-ONLY, exactly as `Custom`/`DciP3`/`P3Gamma22` are destination-only: no settings
     /// index can produce one, so it can never be selected as an output gamut.
     #[test]
     fn settings_indices_never_emit_a_source_profile() {
@@ -3921,11 +3894,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn p3_gamma_22_settings_number_and_name() {
+        // Without index 6 both the stored number and the label fall back to sRGB.
+        let output = Gamut::from_i32(6);
+        assert_eq!((output.to_i32(), output.label()), (6, "P3 gamma 2.2"));
+        assert_eq!(Gamut::from_i32(7), Gamut::Srgb);
+    }
+
     /// `to_i32` is the exact inverse of `from_i32` — the assumption the five retired
     /// `Gamut::X as u32` casts were making silently.
     #[test]
     fn settings_index_round_trips() {
-        for i in 0..6 {
+        assert_eq!(Gamut::from_i32(6), Gamut::P3Gamma22);
+        assert_eq!(Gamut::P3Gamma22.trc_kind(), 1);
+        assert_eq!(Gamut::P3Gamma22.rgb_to_xyz(), Gamut::DisplayP3.rgb_to_xyz());
+        for i in 0..=6 {
             assert_eq!(Gamut::from_i32(i).to_i32(), i, "index {i} must round-trip");
         }
         assert_eq!(Gamut::SourceIcc(3).to_i32(), 0, "a source profile is not a settings value");

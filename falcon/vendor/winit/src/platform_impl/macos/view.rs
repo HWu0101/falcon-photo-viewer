@@ -160,15 +160,16 @@ declare_class!(
     }
 
     unsafe impl WinitView {
-        // A hosted toolbar handles its own buttons, background drag and double-click.
-        // Letting AppKit treat the same mouseDown as title-bar input also zooms/drags
-        // the main window, even when Slint consumed it for a button.
+        // Falcon's windows draw their own title bar (the main window's inside its full-size
+        // content, a hosted toolbar in another window's title bar) and handle its buttons,
+        // background drag and double-click themselves. AppKit's default answer for a view
+        // that is not opaque is yes, and then the same mouseDown is also title-bar input to
+        // AppKit: it drags the window, or zooms or minimises it on a double-click, even when
+        // Slint consumed the press for a button. So every view answers no.
         #[cfg(feature = "falcon-macos-hosted-view")]
         #[method(mouseDownCanMoveWindow)]
         fn mouse_down_can_move_window(&self) -> bool {
-            !self.ivars().hosted && unsafe {
-                objc2::msg_send![super(self), mouseDownCanMoveWindow]
-            }
+            false
         }
 
         #[method(isFlipped)]

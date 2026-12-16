@@ -1,10 +1,11 @@
 //! Per-run RAW export policy and progress. No rendering settings or image cache live here.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use crate::support::{write_export_manifest, ManifestOutcome, ManifestRec};
+use crate::support::{write_local_web_manifest, write_web_manifest, ManifestOutcome, ManifestRec};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum RawExportPolicy {
@@ -78,13 +79,18 @@ pub(crate) struct ExportStatus {
 /// Repeated failed writes cannot accumulate another full batch of duplicate records in memory.
 #[derive(Default)]
 struct PendingManifest {
-    outcomes: std::collections::BTreeMap<String, (ManifestOutcome, Option<ManifestRec>)>,
+    outcomes: BTreeMap<String, (ManifestOutcome, Option<ManifestRec>)>,
+    sources: BTreeMap<String, PathBuf>,
     dirty: bool,
+    library_access: Option<(PathBuf, bool)>,
 }
 
 impl PendingManifest {
     fn record(&mut self, name: String, outcome: ManifestOutcome, rec: Option<ManifestRec>) {
         self.dirty = true;
+        if outcome == ManifestOutcome::Failed {
+            self.sources.remove(&name);
+        }
         match outcome {
             ManifestOutcome::Ok | ManifestOutcome::Failed => {
                 self.outcomes.insert(name, (outcome, rec));
@@ -104,7 +110,11 @@ impl PendingManifest {
             .iter()
             .map(|(name, (outcome, rec))| (name.clone(), *outcome, *rec))
             .collect();
-        write_export_manifest(dir, &records)
+        if let Some((root, download)) = &self.library_access {
+            write_local_web_manifest(root, dir, &records, &self.sources, *download)
+        } else {
+            write_web_manifest(dir, &records, &self.sources)
+        }
     }
 }
 
@@ -121,14 +131,54 @@ impl CompletedWebExports {
     }
 
     pub(crate) fn record(&mut self, name: String, rec: Option<ManifestRec>) {
+        self.record_with_source(name, rec, None);
+    }
+
+    pub(crate) fn record_with_source(
+        &mut self,
+        name: String,
+        rec: Option<ManifestRec>,
+        source: Option<&Path>,
+    ) {
         if let Some(dir) = self.dir.as_ref() {
             if let Some(batch) = self.pending.get_mut(dir) {
+                // Keep ownership beside the successful rename, including on a shutdown flush.
+                if let Some(source) = source {
+                    batch.sources.insert(name.clone(), source.to_owned());
+                } else {
+                    batch.sources.remove(&name);
+                }
                 batch.record(name, ManifestOutcome::Ok, rec);
             }
         }
     }
 }
 
+/// The card's file line, plus Copy picks' files being copied right now (`ExportProgress::begin_file`), oldest first,
+/// each told apart by its turn number (folders copied at once can hold files of the same name).
+#[derive(Default)]
+struct CardLine {
+    line: ExportStatus,
+    in_hand: Vec<(u64, String)>,
+    /// The turn the line names, while that file is being copied.
+    shown: Option<u64>,
+    next_turn: u64,
+}
+
+/// One file of Copy picks being copied (`ExportProgress::begin_file`); its drop ends the file's turn.
+pub(crate) struct FileTurn<'a> {
+    progress: &'a ExportProgress,
+    turn: u64,
+}
+
+impl Drop for FileTurn<'_> {
+    fn drop(&mut self) {
+        self.progress.end_file(self.turn);
+    }
+}
+
+#[cfg(test)]
+type FileInHandHook = Box<dyn Fn(&str) + Send + Sync>;
 #[cfg(test)]
 type BeforePublishHook = Box<dyn FnOnce(&ExportProgress) + Send>;
 
@@ -137,40 +187,126 @@ type BeforePublishHook = Box<dyn FnOnce(&ExportProgress) + Send>;
 #[derive(Default)]
 pub(crate) struct ExportProgress {
     pub(crate) running: AtomicBool,
+    /// The run on the card is Copy picks (the photo view's `transfers::copy_picks`, the Library's
+    /// `library_files::FileActions::copy_picks`): the same card, fed by its counts, without Export's Cancel and phase
+    /// line (Copy picks has no stop and no phase). Each run's start sets it; `transfers::publish_export_progress` shows it.
+    pub(crate) copying: AtomicBool,
     pub(crate) cancel: AtomicBool,
     pub(crate) done: AtomicUsize,
     pub(crate) total: AtomicUsize,
-    status: Mutex<ExportStatus>,
+    status: Mutex<CardLine>,
     completed: Mutex<CompletedWebExports>,
     #[cfg(test)]
     pub(crate) before_publish: Mutex<Option<BeforePublishHook>>,
+    /// Every file name the card was given, in order, as `set_status` received it (tests only).
+    #[cfg(test)]
+    pub(crate) names_given: Mutex<Vec<String>>,
+    /// Called by the Library's Copy picks with each file's name once the card names it and before its copy is done
+    /// (tests only).
+    #[cfg(test)]
+    pub(crate) file_in_hand: std::sync::OnceLock<FileInHandHook>,
 }
 
 impl ExportProgress {
+    /// Copy picks starts, on the window thread before its worker: the card shows it at 0 of `total` photos (no file name,
+    /// no phase). Its worker names each file as it copies it (the photo view's `set_status`; the Library's `begin_file`,
+    /// no phase) and clears the name at the end, counts each photo done (`ExportItemDone`) and holds a `RunGuard`, which
+    /// ends the card as Export's ends. Export's own cancel flag and records are not touched.
+    pub(crate) fn begin_copy(&self, total: usize) {
+        self.done.store(0, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+        self.set_status("", "");
+        self.copying.store(true, Ordering::Relaxed);
+        self.running.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn record_name_given(&self, filename: &str) {
+        if !filename.is_empty() {
+            self.names_given.lock().unwrap_or_else(|e| e.into_inner()).push(filename.into());
+        }
+    }
+
+    fn lock_status(&self) -> MutexGuard<'_, CardLine> {
+        self.status.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn set_status(&self, filename: &str, phase: &'static str) {
-        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = ExportStatus {
+        #[cfg(test)]
+        self.record_name_given(filename);
+        let mut s = self.lock_status();
+        s.line = ExportStatus {
             filename: filename.into(),
             phase,
         };
+        s.shown = None;
+    }
+
+    /// The Library's Copy picks starts copying a file (several at once into each folder's own Picks): the line names it
+    /// until another file starts, as `set_status` does. When the file the line names ends while others are still being
+    /// copied, the line names the most recently started of those; when none is, the line keeps its name, as between
+    /// Export's files.
+    pub(crate) fn begin_file(&self, filename: &str) -> FileTurn<'_> {
+        #[cfg(test)]
+        self.record_name_given(filename);
+        let mut s = self.lock_status();
+        let turn = s.next_turn;
+        s.next_turn += 1;
+        s.in_hand.push((turn, filename.into()));
+        s.line = ExportStatus {
+            filename: filename.into(),
+            phase: "",
+        };
+        s.shown = Some(turn);
+        FileTurn {
+            progress: self,
+            turn,
+        }
+    }
+
+    fn end_file(&self, turn: u64) {
+        let mut s = self.lock_status();
+        if let Some(ix) = s.in_hand.iter().position(|(t, _)| *t == turn) {
+            s.in_hand.remove(ix);
+        }
+        if s.shown != Some(turn) {
+            return;
+        }
+        match s.in_hand.last() {
+            Some((next, name)) => {
+                let (next, name) = (*next, name.clone());
+                #[cfg(test)]
+                self.record_name_given(&name);
+                s.line.filename = name;
+                s.shown = Some(next);
+            }
+            None => s.shown = None,
+        }
     }
 
     pub(crate) fn status(&self) -> ExportStatus {
-        self.status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.lock_status().line.clone()
     }
 
-    pub(crate) fn begin_manifest(&self, dir: PathBuf) {
+    pub(crate) fn begin_manifest(&self, dir: PathBuf, library_access: Option<(&Path, bool)>) -> bool {
         let mut completed = self.lock_publication();
+        if library_access.is_some() && self.cancel.load(Ordering::Relaxed) {
+            return false;
+        }
         // Preserve failed writes from earlier runs, including runs in another folder.
-        completed.pending.entry(dir.clone()).or_default();
+        let batch = completed.pending.entry(dir.clone()).or_default();
+        batch.library_access = library_access.map(|(root, download)| (root.to_owned(), download));
         completed.dir = Some(dir);
         completed.closed = false;
+        true
     }
 
     pub(crate) fn lock_publication(&self) -> MutexGuard<'_, CompletedWebExports> {
         self.completed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn manifest_pending(&self, dir: &Path) -> bool {
+        self.lock_publication().pending.get(dir).is_some_and(|batch| batch.dirty)
     }
 
     #[cfg(test)]
@@ -184,15 +320,17 @@ impl ExportProgress {
     pub(crate) fn finish_manifest(
         &self,
         records: &[(String, ManifestOutcome, Option<ManifestRec>)],
-    ) {
+    ) -> bool {
         let mut completed = self.lock_publication();
+        let mut saved = true;
         if !completed.closed {
             if let Some(dir) = completed.dir.clone() {
                 if let Some(batch) = completed.pending.get_mut(&dir) {
                     for (name, outcome, rec) in records {
                         batch.record(name.clone(), *outcome, *rec);
                     }
-                    if batch.flush(&dir) {
+                    saved = batch.flush(&dir);
+                    if saved {
                         completed.pending.remove(&dir);
                     }
                 }
@@ -200,7 +338,10 @@ impl ExportProgress {
             // Closing publication and persisting records are separate facts. A transient sharing
             // or rename failure retains the pending outcomes for a later run or shutdown retry.
             completed.closed = true;
+        } else if let Some(dir) = &completed.dir {
+            saved = !completed.pending.contains_key(dir);
         }
+        saved
     }
 
     /// Called after the event loop has exited, on every exit route. The cancel flag plus the same

@@ -1,7 +1,7 @@
 //! v0.9.3 (P3, PLAN §66): the per-OS user-visible-string + glyph table — the cross-platform
 //! transition series' "platform seams" round. ONE place holds every OS-specific noun/verb/glyph
 //! so the macOS arm becomes a table swap, not a code sweep. STRINGS ONLY — the actual shell calls
-//! (reveal-in-explorer, recycle) are BEHAVIOR and stay cfg-seamed at their sites (main.rs / tick.rs).
+//! (reveal-in-explorer, recycle) are BEHAVIOR and stay cfg-seamed at their sites (for example `clipboard.rs` for reveal and `delete_bin.rs` for recycle).
 //!
 //! HARD CONSTRAINT (Windows trunk): every field's Windows value below is the pre-refactor literal
 //! VERBATIM. `windows_strings_unchanged` (see main.rs `#[cfg(test)] mod platform_pin`) pins each,
@@ -16,7 +16,6 @@
 /// Language packs (round 2): the fields that are words are marked with `tr_noop!` in both tables and
 /// translated with `i18n::tr` where they are shown; the values themselves stay the English literals
 /// (`windows_strings_unchanged`). Brand names, key chords and modifier glyphs are not marked.
-#[allow(dead_code)] // some fields are macOS-arm scaffolding, deliberately unread on the Windows trunk
                     // (they pin the future Mac wiring's Windows counterpart via windows_strings_unchanged).
 pub(crate) struct PlatformStrings {
     /// Reveal-in-file-manager menu verb. Windows: "Reveal in Explorer" / macOS: "Reveal in Finder".
@@ -51,6 +50,7 @@ pub(crate) struct PlatformStrings {
     /// copy chip from `copy_shortcut_display` directly, so this prefix is inert on the trunk.)
     pub(crate) mod_ctrl: &'static str,
     /// Delete-key chip label. "Del" / "⌦".
+    #[cfg_attr(not(all(windows, test)), expect(dead_code, reason = "no menu shows a Delete key yet; a Windows row pins its text"))]
     pub(crate) key_delete: &'static str,
     /// Copy-shortcut chip display. "Ctrl+C" / "⌘C".
     pub(crate) copy_shortcut_display: &'static str,
@@ -63,6 +63,12 @@ pub(crate) struct PlatformStrings {
     /// same class as `copy` and `deselect` above — Ctrl+A is spelled in the FocusScope ladder, not in
     /// ACTIONS, so `menu_shortcut` cannot supply it and it cannot go stale after a rebind.
     pub(crate) select_all_shortcut_display: &'static str,
+    /// The "Go to folder" key's words (the Folders panel's search field at rest and the folder menu's row; 30
+    /// November 2026). "Ctrl+G" / "⌘G". A FIXED chord spelled in the FocusScope ladder, as `copy` and `deselect`.
+    pub(crate) go_to_folder_shortcut_display: &'static str,
+    /// The Folders panel's key (the folder menu's row "Folders panel"; the Mac's File menu row "Folders Panel" shows
+    /// ⌘O itself). "Ctrl+O" / "⌘O". A FIXED chord spelled in the FocusScope ladder, as "Go to folder"'s.
+    pub(crate) folders_panel_shortcut_display: &'static str,
     /// v0.8.184 (D1): undo-shortcut chip display. "Ctrl+Z" / "⌘Z". Same class as `copy` and
     /// `deselect` above — a FIXED chord spelled in the FocusScope ladder rather than in ACTIONS, so
     /// `menu_shortcut` cannot supply it and it cannot go stale after a rebind.
@@ -86,17 +92,8 @@ pub(crate) struct PlatformStrings {
     /// keeps Falcon's portable conversion, which is what it has had since the rider landed.
     pub(crate) cmyk_route_visible: bool,
     /// v0.8.65 (C3/M9, the M12 pattern): the Output-colour-gamut card's main description — it names
-    /// the OS colour-management concept ("Windows Auto Colour Management" vs ColorSync in System
-    /// Settings → Displays), so it routes per-OS. Windows value = the pre-v0.8.65 Slint literal
-    /// VERBATIM (pinned by `windows_strings_unchanged`); the Slint Text now binds `gamut-copy`.
-    ///
-    /// v0.8.193 (D1) — THE ONE EDIT this string has ever taken, so the "VERBATIM" claim above is now
-    /// "verbatim except this clause": "turn OFF Windows Auto Color Management" → "turn OFF Windows
-    /// Auto Colour Management and HDR". Two reasons, both measured this round: HDR has the SAME
-    /// double-conversion effect as Auto Colour Management (§0.4) and the sentence named only one of
-    /// them, so a photographer in HDR followed advice that could not fix what he was seeing; and
-    /// "Color" was the file's one American spelling in a British-spelling app. COPY IS THE OWNER'S —
-    /// flagged in the round's close for his veto.
+    /// Windows compatibility option or ColorSync. Only eligible Windows displays
+    /// offer the shortcut to enable it. Pinned by windows_strings_unchanged.
     pub(crate) gamut_copy: &'static str,
     /// v0.8.119 (design-sweep O29): why the Settings PERFORMANCE "GPU JPEG decode (nvJPEG)" row is
     /// unavailable on this machine. Empty means "never say anything" — on macOS `accel_avail` is
@@ -120,11 +117,13 @@ pub(crate) const PLATFORM: PlatformStrings = PlatformStrings {
     copy_shortcut_display: "Ctrl+C",
     deselect_shortcut_display: "Ctrl+D",
     select_all_shortcut_display: "Ctrl+A",
+    go_to_folder_shortcut_display: "Ctrl+G",
+    folders_panel_shortcut_display: "Ctrl+O",
     undo_shortcut_display: "Ctrl+Z",
     redo_shortcut_display: "Ctrl+Y",
     file_assoc_visible: true,
     cmyk_route_visible: true,
-    gamut_copy: tr_noop!("Photos are converted to this gamut for display. Set it to match your monitor's gamut mode — and on a wide-gamut monitor turn OFF Windows Auto Colour Management and HDR. Interface colours follow this setting too, so the app matches colour-managed tools like Photoshop."),
+    gamut_copy: tr_noop!("Photos are converted to this gamut for display. Set it to match your monitor's gamut mode. On a wide-gamut monitor, either turn off Windows Auto Colour Management and HDR or enable “Use legacy display ICC color management” in Falcon.exe's Properties. The “Let Falcon manage its colour” button also enables this option when available. Restart Falcon after enabling it. Interface colours follow this setting too, so the app matches colour-managed tools like Photoshop."),
     accel_unavail_note: tr_noop!("No CUDA/nvJPEG GPU detected — decodes run on the CPU."),
 };
 
@@ -145,6 +144,8 @@ pub(crate) const PLATFORM: PlatformStrings = PlatformStrings {
     copy_shortcut_display: "⌘C",
     deselect_shortcut_display: "⌘D",
     select_all_shortcut_display: "⌘A",
+    go_to_folder_shortcut_display: "⌘G",
+    folders_panel_shortcut_display: "⌘O",
     undo_shortcut_display: "⌘Z",
     redo_shortcut_display: "⇧⌘Z",
     file_assoc_visible: true, // v0.9.16 (Round B): the Mac default-handler card is live
@@ -408,7 +409,7 @@ pub(crate) fn partial_for_good_toast_text(ok: usize, total: usize, failed: usize
 /// Recover failure (bin unreadable): "Couldn't recover NAME — the Recycle Bin is unavailable". Routes
 /// `trash_noun`. Windows-only since v0.9.18: the Mac recover renames the captured Trash URL directly and
 /// never lists the Trash, so it has no "unavailable" path (a missing entry routes `recover_missing_text`).
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg(windows)]
 pub(crate) fn recover_unavailable_text(name: &str) -> String {
     tr_format!("Couldn't recover {name} — the {bin} is unavailable", name = name, bin = bin_noun())
 }

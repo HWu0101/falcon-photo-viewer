@@ -23,12 +23,12 @@
 //! list, and the movement fades them in, but no one named them.
 //!
 //! How. Read at the landing, by photo (its index in the new list); judged once a tick after the strip's and
-//! the grid's steps have settled their place and scroll ([`BlueEdge::step`], `tick::step_blue_edge`), so a
+//! the grid's steps have settled their place and scroll ([`BlueEdge::step`], `delete_recover::step_blue_edge`), so a
 //! landing's first frame already reads where everything will stay. The tick writes the four sides to the
 //! window only when one changes, as photo indices or -1, and the slint mounts each edge only while it shows:
 //! nothing is drawn, mounted or judged when no edge is lit.
 
-use crate::tick::{GRID_CELL_H, GRID_PAD, GRID_ROW_PITCH};
+use crate::folder_grid::{GRID_CELL_H, GRID_PAD, GRID_ROW_PITCH};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

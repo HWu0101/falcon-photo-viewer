@@ -1,4 +1,4 @@
-//! Lower Windows priority for work Falcon does ahead of the user.
+//! Windows thread priorities: lower for work Falcon does ahead of the user, higher for the screen's threads.
 //!
 //! Round 3 step (a) of [the sharing plan](../../../docs/planning/gpu-memory-sharing.md) (owner go,
 //! 25 October 2026). The photos the user asked for (`support::ExplicitSet`: the photo on screen,
@@ -28,8 +28,13 @@
 //!   lane's supersession watch), so it stays put, lowers its own thread ([`Worker::enter`]) and
 //!   hands its CPU decode and colour conversion to its pool ([`Guard::on_low_pool`]).
 //!
-//! Windows only. Elsewhere the registry stays off and every job runs exactly as before. Never
-//! Windows' background-processing mode, never the whole process.
+//! - **The screen's threads** ([`raise_current_thread_for_screen`]): the window's own thread and the
+//!   upload thread run above normal on Windows, so the window's input, tick and drawing and the
+//!   photo's last step to the screen go ahead of every worker, requested work included.
+//!
+//! The registry is Windows only; elsewhere it stays off. The Library drive scheduler's separate
+//! quiet-read guard also sets macOS thread QoS. It shares this module's Windows setter and restores
+//! the worker after each job. Never Windows' background-processing mode, never the whole process.
 use crate::*;
 
 /// The levels a job moves its threads between. `Usual` is the thread's own level, read once when it
@@ -232,7 +237,7 @@ impl Registry {
         self.raise(&s, |job| explicit.holds(job.idx()));
     }
 
-    /// A tile showing this thumbnail came on screen while its job runs (`tick::feed_visible_thumb`,
+    /// A tile showing this thumbnail came on screen while its job runs (`folder_grid::feed_visible_thumb`,
     /// beside the queue's own promotion, which cannot reach a job that has left the queue). Raises
     /// that thumbnail job only: the photo's preview and full-resolution jobs stay with the
     /// published set. A job taken from the queue and not yet started is marked, and starts at
@@ -276,13 +281,9 @@ impl Registry {
 }
 
 impl Worker {
-    /// A thumbnail leaves its queue here: `look` sorts what has arrived and takes the next job
-    /// (`support::ThumbQueue::take_via`) under the lock the promotions take, and the job is held
-    /// for this worker until it starts. A tile's two promotions (`tick::feed_visible_thumb`: the
-    /// queue's, then this registry's) therefore cannot both miss it. Before this point the queue's
-    /// is sorted in, and the job leaves the queue on screen; after it, the registry's finds the job
-    /// held or running (the re-checks, R6 and R7). One held job per worker, so nothing outlives the
-    /// job it was for.
+    /// A fixed-pool worker removes a thumbnail under the registry lock. Its identity stays
+    /// registered from this handover until the job starts. The queue receiver also forwards a
+    /// promotion to the registry if it arrives after the worker took the job.
     pub(crate) fn hand_over(&self, look: impl FnOnce() -> Option<support::ThumbReq>) -> Option<support::ThumbReq> {
         let Some(id) = self.id else { return look() };
         let mut s = self.reg.lock();
@@ -397,7 +398,7 @@ fn os_set(t: ThreadRef, level: Level) {
             Level::Normal => THREAD_PRIORITY_NORMAL,
             Level::Usual => THREAD_PRIORITY(t.usual),
         };
-        // SAFETY: `raw` is a live handle the thread opened on itself. The registry sets a worker's
+        // SAFETY: `raw` is a live handle the thread opened on itself. The registry or quiet-read guard sets a worker's
         // threads only while its job runs (the worker, and so its pool, is alive then) and a pool
         // thread as it starts.
         unsafe {
@@ -411,10 +412,70 @@ fn os_set(t: ThreadRef, level: Level) {
 /// A worker's pool threads start below normal, so that is their usual level.
 pub(crate) fn lower_current_thread() {
     #[cfg(windows)]
+    let _ = set_current_thread(windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL);
+}
+
+/// The screen's two threads, each once as it starts: the window's own thread (input, the tick and the drawing) and
+/// the upload thread (it brings decoded pictures to the graphics card; `thread` names which). Above normal on Windows:
+/// a CPU-heavy full-size decode can occupy the processor, and Windows then gives these two threads, whenever they can
+/// run, preference over the normal-priority decoders, so a key press, the next frame and the photo's last step to the
+/// screen go first. Priority does not remove a wait for the graphics card, a lock or a queue. The window's thread waits
+/// for an event or the tick's timer; the upload thread waits for jobs (it also stages the Library's and the nearby
+/// photos' pictures) and wakes for its upkeep every 250 ms with an empty queue. Threads the screen's threads start begin
+/// at normal, as every new Windows thread does, so no worker inherits it. One diagnostic line after the raise says
+/// whether it took and the priority the thread now has (written only while Diagnostic logging is on). Elsewhere nothing
+/// changes and nothing is said: on the Mac the system gives the app's main thread its interactive class.
+pub(crate) fn raise_current_thread_for_screen(thread: &str) {
+    #[cfg(windows)]
+    {
+        let raised = set_current_thread(windows::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL);
+        // SAFETY: a plain query of the calling thread.
+        let now = unsafe {
+            use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+            GetThreadPriority(GetCurrentThread())
+        };
+        let line = raise_line(thread, raised, now);
+        crate::support::log_event(&line);
+        #[cfg(test)]
+        RAISE_LINES.with(|lines| lines.borrow_mut().push(line));
+    }
+    #[cfg(not(windows))]
+    let _ = thread;
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The lines [`raise_current_thread_for_screen`] said on this thread, for the rows.
+    pub(crate) static RAISE_LINES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The line after a screen thread's raise ([`raise_current_thread_for_screen`]): the thread, whether the raise took
+/// (`Err`: the system's error) and the priority it has now (Windows' thread priority number, with its name). Only the
+/// Windows raise and the rows use it.
+#[cfg(any(windows, test))]
+pub(crate) fn raise_line(thread: &str, raised: Result<(), String>, now: i32) -> String {
+    let name = match now {
+        -15 => "idle",
+        -2 => "lowest",
+        -1 => "below normal",
+        0 => "normal",
+        1 => "above normal",
+        2 => "highest",
+        15 => "time critical",
+        _ => "other",
+    };
+    match raised {
+        Ok(()) => format!("screen priority: the {thread} thread raised; its priority is now {now} ({name})"),
+        Err(e) => format!("screen priority: the {thread} thread's raise failed ({e}); its priority is {now} ({name})"),
+    }
+}
+
+#[cfg(windows)]
+fn set_current_thread(p: windows::Win32::System::Threading::THREAD_PRIORITY) -> Result<(), String> {
     // SAFETY: the pseudo-handle names the calling thread.
     unsafe {
-        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        SetThreadPriority(GetCurrentThread(), p).map_err(|e| e.to_string())
     }
 }
 
@@ -424,10 +485,203 @@ pub(crate) fn enabled_from_env(value: Option<&str>) -> bool {
     cfg!(windows) && value.map(str::trim) != Some("0")
 }
 
+/// Quiet reads yield CPU time to interactive work. Windows restores the captured worker level.
+/// macOS restores an explicit captured QoS, or Default when the worker had no explicit class.
+pub(crate) struct QuietPriority {
+    #[cfg(windows)]
+    old: Option<ThreadRef>,
+    #[cfg(target_os = "macos")]
+    old: Option<(libc::qos_class_t, i32)>,
+}
+impl QuietPriority {
+    pub(crate) fn enter(quiet: bool) -> Self {
+        #[cfg(windows)] {
+            let old = quiet.then(|| {
+                let mut thread = ThreadRef::current();
+                // SAFETY: capture this worker's level before its quiet job, then use the one setter.
+                thread.usual = unsafe {
+                    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+                    GetThreadPriority(GetCurrentThread())
+                };
+                os_set(thread, Level::Low);
+                thread
+            });
+            Self { old }
+        }
+        #[cfg(target_os = "macos")] {
+            let old = quiet.then(|| unsafe {
+                let mut relative = 0;
+                let mut class = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+                // SAFETY: both output pointers are live; read and change only this worker.
+                if libc::pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut relative) != 0 {
+                    return None;
+                }
+                let restore = restorable_qos((class, relative),
+                    matches!(class, libc::qos_class_t::QOS_CLASS_UNSPECIFIED), libc::qos_class_t::QOS_CLASS_DEFAULT);
+                (libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) == 0)
+                    .then_some(restore)
+            }).flatten();
+            Self { old }
+        }
+        #[cfg(not(any(windows, target_os = "macos")))] { let _ = quiet; Self {} }
+    }
+}
+impl Drop for QuietPriority {
+    fn drop(&mut self) {
+        #[cfg(windows)] if let Some(old) = self.old {
+            os_set(old, Level::Usual);
+        }
+        #[cfg(target_os = "macos")] if let Some((class, relative)) = self.old {
+            // SAFETY: captured explicit QoS, or the valid Default baseline for an unspecified worker.
+            unsafe { libc::pthread_set_qos_class_self_np(class, relative); }
+        }
+    }
+}
+
+// Apple's getter can return Unspecified, but its setter rejects that class. These owned workers
+// use Default when they had no explicit QoS. Explicit classes retain their relative priority.
+#[cfg(any(test, target_os = "macos"))]
+fn restorable_qos<C>(old: (C, i32), unspecified: bool, default: C) -> (C, i32) {
+    if unspecified { (default, 0) } else { old }
+}
+
+/// A separate pool for a single stopped-photo decode. A zoom on that photo raises every
+/// helper, including any thread the JPEG decoder or colour transform uses through Rayon.
+pub(crate) struct ZoomPool {
+    pool: rayon::ThreadPool,
+    helpers: Mutex<Vec<ZoomThread>>,
+}
+
+impl ZoomPool {
+    pub(crate) fn new(threads: usize) -> Option<Self> {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads.clamp(1, 4))
+            .thread_name(|i| format!("falcon-zoom-prep-{i}"))
+            .build().ok()?;
+        let helpers = pool.broadcast(|_| ZoomThread::lower_current())
+            .into_iter().collect::<Option<Vec<_>>>()?;
+        Some(Self { pool, helpers: Mutex::new(helpers) })
+    }
+
+    pub(crate) fn run<R: Send>(&self, work: impl FnOnce() -> R + Send) -> R { self.pool.install(work) }
+    #[cfg(all(windows, test))]
+    pub(crate) fn helper_priorities(&self) -> Vec<i32> {
+        self.pool.broadcast(|_| unsafe {
+            use windows::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+            GetThreadPriority(GetCurrentThread())
+        })
+    }
+    pub(crate) fn promote(&self) { self.set_requested(true); }
+    pub(crate) fn reset(&self) { self.set_requested(false); }
+
+    fn set_requested(&self, requested: bool) {
+        for helper in self.helpers.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+            helper.set_requested(requested);
+        }
+    }
+}
+
+impl Drop for ZoomPool {
+    fn drop(&mut self) { self.reset(); }
+}
+
+#[cfg(windows)]
+struct ZoomThread(ThreadRef);
+#[cfg(windows)]
+impl ZoomThread {
+    fn lower_current() -> Option<Self> {
+        let me = ThreadRef::current();
+        if me.raw == 0 { return None; }
+        set_current_thread(windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL).ok()?;
+        Some(Self(me))
+    }
+    fn set_requested(&mut self, requested: bool) {
+        os_set(self.0, if requested { Level::Normal } else { Level::Low });
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct ZoomThread {
+    pthread: usize,
+    boost: Option<usize>,
+}
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn pthread_override_qos_class_start_np(thread: libc::pthread_t, class: libc::qos_class_t,
+        relative: std::ffi::c_int) -> *mut std::ffi::c_void;
+    fn pthread_override_qos_class_end_np(token: *mut std::ffi::c_void) -> std::ffi::c_int;
+}
+#[cfg(target_os = "macos")]
+impl ZoomThread {
+    fn lower_current() -> Option<Self> {
+        // SAFETY: the caller is a private pool thread and remains alive until the pool drops.
+        unsafe {
+            (libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) == 0)
+                .then(|| Self { pthread: libc::pthread_self() as usize, boost: None })
+        }
+    }
+    fn set_requested(&mut self, requested: bool) {
+        // SAFETY: each override belongs to one live helper and is ended once under the mutex.
+        unsafe {
+            if requested && self.boost.is_none() {
+                let token = pthread_override_qos_class_start_np(self.pthread as libc::pthread_t,
+                    libc::qos_class_t::QOS_CLASS_DEFAULT, 0);
+                self.boost = (!token.is_null()).then_some(token as usize);
+            } else if let (false, Some(token)) = (requested, self.boost) {
+                self.boost = None;
+                pthread_override_qos_class_end_np(token as *mut std::ffi::c_void);
+            }
+        }
+    }
+}
+#[cfg(not(any(windows, target_os = "macos")))]
+struct ZoomThread;
+#[cfg(not(any(windows, target_os = "macos")))]
+impl ZoomThread {
+    fn lower_current() -> Option<Self> { None }
+    fn set_requested(&mut self, _: bool) {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    /// Falsifier: return `old` for Unspecified; Apple's setter cannot restore that value.
+    #[test]
+    fn quiet_qos_restore_uses_a_settable_baseline() {
+        assert_eq!(restorable_qos((0, -3), true, 21), (21, 0));
+        assert_eq!(restorable_qos((25, -3), false, 21), (25, -3));
+        assert_eq!(restorable_qos((17, 0), false, 21), (17, 0));
+    }
+
+    /// Exercises the real guard on an owned worker. Fails if enter stops using restorable_qos
+    /// or Drop omits restoration. Compiled on Windows; execution needs a native Mac.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quiet_qos_restores_the_native_worker_after_each_job() {
+        std::thread::spawn(|| {
+            use libc::qos_class_t::{QOS_CLASS_DEFAULT, QOS_CLASS_UNSPECIFIED, QOS_CLASS_UTILITY};
+            let read = || unsafe {
+                let mut class = QOS_CLASS_UNSPECIFIED;
+                let mut relative = 0;
+                assert_eq!(libc::pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut relative), 0);
+                (class as u32, relative)
+            };
+            let before = read();
+            drop(QuietPriority::enter(false));
+            assert_eq!(read(), before);
+            let guard = QuietPriority::enter(true);
+            assert!(guard.old.is_some());
+            assert_eq!(read(), (QOS_CLASS_UTILITY as u32, 0));
+            drop(guard);
+            assert_eq!(read(), restorable_qos(before, before.0 == QOS_CLASS_UNSPECIFIED as u32, QOS_CLASS_DEFAULT as u32));
+            // Explicit relative priorities must survive another quiet job too.
+            assert_eq!(unsafe { libc::pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, -2) }, 0);
+            drop(QuietPriority::enter(true));
+            assert_eq!(read(), (QOS_CLASS_DEFAULT as u32, -2));
+        }).join().unwrap();
+    }
 
     thread_local! {
         static LOG: RefCell<Vec<(u64, Level)>> = const { RefCell::new(Vec::new()) };
@@ -601,7 +855,7 @@ mod tests {
             })
             .unwrap();
         assert!(!job.explicit);
-        // The tile comes on screen now, once: `tick::feed_visible_thumb`'s two promotions.
+        // The tile comes on screen now, once: `folder_grid::feed_visible_thumb`'s two promotions.
         tx.send(support::ThumbReq::promote(31, 7, 0)).unwrap();
         r.promote_thumb(31, 7, 0);
         // Many other thumbnails come and go before the held job starts, each promoted while pending.

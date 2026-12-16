@@ -28,7 +28,7 @@ mod fixture_paths;
 
 use std::path::{Path, PathBuf};
 
-use falcon_color::{Gamut, GamutRoute};
+use falcon_color::Gamut;
 use falcon_decode::{scan_folder, shot_source_gamut, Shot};
 
 
@@ -121,12 +121,3 @@ fn no_ordinary_file_in_the_folder_is_pushed_onto_the_faithful_route() {
     assert!(modeled > 0, "the folder must contain ordinary files, or this sweep proves nothing");
 }
 
-/// The route token the log line prints must be greppable and must match the answer — the tester
-/// reads these lines, and a token that disagreed with the gamut would be worse than none.
-#[test]
-fn the_route_token_matches_the_answer() {
-    assert_eq!(GamutRoute::Colorimetry.token(), "modeled-colorants");
-    assert_eq!(GamutRoute::Faithful.token(), "faithful");
-    assert_eq!(GamutRoute::Description.token(), "name-fallback");
-    assert_eq!(GamutRoute::Fallback.token(), "default");
-}

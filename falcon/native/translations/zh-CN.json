@@ -1,4 +1,17 @@
 {
+  "Couldn't change the Windows setting for Falcon.": "无法更改 Falcon 的 Windows 设置。",
+  "Let Falcon manage its colour": "让 Falcon 自行管理色彩",
+  "Library scroll bar at the window's edge": "图库滚动条贴在窗口边缘",
+  "Use Windows' profile": "使用 Windows 的配置文件",
+  "Try this if colours look wrong with the monitor's own profile.": "如果使用显示器自身的配置文件时色彩看起来不对，可以试试此选项。",
+  "Falcon couldn't find a profile for {display}, so it chose Windows' profile.": "Falcon 未找到 {display} 自身的配置文件，已选用 Windows 的配置文件。",
+  "Falcon now manages its own colour on {display}.": "Falcon 现在会自行管理在 {display} 上的色彩。",
+  "You can run Auto-detect to choose a monitor profile.": "你可以运行自动检测来选择显示器配置文件。",
+  "Photos are converted to this gamut for display. Set it to match your monitor's gamut mode. On a wide-gamut monitor, either turn off Windows Auto Colour Management and HDR or enable “Use legacy display ICC color management” in Falcon.exe's Properties. The “Let Falcon manage its colour” button also enables this option when available. Restart Falcon after enabling it. Interface colours follow this setting too, so the app matches colour-managed tools like Photoshop.": "显示时会将照片转换至此色域，请与显示器色域模式匹配。使用广色域显示器时，可以关闭 Windows 自动色彩管理和 HDR，也可以在 Falcon.exe 的属性中勾选“使用旧版显示器 ICC 颜色管理”。如果此处有“让 Falcon 自行管理色彩”按钮，也可以点击它来启用该选项。启用后请重启 Falcon。界面颜色也跟随此设置，以匹配 Photoshop 等支持色彩管理的软件。",
+  "Restart Falcon to let it manage its own colour.": "重启 Falcon，让它自行管理色彩。",
+  "Step through panel photos": "逐张浏览面板中的照片",
+  "{count} paths copied": "已复制 {count} 个路径",
+  "{list} {place} / {count}": "{list} {place} / {count}",
   "Recovered": "已恢复",
   "Sent to the {bin} — {photo}": "已移到{bin} — {photo}",
   "Sent {n} photo to the {bin}": {
@@ -71,6 +84,9 @@
   " · {n} failed": {
     "other": " · {n} 个失败"
   },
+  " · {n} file in a format this Mac can't open": {
+    "other": " · {n} 个文件的格式无法在此 Mac 上打开"
+  },
   " · {n} file in a format this PC can't open": {
     "other": " · {n} 个文件的格式无法在此电脑上打开"
   },
@@ -95,6 +111,9 @@
   " · {n} unsupported skipped": {
     "other": " · 已跳过 {n} 个不支持的文件"
   },
+  " · {n} {format} file this Mac can't open": {
+    "other": " · 此 Mac 无法打开 {n} 个 {format} 文件"
+  },
   " · {n} {format} file this PC can't open": {
     "other": " · 此电脑无法打开 {n} 个 {format} 文件"
   },
@@ -102,16 +121,18 @@
     "other": " · 此电脑无法打开 {n} 个 {format} 文件，可在 Mac 或手机上打开"
   },
   "(simulated)": "（模拟）",
+  "(this folder)": "（此文件夹）",
   "./Rejected is already empty.": "./Rejected 已为空。",
-  "1 · THE KEYS": "1 · 按键",
+  "1. THE KEYS": "1. 按键",
   "10 s": "10 秒",
   "1:1 needs this photo's true size — this RAW has no finished file to measure, so only its embedded preview is on screen.": "1:1 需要照片的真实尺寸 — 此 RAW 没有可测量的成品图像，因此仅显示内嵌预览。",
   "1:1 needs this photo's true size, which isn't known yet.": "1:1 需要照片的真实尺寸，目前尚未读取。",
-  "2 · THE FEEL": "2 · 体验",
-  "3 · THE COLOUR": "3 · 色彩",
+  "2. THE FEEL": "2. 体验",
+  "3. THE COLOUR": "3. 色彩",
   "30 s": "30 秒",
   "A frame upload crashed and was skipped — the photo reloads automatically.": "画面上传失败，已跳过 — 照片会自动重新加载。",
   "A launch default for folders you have not arranged; a folder you have already read in Simple or Full keeps its own. The panel's own header buttons change the view you are in now — only this row changes the default.": "作为尚未调整过的文件夹的启动默认值；已使用简洁或完整视图的文件夹保留原选择。面板标题栏按钮仅调整当前视图，此处用于更改默认值。",
+  "A launch default for folders you have not arranged; a folder you have already read in Simple or Full keeps its own. In the Simple view the pill in the photo's bottom-right corner stands in for the panel. The pill's three dots and the panel's header buttons change the view you are in now — only this row changes the default.": "作为尚未调整过的文件夹的启动默认值；已使用简洁或完整视图的文件夹保留原选择。简洁视图下，照片右下角的胶囊代替面板。胶囊上的“…”按钮和面板标题栏按钮仅切换当前视图，只有此项会更改默认值。",
   "A preset name can't contain {characters} -- it becomes part of the filename": "预设名称不能包含 {characters}，因为它会成为文件名的一部分",
   "A preset name can't end in a dot -- it isn't allowed in portable file names": "预设名称不能以句点结尾 — 跨平台文件名不允许这样命名",
   "AWB {kelvin}K": "自动白平衡 {kelvin}K",
@@ -119,9 +140,10 @@
   "Add to Open With": "添加至打开方式",
   "Adds Falcon to Windows' “Open with” menu for these formats. Windows doesn't let apps set themselves as default — after adding, pick Falcon once in the “Open with” dialog.": "将 Falcon 加入这些格式的 Windows“打开方式”菜单。Windows 不允许应用自行设为默认；添加后请在“打开方式”对话框中选择 Falcon。",
   "Advanced": "高级",
-  "Advanced · {0} changed": "高级 · 已更改 {0} 项",
+  "Advanced ({0} changed)": "高级（已更改 {0} 项）",
   "After a short rest": "稍作停留后",
   "After that, each panel's own controls move it on its own.": "此后可通过各面板的控件分别调整。",
+  "After that, the pill's three dots open the info panel, and the panel's own buttons shrink it back to the pill.": "之后可通过胶囊上的“…”按钮展开信息面板，并通过面板上的按钮将其收起为胶囊。",
   "Ahead": "向前",
   "All files": "所有文件",
   "All photos": "所有照片",
@@ -161,16 +183,19 @@
   "Benchmarking…": "正在测试…",
   "Both floating panels start hidden when you open a folder or photo, and stay hidden until you bring them back.": "打开文件夹或照片时，两个浮动面板默认隐藏，直到你手动显示。",
   "Both floating panels start open — image/RAW & zoom over the photo's bottom-left corner, shot info & EXIF bottom-right.": "两个浮动面板默认展开：图像/RAW 与缩放位于照片左下角，拍摄信息与 EXIF 位于右下角。",
+  "Both start open — the image/RAW & zoom pill in the photo's bottom-left corner, and the info panel in the bottom-right (in the Simple view, its pill).": "两者默认展开：“图像/RAW 与缩放”胶囊位于照片左下角，信息面板位于右下角（简洁视图下显示为胶囊）。",
   "Both floating panels start parked as small buttons in the photo's bottom corners — a magnifier bottom-left for image/RAW & zoom, an \"i\" bottom-right for shot info & EXIF. Click either to open that panel.": "两个浮动面板默认收起为照片底部的小按钮：左下角的放大镜对应图像/RAW 与缩放，右下角的“i”对应拍摄信息与 EXIF。点击按钮可展开相应面板。",
+  "The info panel starts as a pill in the photo's bottom-right corner, with flag, reject and stars. Hover over it, or pin it, to see the file name and exposure values; click its three dots to open the panel. The image/RAW & zoom pill stays in the bottom-left corner.": "信息面板默认收起为照片右下角的胶囊，包含标记、弃选和星级。将指针悬停其上或将其固定，可查看文件名与曝光参数；点击上面的“…”按钮可展开面板。“图像/RAW 与缩放”胶囊仍显示在左下角。",
   "Both halves are pinned — the wheel zooms": "两侧均已固定 — 滚轮用于缩放",
   "Both halves are pinned — unpin one to move it.": "两侧均已固定，请先取消固定一侧再切换。",
   "Browse": "浏览",
-  "Browse at maximum speed · Faster preview {res} px": "以最快速度浏览 · 更快预览 {res} px",
-  "Browse at maximum speed · Sharper preview {res} px": "以最快速度浏览 · 更清晰预览 {res} px",
-  "Browse at {fps} photos/s · Faster preview {res} px": "以每秒 {fps} 张浏览 · 更快预览 {res} px",
-  "Browse at {fps} photos/s · Sharper preview {res} px": "以每秒 {fps} 张浏览 · 更清晰预览 {res} px",
+  "Browse at maximum speed, faster preview {res} px": "以最快速度浏览，更快预览 {res} px",
+  "Browse at maximum speed, sharper preview {res} px": "以最快速度浏览，更清晰预览 {res} px",
+  "Browse at {fps} photos/s, faster preview {res} px": "以每秒 {fps} 张浏览，更快预览 {res} px",
+  "Browse at {fps} photos/s, sharper preview {res} px": "以每秒 {fps} 张浏览，更清晰预览 {res} px",
   "Browse speed": "浏览速度",
   "Browse-priority detail scheduling": "优先浏览的细节调度",
+  "Browses on the small preview your camera stored in each JPEG. Faster, but softer in a large window. The photo sharpens when you stop.": "浏览时使用相机存在每张 JPEG 里的小预览图。更快，但在大窗口里会偏软；停下后照片会变清晰。",
   "Browsing speed": "浏览速度",
   "Browsing waits until the next photo has something to show — a thumbnail or a preview — instead of landing on an empty frame. Applies to the wheel and the arrow keys, in single view and in compare.": "等待下一张照片具备缩略图或预览后再切换，避免显示空白画面。适用于滚轮和方向键，以及单图和对比模式。",
   "Busy with another file operation — delete cancelled": "正在执行其他文件操作 — 已取消删除",
@@ -180,7 +205,8 @@
   "COLOUR": "色彩",
   "CONTROLS": "操作",
   "COPY SHORTCUT": "复制快捷键",
-  "Cache · behind {behind_cached}/{behind_avail} · ahead {ahead_cached}/{ahead_avail}": "缓存 · 后方 {behind_cached}/{behind_avail} · 前方 {ahead_cached}/{ahead_avail}",
+  "Cache: above {above_cached}/{above_avail}, below {below_cached}/{below_avail}": "缓存：上方 {above_cached}/{above_avail}，下方 {below_cached}/{below_avail}",
+  "Cache: behind {behind_cached}/{behind_avail}, ahead {ahead_cached}/{ahead_avail}": "缓存：后方 {behind_cached}/{behind_avail}，前方 {ahead_cached}/{ahead_avail}",
   "Camera": "相机",
   "Camera preview": "相机预览",
   "Cancel": "取消",
@@ -193,6 +219,7 @@
   "Choose a monitor / display colour profile": "选择显示器色彩配置文件",
   "Choose a watermark PNG (transparent)": "选择水印 PNG（透明）",
   "Choosing one of these applies it to both panels right away and saves it as your default.": "选择后立即应用于两个面板，并保存为默认设置。",
+  "Choosing one of these applies it right away and saves it as your default.": "选择后立即生效，并保存为默认设置。",
   "Clear": "清除",
   "Clear Rating": "清除评分",
   "Clear Rating on {n} Photo": {
@@ -246,7 +273,7 @@
   "Compare — send to B (right)": "对比 — 发送至 B（右侧）",
   "Compare: pin active half": "对比：固定当前侧",
   "Compare: swap active half": "对比：交换当前侧",
-  "Compare: swap · pin": "对比：交换 · 固定",
+  "Compare: swap, pin": "对比：交换、固定",
   "Continuous browsing speed": "连续浏览速度",
   "Converting {source} → {output} for display (your chosen output gamut). Make sure it matches your monitor's mode.": "显示时将 {source} 转换为 {output}（你选择的输出色域）。请确认它与显示器模式一致。",
   "Copied {n} RAW(s) → ./Picks": {
@@ -315,6 +342,21 @@
     "other": "将 {n} 张所选照片复制到 Picks 子文件夹，包含 RAW 和图像。跳过已存在的文件。"
   },
   "Copying picks…": "正在复制已选照片…",
+  "Copying {n} displayed photo": {
+    "other": "正在复制当前显示的 {n} 张照片"
+  },
+  "Copying {n} pick": {
+    "other": "正在复制 {n} 张已选照片"
+  },
+  "Copying {n} rated photo": {
+    "other": "正在复制 {n} 张已评分照片"
+  },
+  "Copying {n} reject": {
+    "other": "正在复制 {n} 张已弃照片"
+  },
+  "Copying {n} selected photo": {
+    "other": "正在复制 {n} 张所选照片"
+  },
   "Corner controls stay visible": "保持角落控件可见",
   "Couldn't check this GIF, so it wasn't rotated — an animated GIF can't be turned yet": "无法检查此 GIF，已跳过旋转。目前不支持旋转 GIF 动图",
   "Couldn't check this GIF, so it wasn't rotated — an animated GIF can't be turned yet — {name}": "无法检查此 GIF，已跳过旋转。目前不支持旋转 GIF 动图 — {name}",
@@ -322,6 +364,7 @@
   "Couldn't copy the path": "无法复制路径",
   "Couldn't copy — the clipboard may be in use by another app": "无法复制，剪贴板可能正被其他应用占用",
   "Couldn't decode this HEIC — the file may be corrupt or an unsupported variant": "无法解码此 HEIC — 文件可能已损坏或属于不支持的变体",
+  "This photo needs more memory than is free right now": "当前可用内存不足，无法打开这张照片",
   "Couldn't decode this file — it may be corrupt or unreadable": "无法解码此文件，它可能已损坏或无法读取",
   "Couldn't decode — the HEVC/HEIF Image Extension may not be installed": "无法解码 — 可能尚未安装 HEVC/HEIF 图像扩展",
   "Couldn't delete {n} photo, another program may have it open. It's still in the folder.": {
@@ -355,7 +398,7 @@
   "Date created": "创建日期",
   "Date modified": "修改日期",
   "Date taken": "拍摄日期",
-  "Decode pool: 18 workers (restart)": "解码线程池：18 个工作线程（需重启）",
+  "Decode pool: cores − 2 workers (restart)": "解码线程池：核心数 − 2 个工作线程（需重启）",
   "Default (system UI)": "默认（系统界面字体）",
   "Default: system default": "默认：系统默认应用",
   "Default: {app}": "默认：{app}",
@@ -428,7 +471,7 @@
   "Displayed": "当前显示",
   "Distinct RAW-format icons": "区分 RAW 格式的图标",
   "Done": "完成",
-  "Drag to position · scroll to resize": "拖动定位 · 滚动调整大小",
+  "Drag to position, scroll to resize": "拖动定位，滚动调整大小",
   "Eco": "节能",
   "Eco is using Faster preview right now — your setting is kept.": "节能模式当前使用更快预览 — 已保留你的设置。",
   "Eco on battery is turned off for this session by FALCON_EFFICIENCY=0.": "本次运行由 FALCON_EFFICIENCY=0 关闭了“使用电池时切换到节能模式”。",
@@ -503,6 +546,7 @@
   "Falcon couldn't read That display's connection — try Load profile… instead": "Falcon 无法读取该显示器的连接信息，请尝试“载入配置文件…”",
   "Falcon couldn't read this folder because access was denied. Check the folder's permissions and System Settings → Privacy & Security → Files and Folders, then try again.": "Falcon 因访问被拒绝而无法读取此文件夹。请检查文件夹权限以及“系统设置 → 隐私与安全性 → 文件与文件夹”，然后重试。",
   "Falcon couldn't read {name}'s connection — try Load profile… instead": "无法读取 {name} 的连接 — 请改用“载入配置文件…”",
+  "Falcon didn't export these folders — nothing to compare against": "Falcon 尚未导出过这些文件夹 — 没有可供比较的记录",
   "Falcon didn't export this folder — nothing to compare against": "Falcon 尚未导出过此文件夹 — 没有可供比较的记录",
   "Falcon is compatible with JPEG, PNG, TIFF, HEIC/HEIF, WebP, GIF, BMP, JPEG XL and camera RAW.": "Falcon 支持 JPEG、PNG、TIFF、HEIC/HEIF、WebP、GIF、BMP、JPEG XL 及相机 RAW。",
   "Falcon is in Finder's “Open With” menu for all supported formats. Make it the default app per format below — Reset restores the previous default. (Takes effect when running the installed Falcon.app.)": "Falcon 已列于 访达 对所有支持格式的“打开方式”菜单中。可在下方按格式设为默认应用；重置会恢复原默认应用。（使用已安装的 Falcon.app 时生效。）",
@@ -511,9 +555,9 @@
   "Falcon v{0}": "Falcon v{0}",
   "Falcon — graphics device lost": "Falcon — 图形设备连接已丢失",
   "Fast View": "快速预览",
-  "Faster preview": "更快预览",
-  "Faster preview {sub_res}: {sub_fps} · Sharper preview {super_res}: {super_fps} · Full {full_res}: {full_fps} fps (browse-sustained)": "更快预览 {sub_res}：{sub_fps} · 更清晰预览 {super_res}：{super_fps} · 原分辨率 {full_res}：{full_fps} fps（持续浏览）",
-  "Faster preview {sub_res}: {sub_fps} · Sharper preview {super_res}: {super_fps} · Full {full_res}: {full_fps} fps (browse-sustained; decode {sub_decode}/{super_decode}, upload {sub_upload}/{super_upload})": "更快预览 {sub_res}：{sub_fps} · 更清晰预览 {super_res}：{super_fps} · 原分辨率 {full_res}：{full_fps} fps（持续浏览；解码 {sub_decode}/{super_decode}，上传 {sub_upload}/{super_upload}）",
+  "Faster": "更快预览",
+  "Faster preview {sub_res}: {sub_fps}, Sharper preview {super_res}: {super_fps}, Full {full_res}: {full_fps} fps (browse-sustained)": "更快预览 {sub_res}：{sub_fps}，更清晰预览 {super_res}：{super_fps}，原分辨率 {full_res}：{full_fps} fps（持续浏览）",
+  "Faster preview {sub_res}: {sub_fps}, Sharper preview {super_res}: {super_fps}, Full {full_res}: {full_fps} fps (browse-sustained; decode {sub_decode}/{super_decode}, upload {sub_upload}/{super_upload})": "更快预览 {sub_res}：{sub_fps}，更清晰预览 {super_res}：{super_fps}，原分辨率 {full_res}：{full_fps} fps（持续浏览；解码 {sub_decode}/{super_decode}，上传 {sub_upload}/{super_upload}）",
   "File": "文件",
   "File associations": "文件关联",
   "Filename copied — {name}": "已复制文件名 — {name}",
@@ -546,7 +590,7 @@
   "Flag {n} Photo": {
     "other": "标记 {n} 张照片"
   },
-  "Flag · Reject · Unmark": "标记 · 弃选 · 清除标记",
+  "Flag / Reject / Unmark": "标记 / 弃选 / 清除标记",
   "Flag, reject or rate a photo while browsing — bind the keys in Settings → Controls.": "浏览时标记、弃选或评分 — 可在设置 → 操作中绑定按键。",
   "Flagged {n} photo": {
     "other": "已标记 {n} 张照片"
@@ -560,7 +604,6 @@
   "Folder changed — delete cancelled": "文件夹已更改 — 已取消删除",
   "Folder changed — nothing marked": "文件夹已更改 — 未标记任何照片",
   "Folders you have already arranged reopen the way you left them, which wins over this.": "已调整过的文件夹会恢复原布局，其优先级高于此设置。",
-  "Folder…": "文件夹…",
   "Following the current photo — click to pin": "正在跟随当前照片 — 点击固定",
   "Font": "字体",
   "For checking translations. Off keeps the standard layout.": "用于检查翻译。关闭时保持标准布局。",
@@ -574,11 +617,11 @@
   "Full resolution for the zoomed-in area, and the whole image too when there's enough GPU memory. Recommended.": "以全分辨率显示放大区域；GPU 内存充足时也加载整张图像。推荐使用。",
   "Full size": "原尺寸",
   "Full {full} px: the upload stage was measured at {probe} px — this machine's own detail-upload ceiling, and the largest frame Falcon ever stages here.": "原分辨率 {full} px：上传阶段以 {probe} px 测量，这是此电脑的细节上传上限，也是 Falcon 在此暂存的最大图像尺寸。",
-  "GIF · animated · {n} frames": {
-    "other": "GIF · 动图 · {n} 帧"
+  "Animated GIF, {n} frames": {
+    "other": "GIF 动图，{n} 帧"
   },
-  "GIF · {n} frames (too large to animate)": {
-    "other": "GIF · {n} 帧（过大，无法播放）"
+  "GIF, {n} frames (too large to animate)": {
+    "other": "GIF，{n} 帧（过大，无法播放）"
   },
   "GPS": "GPS",
   "GPU JPEG decode (nvJPEG)": "GPU JPEG 解码（nvJPEG）",
@@ -608,7 +651,6 @@
   "Image only": "仅图像",
   "Image only (non-RAW)": "仅图像（非 RAW）",
   "Images": "图像",
-  "Image…": "图像…",
   "Immersive (fullscreen)": "沉浸模式（全屏）",
   "Immersive / fullscreen": "沉浸模式 / 全屏",
   "Immersive full screen": "沉浸式全屏",
@@ -635,14 +677,14 @@
   "Last photo": "最后一张照片",
   "Left": "左方向键",
   "Legacy": "旧版",
-  "Legacy · {0} changed": "旧版 · 已更改 {0} 项",
+  "Legacy ({0} changed)": "旧版（已更改 {0} 项）",
   "Lens": "镜头",
   "Load profile…": "载入配置文件…",
   "Loading…": "正在加载…",
   "Loads the whole image up to the limit below — uses more GPU memory.": "加载整张图像，最高达到下方限制 — 占用更多 GPU 内存。",
   "MB": "MB",
   "MP": "百万像素",
-  "Mac candidate · Diagnostics": "Mac 候选版 · 诊断",
+  "Mac candidate: Diagnostics": "Mac 候选版：诊断",
   "Make default": "设为默认",
   "Mark as rejected": "标为弃选",
   "Max": "最大",
@@ -738,8 +780,6 @@
   "Only star ratings sync to XMP — flags and rejects stay in Falcon.": "只有星级评分同步至 XMP — 标记和弃选状态仅保存在 Falcon 中。",
   "Only the photos in use: everything else is released.": "仅保留正在使用的照片：其余全部释放。",
   "Opacity": "不透明度",
-  "Open Folder…": "打开文件夹…",
-  "Open Image…": "打开图像…",
   "Open Recent": "打开最近项目",
   "Open Review": "打开筛选",
   "Open Settings": "打开设置",
@@ -747,11 +787,10 @@
   "Open a folder to start culling.": "打开文件夹即可开始筛选。",
   "Open a photo (or any photo in a folder)": "打开照片（或文件夹中的任意照片）",
   "Open a photo, or any photo in a folder, to start culling.\nYou can also drag a photo or folder onto the window.": "打开一张照片或文件夹中的任意照片，即可开始筛选。\n也可以将照片或文件夹拖入窗口。",
-  "Open in viewer": "在查看器中打开",
   "Open photo or folder…": "打开照片或文件夹…",
   "Open photos with Falcon?": "用 Falcon 打开照片？",
+  "Shows each folder in {file_manager}, with its photos selected.": "在{file_manager}中显示每个文件夹，并选中其中的照片。",
   "Opens the diagnostic log's folder. When logging is on, it records bulk review, copy, move and export activity.": "打开诊断日志所在文件夹。开启日志时会记录批量筛选、复制、移动及导出活动。",
-  "Open…": "打开…",
   "Operation failed — the worker crashed mid-run (see log)": "操作失败 — 工作线程运行中崩溃（请查看日志）",
   "Or load it again below.": "也可在下方重新载入。",
   "Or run Auto-detect again above.": "也可在上方重新运行自动检测。",
@@ -767,7 +806,6 @@
   "Photo": "照片",
   "Photo Grid": "照片网格",
   "Photos are converted to this gamut for display. Set it to match your display's gamut — macOS assigns each display's profile in System Settings → Displays (ColorSync). Interface colours follow this setting too, so the app matches colour-managed tools like Photoshop.": "显示时会将照片转换至此色域，请与显示器色域匹配。macOS 在系统设置 → 显示器中为每台显示器分配配置文件（ColorSync）。界面颜色也跟随此设置，以匹配 Photoshop 等支持色彩管理的软件。",
-  "Photos are converted to this gamut for display. Set it to match your monitor's gamut mode — and on a wide-gamut monitor turn OFF Windows Auto Colour Management and HDR. Interface colours follow this setting too, so the app matches colour-managed tools like Photoshop.": "显示时会将照片转换至此色域，请与显示器色域模式匹配。广色域显示器请关闭 Windows 自动色彩管理及 HDR。界面颜色也跟随此设置，以匹配 Photoshop 等支持色彩管理的软件。",
   "Photos are judged in colour. Match Falcon to this display once — it applies to every photo and the interface itself.": "色彩影响照片判断。将 Falcon 与此显示器匹配一次，即可应用于所有照片及界面。",
   "Photos you double-click are still set to open in the old version of Falcon. Update to open them in this version.": "双击照片时仍会用旧版本的 Falcon 打开。更新后将用此版本打开。",
   "Pick a preset below — Export renders the displayed photo with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将当前显示的照片渲染至本次拍摄的 ./export 文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
@@ -849,7 +887,7 @@
     "other": "已撤销 {n} 张照片的评分更改"
   },
   "Ratings saved.": "评分已保存。",
-  "Reading capture dates · {done} of {total}": "正在读取拍摄日期 · {done} / {total}",
+  "Reading capture dates: {done} of {total}": "正在读取拍摄日期：{done} / {total}",
   "Reading this photo's colour space…": "正在读取此照片的色彩空间…",
   "Recommended": "推荐",
   "Recover": "恢复",
@@ -896,6 +934,8 @@
   "Remove": "移除",
   "Removes its remembered colour setting and monitor profile from Falcon. Your photos and the profile file itself are untouched — plug the display in again to set it up.": "移除 Falcon 记住的色彩设置和显示器配置。照片及配置文件本身不变；重新连接显示器即可再次设置。",
   "Removes the manual rotations recorded for this folder — image files are untouched.": "移除此文件夹记录的手动旋转 — 图像文件不变。",
+  "Removes the manual rotations recorded in these folders — image files are untouched.": "移除这些文件夹中记录的手动旋转 — 图像文件不变。",
+  "Removes the manual rotations recorded for these photos — image files are untouched.": "移除这些照片记录的手动旋转 — 图像文件不变。",
   "Removes the saved preset only — your photos and last-used export settings are untouched.": "仅移除已保存的预设 — 照片和上次使用的导出设置不变。",
   "Reopen anytime: Settings → “Show welcome”": "随时重开：设置 →“显示欢迎指南”",
   "Requires the HEVC/HEIF Image Extensions from the Microsoft Store": "需要安装 Microsoft Store 中的 HEVC/HEIF 图像扩展",
@@ -980,16 +1020,25 @@
   "Scanning folder…": "正在扫描文件夹…",
   "Scanning {folder}…": "正在扫描 {folder}…",
   "Scroll to current": "滚动至当前照片",
+  "Folder by folder": "逐个文件夹",
+  "Merged": "Merged",
+  "Folders by name": "Folders by name",
+  "Folders by earliest photo": "Folders by earliest photo",
+  "Folders by latest photo": "Folders by latest photo",
+  "Folders ascending": "Folders ascending",
+  "Folders descending": "Folders descending",
   "Select": "选择",
   "Select all": "全选",
   "Select new / edited": "选择新增 / 已编辑照片",
   "Select new / edited (no record)": "选择新增 / 已编辑照片（无记录）",
   "Select new / edited (unreadable)": "选择新增 / 已编辑照片（无法读取）",
+  "Select new / edited was not applied: the Library shows other photos now.": "未应用“选择新增 / 已编辑照片”：图库现在显示的是其他照片。",
+  "Select new / edited was not applied: you changed the selection.": "未应用“选择新增 / 已编辑照片”：你更改了选择。",
   "Selected": "已选择",
   "Selected {edited} edited (by size/date)": "已选中 {edited} 张已修改照片（按大小/日期判断）",
   "Selected {new} new": "已选中 {new} 张新照片",
   "Selected {new} new + {edited} edited (by size/date)": "已选中 {new} 张新照片和 {edited} 张已修改照片（按大小/日期判断）",
-  "Selected · {n}": "已选择 · {n}",
+  "Selected: {n}": "已选择：{n}",
   "Selection cleared ({n})": "已清除选择（{n}）",
   "Selection restored ({applied} of {total} - the rest are no longer in this folder)": "已恢复选择（{applied}/{total} — 其余照片已不在此文件夹）",
   "Selection restored ({applied})": "已恢复选择（{applied}）",
@@ -1008,8 +1057,8 @@
   "Settings…": "设置…",
   "Sharp photos kept ready": "预备的清晰照片",
   "Sharp photos while zoomed": "放大时预备的清晰照片",
-  "Sharp · behind {behind_cached}/{behind_avail} · ahead {ahead_cached}/{ahead_avail}": "清晰缓存 · 后方 {behind_cached}/{behind_avail} · 前方 {ahead_cached}/{ahead_avail}",
-  "Sharper preview": "更清晰预览",
+  "Sharp: behind {behind_cached}/{behind_avail}, ahead {ahead_cached}/{ahead_avail}": "清晰缓存：后方 {behind_cached}/{behind_avail}，前方 {ahead_cached}/{ahead_avail}",
+  "Sharper": "更清晰预览",
   "Shortcuts in Settings…": "设置中的快捷键…",
   "Show": "显示",
   "Show Welcome Guide": "显示欢迎指南",
@@ -1034,15 +1083,16 @@
   "Space": "空格键",
   "Speculative concurrency on a promoted (CHEAP) folder is UNCAPPED. The shipped default is 4 — on the 08-06 laptop pair, uncapped produced 30 five-second give-ups to WIC against 4 at cap 4, because one video engine time-slices the extra asks rather than serving them.": "低开销文件夹的预加载并发不受限制。默认值为 4 — 在两台测试笔记本上，不限制并发导致 30 次等待 5 秒后回退至 WIC；上限为 4 时仅 4 次，原因是视频引擎会轮流处理额外请求。",
   "Speed": "速度优先",
-  "Speed limits aren't measured for this folder yet — the last benchmark used generated test images. Run it again with this folder open (Settings → Fast View).": "尚未测量此文件夹的速度上限 — 上次测试使用生成的图像。打开此文件夹后重新运行测试（设置 → 快速预览）。",
   "Standard": "标准",
   "Still loading — press again when the photo appears": "仍在加载 — 照片出现后请再按一次",
   "Still loading — press again when this half appears": "仍在加载 — 此侧出现画面后请再按一次",
   "Still loading — scroll again when the next photo appears": "仍在加载，下一张照片显示后请再次滚动",
+  "Still finding folders. Falcon will ask about Sync ratings to XMP once they are found.": "仍在查找文件夹。找到后，Falcon 会询问是否“将评分同步至 XMP”。",
   "Stopping…": "正在停止…",
   "Subtle": "淡",
   "Swap": "交换",
   "Sync ratings to XMP": "将评分同步至 XMP",
+  "Sync ratings to XMP was not turned on: you left the view where you turned it on.": "未开启“将评分同步至 XMP”：你已离开开启它时所在的视图。",
   "System ({language})": "跟随系统（{language}）",
   "Tab": "Tab",
   "Takes effect at next launch — the backend is chosen once at startup.": "下次启动时生效 — 后端仅在启动时选择一次。",
@@ -1064,7 +1114,6 @@
   "The graphics device was lost (a GPU driver reset or update, or the GPU was disconnected).\n\nFalcon can't keep rendering and needs to be restarted. Your ratings and picks were saved.": "图形设备连接已丢失（驱动程序重置或更新，或 GPU 已断开）。\n\nFalcon 无法继续渲染，需要重启。评分和已选状态已保存。",
   "The most Falcon prepares; memory limits can lower these.": "Falcon 最多预备这么多；内存限制可能会降低这些数值。",
   "The rate comes from a SIMULATED latency (a dev lever), not from this machine.": "速度来自模拟延迟（开发者选项），而非设备实测。",
-  "The taskbar's third of a second, or the instant the pointer lands — try both.": "停留约三分之一秒，或鼠标移入后立即显示 — 可分别尝试。",
   "This animated GIF's rotation was reset — the viewer can't turn one": "此 GIF 动图的旋转已重置，查看器无法旋转动图",
   "This display": "此显示器",
   "This display can't be uniquely identified — settings apply this session only.": "无法唯一识别此显示器 — 设置仅在本次运行中生效。",
@@ -1090,6 +1139,7 @@
   "Turn it off (Settings → System → Display) to use the display's own profile: {profile}.": "关闭此选项（设置 → 系统 → 显示）后可使用显示器自身的配置文件：{profile}。",
   "Type": "类型",
   "Type your watermark text in the sheet": "在面板中输入水印文字",
+  "Ultrafast": "超快",
   "Un-reject {n}": "取消弃选 {n} 张",
   "Un-reject {n} Photo": {
     "other": "取消弃选 {n} 张照片"
@@ -1107,7 +1157,7 @@
   "Undo Delete": "撤销删除",
   "Undo last change": "撤销上次更改",
   "Undo move": "撤销移动",
-  "Undo · Redo": "撤销 · 重做",
+  "Undo / Redo": "撤销 / 重做",
   "Undoing move…": "正在撤销移动…",
   "Unflag {n}": "取消标记 {n} 张",
   "Unflag {n} Photo": {
@@ -1145,12 +1195,12 @@
   "Web": "网页",
   "Welcome to Falcon": "欢迎使用 Falcon",
   "When zoomed": "放大时",
-  "While browsing: {flag} = flag · {rate} = rate.": "浏览时：{flag} = 标记 · {rate} = 评分。",
-  "While browsing: {flag} = flag · {reject} = reject · {rate} = rate.": "浏览时：{flag} = 标记 · {reject} = 弃选 · {rate} = 评分。",
-  "While browsing: {flag} = flag · {reject} = reject.": "浏览时：{flag} = 标记 · {reject} = 弃选。",
+  "While browsing: {flag} = flag, {rate} = rate.": "浏览时：{flag} = 标记，{rate} = 评分。",
+  "While browsing: {flag} = flag, {reject} = reject, {rate} = rate.": "浏览时：{flag} = 标记，{reject} = 弃选，{rate} = 评分。",
+  "While browsing: {flag} = flag, {reject} = reject.": "浏览时：{flag} = 标记，{reject} = 弃选。",
   "While browsing: {flag} = flag.": "浏览时：{flag} = 标记。",
   "While browsing: {rate} = rate.": "浏览时：{rate} = 评分。",
-  "While browsing: {reject} = reject · {rate} = rate.": "浏览时：{reject} = 弃选 · {rate} = 评分。",
+  "While browsing: {reject} = reject, {rate} = rate.": "浏览时：{reject} = 弃选，{rate} = 评分。",
   "While browsing: {reject} = reject.": "浏览时：{reject} = 弃选。",
   "While comparing, bring them back from this control. Also on a filmstrip thumbnail's right-click menu, and on the View menu.": "比较时可用此控件重新显示面板，也可从缩略图条的右键菜单或“显示”菜单打开。",
   "While comparing, bring them back from this control. Also on a filmstrip thumbnail's right-click menu.": "比较时可用此控件重新显示面板，也可从缩略图条的右键菜单打开。",
@@ -1162,17 +1212,19 @@
   "Window": "窗口",
   "Windows Auto Colour Management": "Windows 自动色彩管理",
   "Windows Settings…": "Windows 设置…",
+  "Windows colour settings changed for {display}. Restart Falcon so it can read the profile Windows now gives it.": "Windows 已更改 {display} 的色彩设置。请重启 Falcon，以读取 Windows 现在提供的色彩配置文件。",
   "Windows colour settings changed: {mode} is now OFF for this display.": "Windows 色彩设置已更改，此显示器的 {mode} 已关闭。",
   "Windows colour settings changed: {mode} is now OFF for {display}.": "Windows 色彩设置已更改，{display} 的 {mode} 已关闭。",
   "Windows colour settings changed: {mode} is now ON for this display.": "Windows 色彩设置已更改，此显示器的 {mode} 已开启。",
   "Windows colour settings changed: {mode} is now ON for {display}.": "Windows 色彩设置已更改，{display} 的 {mode} 已开启。",
+  "Windows still manages Falcon's colour on {display}, although the option is set. Nothing was changed.": "虽然已勾选该选项，但 Windows 仍在管理 Falcon 在 {display} 上的色彩。未做任何更改。",
   "Windows is managing colour, so Falcon's current output profile double-converts — switch to sRGB or run Auto-detect.": "Windows 正在管理色彩，Falcon 的当前输出配置会造成重复转换 — 请切换至 sRGB 或运行自动检测。",
   "Windows no longer assigns a colour profile to this display — Falcon keeps its current output profile.": "Windows 不再为此显示器指定色彩配置文件，Falcon 保持当前输出配置。",
   "Windows no longer assigns a colour profile to {display} — Falcon keeps its current output profile.": "Windows 不再为 {display} 指定色彩配置文件，Falcon 保持当前输出配置。",
   "Windows now assigns {profile} to this display. Run Auto-detect to pick it up.": "Windows 现为此显示器指定了 {profile}，请运行自动检测以使用它。",
   "Windows now assigns {profile} to {display}. Run Auto-detect to pick it up.": "Windows 现为 {display} 指定了 {profile}，请运行自动检测以使用它。",
   "Write sidecars": "写入附属文件",
-  "Writes an .xmp sidecar beside each rated photo so Lightroom, Bridge and others can read the star rating. Existing sidecars are updated in place; unrated photos are skipped; the image files are never changed. Previously written ratings for now-unrated photos are cleared to 0. Turning sync off later leaves these sidecars untouched.": "在每张已评分照片旁写入 .xmp 附属文件，供 Lightroom、Bridge 等软件读取星级评分。已有附属文件会原位更新；未评分照片会跳过；图像文件不会更改。此前已写入但现已取消的评分会清零。之后关闭同步不会更改这些附属文件。",
+  "Writes an .xmp sidecar beside each rated photo so Lightroom, Bridge and others can read the star rating. Existing sidecars are updated in place; unrated photos are skipped; the image files are never changed. Turning sync off later leaves these sidecars untouched.": "在每张已评分照片旁写入 .xmp 附属文件，供 Lightroom、Bridge 等软件读取星级评分。已有附属文件会原位更新；未评分照片会跳过；图像文件不会更改。之后关闭同步不会更改这些附属文件。",
   "Writes the rotation into each photo's EXIF (JPGs) or an XMP sidecar (RAW) — pixels untouched, timestamps update.": "将旋转写入照片 EXIF（JPG）或 XMP 附属文件（RAW）— 像素不变，时间戳会更新。",
   "XL": "超大",
   "XMP sync": "同步 XMP",
@@ -1199,7 +1251,6 @@
   "Zoomed": "已放大",
   "Zoomed browsing keeps full speed; detail sharpens moments after each landing.": "放大浏览时保持全速；每次切换后细节稍后变清晰。",
   "Zoomed browsing shows only sharp full-res frames — no blur. It paces to your card's real decode+upload rate (benched ≈ {fps} fps on {engine} at this size), holding steady if a fast burst outruns it.": "放大浏览仅显示清晰的原分辨率画面。速度按显卡实际的解码和上传能力调整（此尺寸下在 {engine} 上测得约 {fps} fps），快速切图超出处理能力时保持当前画面。",
-  "Zoomed browsing shows only sharp full-res frames — no blur. It paces to your card's real decode+upload rate, holding steady if a fast burst outruns it. The last benchmark used generated test images, so there is no measured figure for this folder yet.": "放大浏览仅显示清晰的全分辨率画面，按显卡实际解码与上传速度控制节奏。上次测试使用生成的图像，因此暂无此文件夹的实测值。",
   "a photo for everything else": "照片可进行其他操作",
   "any image in, JPG out — smallest files": "任意图像转为 JPG，文件最小",
   "any image in, PNG out — no compression loss": "任意图像转为 PNG，无压缩损失",
@@ -1251,6 +1302,9 @@
   "manual rotation → discard": {
     "other": "张照片的手动旋转 → 放弃"
   },
+  "manual rotations in {n} folder → discard": {
+    "other": "张照片的手动旋转（{n} 个文件夹）→ 放弃"
+  },
   "missing logo file": "标志文件缺失",
   "mixed ({first} + {second})": "混合（{first} + {second}）",
   "near-lossless, largest files": "接近无损，文件最大",
@@ -1273,6 +1327,7 @@
   "original resolution, no downscale": "原分辨率，不缩小",
   "photo {0} of {1}": "第 {0} 张，共 {1} 张",
   "photos {0}–{1} of {2}": "第 {0}–{1} 张，共 {2} 张",
+  "photos in {n} folders → reveal in {file_manager}": "张照片（{n} 个文件夹）→ 在{file_manager}中显示",
   "pick → copy to ./Picks": "张已选照片 → 复制至 ./Picks",
   "pick → export copies → export folder": "张已选照片 → 导出副本至导出文件夹",
   "picks → copy to ./Picks": "张已选照片 → 复制至 ./Picks",
@@ -1284,6 +1339,9 @@
   "rated photo → export copies → export folder": "张已评分照片 → 导出副本至导出文件夹",
   "rated photo → write XMP sidecar": {
     "other": "张已评分照片 → 写入 XMP 附属文件"
+  },
+  "rated photos in {n} folder → write XMP sidecars": {
+    "other": "张已评分照片（{n} 个文件夹）→ 写入 XMP 附属文件"
   },
   "rated photos → copy to ./Picks": "张已评分照片 → 复制至 ./Picks",
   "rated photos → export copies → export folder": "张已评分照片 → 导出副本至导出文件夹",
@@ -1307,8 +1365,14 @@
   "rotation → write to photos": {
     "other": "张照片的旋转 → 写入照片"
   },
+  "rotations in {n} folder → write to photos": {
+    "other": "张照片的旋转（{n} 个文件夹）→ 写入照片"
+  },
   "rotations not applied": {
     "other": "张照片的旋转未应用"
+  },
+  "rotations not applied in {n} folder": {
+    "other": "张照片的旋转未应用（{n} 个文件夹）"
   },
   "s": "秒",
   "selected photo → copy to ./Picks": "张所选照片 → 复制至 ./Picks",
@@ -1319,6 +1383,7 @@
   "smallest files for web pages": "最小文件，适用于网页",
   "text mark": "文字水印",
   "text render failed": "文字渲染失败",
+  "this display": "此显示器",
   "top": "顶部",
   "top-left": "左上角",
   "top-right": "右上角",
@@ -1329,8 +1394,9 @@
   "{0} GB": "{0} GB",
   "{0} copies the highest-priority option available for the photo — or for every selected photo while a selection is active. Drag the ⠿ handle to reorder; tick which to include.": "按 {0} 可复制此照片可用的最高优先级内容；有选区时则复制每张所选照片的相应内容。拖动 ⠿ 调整顺序，勾选要包含的内容。",
   "{0} px": "{0} px",
-  "{0} · {1}": "{0} · {1}",
+  "{0}, {1}": "{0}，{1}",
   "{0} — {1}": "{0} — {1}",
+  "{0} · {1} of {2}": "{0} · 第 {1} 张，共 {2} 张",
   "{0}° each side of straight up sends the thumb to A/B compare — flatter drags scrub the strip.": "沿正上方左右各 {0}° 范围内拖动，将缩略图送入 A/B 比较；更平缓地横向拖动则浏览缩略图条。",
   "{body} (its XMP sidecar goes too)": {
     "other": "{body}（同时移动 {n} 个 XMP 附属文件）"
@@ -1361,6 +1427,7 @@
   "{modifier}click": "{modifier}点击",
   "{name} [RAW+{format}]": "{name} [RAW+{format}]",
   "{name} is connected again — set it back to sRGB to clear its saved colour setting": "{name} 已重新连接 — 将其设回 sRGB 可清除已保存的色彩设置",
+  "{name} is removed by another program": "{name} 已被其他程序移除",
   "{name} is set to {chip} — adjust in Settings if needed.": "{name} 已设为 {chip} — 可在设置中调整。",
   "{name} isn't connected — plug it in to read its profile": "{name} 未连接 — 请接入后读取配置文件",
   "{name} — RAW + image pair, both files go to the {bin}": "{name} — RAW 与图像配对，两个文件均移至{bin}",
@@ -1376,6 +1443,9 @@
   },
   "{n} cloud-only file will be downloaded by this operation.": {
     "other": "此操作将下载 {n} 个仅存于云端的文件。"
+  },
+  "{n} folder's ratings could not be read and was not counted.": {
+    "other": "{n} 个文件夹的评分无法读取，未计入。"
   },
   "{n} folder remembered": {
     "other": "已记住 {n} 个文件夹"
@@ -1412,6 +1482,9 @@
   },
   "{n} photo has unapplied rotation — Apply rotations first if you want it to travel.": {
     "other": "{n} 张照片有未应用的旋转，若希望一并保留，请先应用旋转。"
+  },
+  "{n} photo": {
+    "other": "{n} 张照片"
   },
   "{n} photos": {
     "other": "{n} 张照片"
@@ -1465,8 +1538,8 @@
   "{title}…": "{title}…",
   "~30 s on your own photos. Finds this machine's honest speed limit and the sharpest preview it can hold.": "使用你的照片测试约 30 秒，测量此设备的持续速度上限，以及能维持的最清晰预览。",
   "~30 s. Finds this machine's honest speed limit and the sharpest preview it can hold.": "约 30 秒，测量此设备的持续速度上限，以及能维持的最清晰预览。",
-  "· not connected": "· 未连接",
-  "· this screen": "· 当前屏幕",
+  "(not connected)": "（未连接）",
+  "(this screen)": "（当前屏幕）",
   "“{family}” isn't installed on this machine — the watermark exports in a substitute typeface.": "此电脑未安装“{family}”，导出水印时将使用替代字体。",
   "“{text}”": "“{text}”",
   "⚠ Full-res unavailable — tap to retry": "⚠ 无法加载全分辨率 — 点击重试",
@@ -1515,5 +1588,323 @@
   "{mode} is on because Falcon is running on battery.": "因 Falcon 正在使用电池，当前为{mode}模式。",
   "{mode} limits browsing to {fps} fps, 40% of this machine's benchmark speed.": "{mode}模式将浏览速度限制为 {fps} fps，即此电脑性能测试速度的 40%。",
   "{mode} limits browsing to {fps} fps, two-thirds of this machine's benchmark speed.": "{mode}模式将浏览速度限制为 {fps} fps，即此电脑性能测试速度的三分之二。",
-  "{mode} limits browsing to {fps} fps.": "{mode}模式将浏览速度限制为 {fps} fps。"
+  "{mode} limits browsing to {fps} fps.": "{mode}模式将浏览速度限制为 {fps} fps。",
+  "selected photo → export copies → one export folder in {folder}": "张所选照片 → 导出副本至 {folder} 中的一个导出文件夹",
+  "selected photos → export copies → one export folder in {folder}": "张所选照片 → 导出副本至 {folder} 中的一个导出文件夹",
+  "selected photo → export copies → the export folder of its own folder": "张所选照片 → 导出副本至其所在文件夹的导出文件夹",
+  "selected photos → export copies → the export folder of each photo's own folder ({n} folder)": {
+    "other": "张所选照片 → 导出副本至每张照片所在文件夹的导出文件夹（{n} 个文件夹）"
+  },
+  "Pick a preset below — Export renders the selected photo with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将所选照片渲染至 {folder} 中的一个导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Pick a preset below — Export renders the selected photos with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将所选照片渲染至 {folder} 中的一个导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Pick a preset below — Export renders the selected photo with it into the export folder of its own folder, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将所选照片渲染至其所在文件夹的导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Pick a preset below — Export renders the selected photos with it into the export folder of each photo's own folder, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将所选照片渲染至每张照片所在文件夹的导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Exported {n} selected photo into one export folder in {folder}": {
+    "other": "已导出 {n} 张所选照片至 {folder} 中的一个导出文件夹"
+  },
+  "Exported {n} selected photo into the export folders of {folders} folders": {
+    "other": "已导出 {n} 张所选照片至 {folders} 个文件夹的导出文件夹"
+  },
+  "Exported {n} selected photo into the export folder of {folder}": {
+    "other": "已导出 {n} 张所选照片至 {folder} 的导出文件夹"
+  },
+  "pick → export copies → one export folder in {folder}": "张已选照片 → 导出副本至 {folder} 中的一个导出文件夹",
+  "picks → export copies → one export folder in {folder}": "张已选照片 → 导出副本至 {folder} 中的一个导出文件夹",
+  "pick → export copies → the export folder of its own folder": "张已选照片 → 导出副本至其所在文件夹的导出文件夹",
+  "picks → export copies → the export folder of each photo's own folder ({n} folder)": {
+    "other": "张已选照片 → 导出副本至每张照片所在文件夹的导出文件夹（{n} 个文件夹）"
+  },
+  "Pick a preset below — Export renders the pick with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将已选照片渲染至 {folder} 中的一个导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Pick a preset below — Export renders the picks with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将已选照片渲染至 {folder} 中的一个导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Pick a preset below — Export renders the pick with it into the export folder of its own folder, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将已选照片渲染至其所在文件夹的导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Pick a preset below — Export renders the picks with it into the export folder of each photo's own folder, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将已选照片渲染至每张照片所在文件夹的导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Exported {n} pick into one export folder in {folder}": {
+    "other": "已导出 {n} 张已选照片至 {folder} 中的一个导出文件夹"
+  },
+  "Exported {n} pick into the export folders of {folders} folders": {
+    "other": "已导出 {n} 张已选照片至 {folders} 个文件夹的导出文件夹"
+  },
+  "Exported {n} pick into the export folder of {folder}": {
+    "other": "已导出 {n} 张已选照片至 {folder} 的导出文件夹"
+  },
+  "rated photo → export copies → one export folder in {folder}": "张已评分照片 → 导出副本至 {folder} 中的一个导出文件夹",
+  "rated photos → export copies → one export folder in {folder}": "张已评分照片 → 导出副本至 {folder} 中的一个导出文件夹",
+  "rated photo → export copies → the export folder of its own folder": "张已评分照片 → 导出副本至其所在文件夹的导出文件夹",
+  "rated photos → export copies → the export folder of each photo's own folder ({n} folder)": {
+    "other": "张已评分照片 → 导出副本至每张照片所在文件夹的导出文件夹（{n} 个文件夹）"
+  },
+  "Pick a preset below — Export renders the rated photo with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将已评分照片渲染至 {folder} 中的一个导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Pick a preset below — Export renders the rated photos with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将已评分照片渲染至 {folder} 中的一个导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Pick a preset below — Export renders the rated photo with it into the export folder of its own folder, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将已评分照片渲染至其所在文件夹的导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Pick a preset below — Export renders the rated photos with it into the export folder of each photo's own folder, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将已评分照片渲染至每张照片所在文件夹的导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Exported {n} rated photo into one export folder in {folder}": {
+    "other": "已导出 {n} 张已评分照片至 {folder} 中的一个导出文件夹"
+  },
+  "Exported {n} rated photo into the export folders of {folders} folders": {
+    "other": "已导出 {n} 张已评分照片至 {folders} 个文件夹的导出文件夹"
+  },
+  "Exported {n} rated photo into the export folder of {folder}": {
+    "other": "已导出 {n} 张已评分照片至 {folder} 的导出文件夹"
+  },
+  "reject → export copies → one export folder in {folder}": "张已弃照片 → 导出副本至 {folder} 中的一个导出文件夹",
+  "rejects → export copies → one export folder in {folder}": "张已弃照片 → 导出副本至 {folder} 中的一个导出文件夹",
+  "reject → export copies → the export folder of its own folder": "张已弃照片 → 导出副本至其所在文件夹的导出文件夹",
+  "rejects → export copies → the export folder of each photo's own folder ({n} folder)": {
+    "other": "张已弃照片 → 导出副本至每张照片所在文件夹的导出文件夹（{n} 个文件夹）"
+  },
+  "Pick a preset below — Export renders the reject with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将已弃照片渲染至 {folder} 中的一个导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Pick a preset below — Export renders the rejects with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将已弃照片渲染至 {folder} 中的一个导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Pick a preset below — Export renders the reject with it into the export folder of its own folder, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将已弃照片渲染至其所在文件夹的导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Pick a preset below — Export renders the rejects with it into the export folder of each photo's own folder, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将已弃照片渲染至每张照片所在文件夹的导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Exported {n} reject into one export folder in {folder}": {
+    "other": "已导出 {n} 张已弃照片至 {folder} 中的一个导出文件夹"
+  },
+  "Exported {n} reject into the export folders of {folders} folders": {
+    "other": "已导出 {n} 张已弃照片至 {folders} 个文件夹的导出文件夹"
+  },
+  "Exported {n} reject into the export folder of {folder}": {
+    "other": "已导出 {n} 张已弃照片至 {folder} 的导出文件夹"
+  },
+  "displayed photo → export copies → one export folder in {folder}": "张当前显示的照片 → 导出副本至 {folder} 中的一个导出文件夹",
+  "displayed photos → export copies → one export folder in {folder}": "张当前显示的照片 → 导出副本至 {folder} 中的一个导出文件夹",
+  "displayed photo → export copies → the export folder of its own folder": "张当前显示的照片 → 导出副本至其所在文件夹的导出文件夹",
+  "displayed photos → export copies → the export folder of each photo's own folder ({n} folder)": {
+    "other": "张当前显示的照片 → 导出副本至每张照片所在文件夹的导出文件夹（{n} 个文件夹）"
+  },
+  "Pick a preset below — Export renders the displayed photo with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将当前显示的照片渲染至 {folder} 中的一个导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Pick a preset below — Export renders the displayed photos with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将当前显示的照片渲染至 {folder} 中的一个导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Pick a preset below — Export renders the displayed photo with it into the export folder of its own folder, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将当前显示的照片渲染至其所在文件夹的导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Pick a preset below — Export renders the displayed photos with it into the export folder of each photo's own folder, converted to {format} and sRGB for web & social.": "在下方选择预设，点击“导出”会将当前显示的照片渲染至每张照片所在文件夹的导出文件夹，转换为 {format} 和 sRGB，便于网页及社交平台使用。",
+  "Exported {n} displayed photo into one export folder in {folder}": {
+    "other": "已导出 {n} 张当前显示的照片至 {folder} 中的一个导出文件夹"
+  },
+  "Exported {n} displayed photo into the export folders of {folders} folders": {
+    "other": "已导出 {n} 张当前显示的照片至 {folders} 个文件夹的导出文件夹"
+  },
+  "Exported {n} displayed photo into the export folder of {folder}": {
+    "other": "已导出 {n} 张当前显示的照片至 {folder} 的导出文件夹"
+  },
+  "of {n} file this export would write already exists in the export folder in {folder}": {
+    "other": "个文件已存在于 {folder} 中的导出文件夹（本次导出共 {n} 个文件）"
+  },
+  "of {n} file this export would write already exist in the export folder in {folder}": {
+    "other": "个文件已存在于 {folder} 中的导出文件夹（本次导出共 {n} 个文件）"
+  },
+  "of {n} file this export would write already exists in the export folders of the photos' own folders": {
+    "other": "个文件已存在于各照片所在文件夹的导出文件夹（本次导出共 {n} 个文件）"
+  },
+  "of {n} file this export would write already exist in the export folders of the photos' own folders": {
+    "other": "个文件已存在于各照片所在文件夹的导出文件夹（本次导出共 {n} 个文件）"
+  },
+  ", {n} skipped (your choice)": {
+    "other": "，已按你的选择跳过 {n} 个"
+  },
+  ", {n} already there": {
+    "other": "，{n} 个已存在"
+  },
+  ", {n} RAW-only skipped": {
+    "other": "，已跳过 {n} 张仅有 RAW 的照片"
+  },
+  ", {n} only in the cloud, not downloaded": {
+    "other": "，{n} 张仅在云端，未下载"
+  },
+  ", {n} failed": {
+    "other": "，{n} 个失败"
+  },
+  "EXPORT TO": "导出到",
+  "One export folder": "一个导出文件夹",
+  "An export folder in each folder": "每个文件夹各一个导出文件夹",
+  "file only in the cloud → download, then export": {
+    "other": "个仅在云端的文件 → 先下载，再导出"
+  },
+  "These files are stored only in the cloud: photos, or the small files that go with them. Exporting downloads them to this computer first.": "这些文件仅存储在云端：照片，或随照片一起的小文件。导出时会先将它们下载到这台电脑。",
+  ", the export folder of {folder} could not be made: {error}": "，无法创建 {folder} 的导出文件夹：{error}",
+  ", the export folders of {n} folder could not be made: {error}": {
+    "other": "，无法创建 {n} 个文件夹的导出文件夹：{error}"
+  },
+  "selected photos from {n} folder → a Picks folder in each": {
+    "other": "张所选照片（来自 {n} 个文件夹）→ 各自文件夹中的 Picks 文件夹"
+  },
+  "selected photo from {n} folder → one Picks folder": {
+    "other": "张所选照片（来自 {n} 个文件夹）→ 一个 Picks 文件夹"
+  },
+  "selected photos from {n} folder → one Picks folder": {
+    "other": "张所选照片（来自 {n} 个文件夹）→ 一个 Picks 文件夹"
+  },
+  "Each folder gets its own Picks folder with copies of its selected photos (the RAW + image of each). The originals stay.": "每个文件夹都会有自己的 Picks 文件夹，存放其中所选照片的副本（每张的 RAW + 图像）。原文件保留不动。",
+  "Each folder gets its own Picks folder with copies of its selected photos (just the RAW of each). The originals stay. Shots with no RAW are skipped.": "每个文件夹都会有自己的 Picks 文件夹，存放其中所选照片的副本（仅每张的 RAW）。原文件保留不动。没有 RAW 的照片会被跳过。",
+  "Each folder gets its own Picks folder with copies of its selected photos (just the image of each). The originals stay. Shots with no image file are skipped.": "每个文件夹都会有自己的 Picks 文件夹，存放其中所选照片的副本（仅每张的图像）。原文件保留不动。没有图像文件的照片会被跳过。",
+  "picks from {n} folder → a Picks folder in each": {
+    "other": "张已选照片（来自 {n} 个文件夹）→ 各自文件夹中的 Picks 文件夹"
+  },
+  "pick from {n} folder → one Picks folder": {
+    "other": "张已选照片（来自 {n} 个文件夹）→ 一个 Picks 文件夹"
+  },
+  "picks from {n} folder → one Picks folder": {
+    "other": "张已选照片（来自 {n} 个文件夹）→ 一个 Picks 文件夹"
+  },
+  "Each folder gets its own Picks folder with copies of its picks (the RAW + image of each). The originals stay.": "每个文件夹都会有自己的 Picks 文件夹，存放其中已选照片的副本（每张的 RAW + 图像）。原文件保留不动。",
+  "Each folder gets its own Picks folder with copies of its picks (just the RAW of each). The originals stay. Shots with no RAW are skipped.": "每个文件夹都会有自己的 Picks 文件夹，存放其中已选照片的副本（仅每张的 RAW）。原文件保留不动。没有 RAW 的照片会被跳过。",
+  "Each folder gets its own Picks folder with copies of its picks (just the image of each). The originals stay. Shots with no image file are skipped.": "每个文件夹都会有自己的 Picks 文件夹，存放其中已选照片的副本（仅每张的图像）。原文件保留不动。没有图像文件的照片会被跳过。",
+  "rated photos from {n} folder → a Picks folder in each": {
+    "other": "张已评分照片（来自 {n} 个文件夹）→ 各自文件夹中的 Picks 文件夹"
+  },
+  "rated photo from {n} folder → one Picks folder": {
+    "other": "张已评分照片（来自 {n} 个文件夹）→ 一个 Picks 文件夹"
+  },
+  "rated photos from {n} folder → one Picks folder": {
+    "other": "张已评分照片（来自 {n} 个文件夹）→ 一个 Picks 文件夹"
+  },
+  "Each folder gets its own Picks folder with copies of its rated photos (the RAW + image of each). The originals stay.": "每个文件夹都会有自己的 Picks 文件夹，存放其中已评分照片的副本（每张的 RAW + 图像）。原文件保留不动。",
+  "Each folder gets its own Picks folder with copies of its rated photos (just the RAW of each). The originals stay. Shots with no RAW are skipped.": "每个文件夹都会有自己的 Picks 文件夹，存放其中已评分照片的副本（仅每张的 RAW）。原文件保留不动。没有 RAW 的照片会被跳过。",
+  "Each folder gets its own Picks folder with copies of its rated photos (just the image of each). The originals stay. Shots with no image file are skipped.": "每个文件夹都会有自己的 Picks 文件夹，存放其中已评分照片的副本（仅每张的图像）。原文件保留不动。没有图像文件的照片会被跳过。",
+  "rejects from {n} folder → a Picks folder in each": {
+    "other": "张已弃照片（来自 {n} 个文件夹）→ 各自文件夹中的 Picks 文件夹"
+  },
+  "reject from {n} folder → one Picks folder": {
+    "other": "张已弃照片（来自 {n} 个文件夹）→ 一个 Picks 文件夹"
+  },
+  "rejects from {n} folder → one Picks folder": {
+    "other": "张已弃照片（来自 {n} 个文件夹）→ 一个 Picks 文件夹"
+  },
+  "Each folder gets its own Picks folder with copies of its rejects (the RAW + image of each). The originals stay.": "每个文件夹都会有自己的 Picks 文件夹，存放其中已弃照片的副本（每张的 RAW + 图像）。原文件保留不动。",
+  "Each folder gets its own Picks folder with copies of its rejects (just the RAW of each). The originals stay. Shots with no RAW are skipped.": "每个文件夹都会有自己的 Picks 文件夹，存放其中已弃照片的副本（仅每张的 RAW）。原文件保留不动。没有 RAW 的照片会被跳过。",
+  "Each folder gets its own Picks folder with copies of its rejects (just the image of each). The originals stay. Shots with no image file are skipped.": "每个文件夹都会有自己的 Picks 文件夹，存放其中已弃照片的副本（仅每张的图像）。原文件保留不动。没有图像文件的照片会被跳过。",
+  "displayed photos from {n} folder → a Picks folder in each": {
+    "other": "张当前显示的照片（来自 {n} 个文件夹）→ 各自文件夹中的 Picks 文件夹"
+  },
+  "displayed photo from {n} folder → one Picks folder": {
+    "other": "张当前显示的照片（来自 {n} 个文件夹）→ 一个 Picks 文件夹"
+  },
+  "displayed photos from {n} folder → one Picks folder": {
+    "other": "张当前显示的照片（来自 {n} 个文件夹）→ 一个 Picks 文件夹"
+  },
+  "Each folder gets its own Picks folder with copies of its displayed photos (the RAW + image of each). The originals stay.": "每个文件夹都会有自己的 Picks 文件夹，存放其中当前显示的照片的副本（每张的 RAW + 图像）。原文件保留不动。",
+  "Each folder gets its own Picks folder with copies of its displayed photos (just the RAW of each). The originals stay. Shots with no RAW are skipped.": "每个文件夹都会有自己的 Picks 文件夹，存放其中当前显示的照片的副本（仅每张的 RAW）。原文件保留不动。没有 RAW 的照片会被跳过。",
+  "Each folder gets its own Picks folder with copies of its displayed photos (just the image of each). The originals stay. Shots with no image file are skipped.": "每个文件夹都会有自己的 Picks 文件夹，存放其中当前显示的照片的副本（仅每张的图像）。原文件保留不动。没有图像文件的照片会被跳过。",
+  "All copies go into one Picks folder in {folder}. The originals stay.": "所有副本都放入 {folder} 中的一个 Picks 文件夹。原文件保留不动。",
+  "COPY TO": "复制到",
+  "One Picks folder": "一个 Picks 文件夹",
+  "A Picks folder in each folder": "每个文件夹各一个 Picks 文件夹",
+  "rejects → move to ./Rejected, in {n} folder": {
+    "other": "张已弃照片 → 移至 ./Rejected（{n} 个文件夹）"
+  },
+  "Moves the RAW + image of each into the Rejected folder of its own folder — reversible with Undo.": "将每张照片的 RAW + 图像移入其所在文件夹的 Rejected 文件夹 — 可用“撤销”恢复。",
+  "files in ./Rejected → {bin}, in {n} folder": {
+    "other": "个文件：./Rejected → {bin}（{n} 个文件夹）"
+  },
+  "files in ./Rejected → gone for good, in {n} folder": {
+    "other": "个文件：./Rejected → 永久删除（{n} 个文件夹）"
+  },
+  "photos → {bin}, from {n} folder": {
+    "other": "张照片 → {bin}（来自 {n} 个文件夹）"
+  },
+  "photos → gone for good, from {n} folder": {
+    "other": "张照片 → 永久删除（来自 {n} 个文件夹）"
+  },
+  "Each photo's RAW + image go to the {bin}; you can restore them from there.": "每张照片的 RAW + 图像会移至{bin}，可以从那里还原。",
+  "Each photo's RAW + image are deleted for good; they can't be brought back.": "每张照片的 RAW + 图像会被永久删除，无法恢复。",
+  "{n} file is on a drive with no {bin}: it is deleted for good and can't be brought back.": {
+    "other": "{n} 个文件所在的磁盘没有{bin}：它们会被永久删除，无法恢复。"
+  },
+  "{n} photo is on a drive with no {bin}, or only in the cloud: it is deleted for good and can't be brought back.": {
+    "other": "{n} 张照片所在的磁盘没有{bin}，或仅存于云端：它们会被永久删除，无法恢复。"
+  },
+  "{count} · {folder}": "{count} · {folder}",
+  "Copied {n} file(s) → a Picks folder in each of {folders} folders": {
+    "other": "已复制 {n} 个文件 → {folders} 个文件夹各自的 Picks 文件夹"
+  },
+  "Copied {n} RAW(s) → a Picks folder in each of {folders} folders": {
+    "other": "已复制 {n} 个 RAW → {folders} 个文件夹各自的 Picks 文件夹"
+  },
+  "Copied {n} image(s) → a Picks folder in each of {folders} folders": {
+    "other": "已复制 {n} 个图像 → {folders} 个文件夹各自的 Picks 文件夹"
+  },
+  "Copied {n} file(s) → one Picks folder in {folder}": {
+    "other": "已复制 {n} 个文件 → {folder} 中的一个 Picks 文件夹"
+  },
+  "Copied {n} RAW(s) → one Picks folder in {folder}": {
+    "other": "已复制 {n} 个 RAW → {folder} 中的一个 Picks 文件夹"
+  },
+  "Copied {n} image(s) → one Picks folder in {folder}": {
+    "other": "已复制 {n} 个图像 → {folder} 中的一个 Picks 文件夹"
+  },
+  "Moved {n} file(s) → the Rejected folder of each photo's folder": {
+    "other": "已移动 {n} 个文件 → 每张照片所在文件夹的 Rejected 文件夹"
+  },
+  "Undo move: {n} file(s) back in their folders": {
+    "other": "撤销移动：{n} 个文件已回到原文件夹"
+  },
+  "Sent {n} file(s) to the {bin}": {
+    "other": "已将 {n} 个文件移至{bin}"
+  },
+  "Deleted {n} file(s) for good": {
+    "other": "已永久删除 {n} 个文件"
+  },
+  "Recovered {n} file(s) from the {bin}": {
+    "other": "已从{bin}恢复 {n} 个文件"
+  },
+  " · {n} left where it was (see log)": {
+    "other": " · {n} 个留在原处（见日志）"
+  },
+  " · {n} not reached (stopped)": {
+    "other": " · {n} 个未处理（已停止）"
+  },
+  " · {n} only in the cloud, not downloaded": {
+    "other": " · {n} 个仅存于云端，未下载"
+  },
+  " · {n} could not come back (see log)": {
+    "other": " · {n} 个无法恢复（见日志）"
+  },
+  " · {n} can only be restored from the {bin} by hand": {
+    "other": " · {n} 个只能从{bin}手动还原"
+  },
+  "Nothing was changed: the photos' review data could not be saved first — try again": "未作任何更改：无法先保存照片的筛选数据 — 请重试",
+  "Recovering…": "正在恢复…",
+  "The Library's list changed — nothing was changed, try again": "图库列表已变化 — 未作任何更改，请重试",
+  "These photos are no longer where the Library listed them — nothing deleted": "这些照片已不在图库列出的位置 — 未删除任何内容",
+  "Folders panel": "文件夹面板",
+  "Folders Panel": "文件夹面板",
+  "Open Folders panel": "打开文件夹面板",
+  "Pin this folder to start screen": "将此文件夹固定到开始屏幕",
+  "Unpin this folder from start screen": "将此文件夹从开始屏幕取消固定",
+  "Unpin": "取消固定",
+  "Pin to start screen": "固定到开始屏幕",
+  "not connected": "未连接",
+  "Show in library view": "在图库视图中显示",
+  "Show all in photo view": "在照片视图中显示全部",
+  "Show all in library": "在图库中显示全部",
+  "Already in library view": "已在图库视图中",
+  "Already in photo view": "已在照片视图中",
+  "Open in": "打开于",
+  "No photos": "没有照片",
+  "Folders": "文件夹",
+  "Browse by": "浏览方式",
+  "By folder": "按文件夹",
+  "Open folder…": "打开文件夹…",
+  "Open image…": "打开图像…",
+  "Show folders next to {name}": "显示 {name} 旁边的文件夹",
+  "Go to folder…": "转到文件夹…",
+  "Cancel (Esc)": "取消（Esc）",
+  "Pinned": "已固定",
+  "No folder named “{name}”": "没有名为“{name}”的文件夹",
+  "Search folders next to {name}": "搜索 {name} 旁边的文件夹",
+  "+{n} folder": {
+    "other": "另有 {n} 个文件夹"
+  },
+  "Back to {0}": "返回 {0}",
+  "Forward to {0}": "前进到 {0}",
+  "1 photo": {
+    "other": "{n} 张照片"
+  },
+  "1 folder": {
+    "other": "{n} 个文件夹"
+  },
+  "1 photo · 1 folder": {
+    "other": "{n} 张照片 · 1 个文件夹"
+  },
+  "1 photo · {m} folders": {
+    "other": "{n} 张照片 · {m} 个文件夹"
+  },
+  "Pin a folder": "固定文件夹"
 }

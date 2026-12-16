@@ -12,7 +12,7 @@
 //!   bug in the pre-v0.9.22 default menu);
 //! * a Slint `MenuItem` shortcut registers a LIVE muda accelerator — a bare cull key (P/X/1…5)
 //!   would be intercepted by AppKit before text fields, the exact ruled-out trap.
-//! → RAW NSMenu route, in the house style (objc2 + msg_send, zero new crates/features/externs).
+//!   → RAW NSMenu route, in the house style (objc2 + msg_send, zero new crates/features/externs).
 //!
 //! ── WHY A GRAFT (not a from-scratch main menu) ────────────────────────────────────────────────────
 //! Slint's winit backend auto-installs muda's default menu bar at the FIRST window activation and
@@ -70,9 +70,9 @@
 //! * append File · Edit · Photo · View · Window · Help, register windowsMenu + helpMenu.
 //!
 //! ── STATE + DISPATCH ARCHITECTURE (single dispatch path) ──────────────────────────────────────────
-//! * Menu ACTIONS only enqueue the item's tag (`CMD_QUEUE`); the 16 ms tick drains and routes every
-//!   tag to the SAME `invoke_*` callback the in-app control uses (main.rs, beside the odoc drain —
-//!   the proven `ODOC_PENDING` pattern). No Slint call ever happens inside an AppKit callback.
+//! * Menu actions enqueue a `MenuCommand` with the item's tag, context, repeat bit and Library action
+//!   from the displayed snapshot. The tick drains `CMD_QUEUE` in `frame_control.rs` and calls the
+//!   in-app handlers. No Slint call happens inside an AppKit callback.
 //! * The tick pushes a fresh `MenuSnapshot` here every frame (`SNAPSHOT`); `validateMenuItem:` reads
 //!   it synchronously — AppKit validates BOTH at menu-open and at key-equivalent time, so enablement
 //!   is ≤16 ms fresh even for ⌘-chords. Titles/check state re-apply on fingerprint change AND on
@@ -109,7 +109,7 @@ use objc2_foundation::{MainThreadMarker, NSString};
 use crate::i18n;
 use crate::menubar_model::{
     app_menu_inserts, app_submenu_fingerprint_ok, build_menus, enabled_for, fingerprint,
-    graft_state, should_attempt_graft, top_menus, GraftState, ItemDef, MenuSnapshot, TopMenu,
+    graft_state, library_route, should_attempt_graft, top_menus, GraftState, ItemDef, LibraryRoute, MenuSnapshot, TopMenu,
     TAG_QUIT, TAG_RECENT_BASE, TAG_RECENT_EMPTY, TAG_RECENT_PARENT,
 };
 use crate::support::log_event;
@@ -118,10 +118,11 @@ use crate::support::log_event;
 const MASK_CMD: usize = 1 << 20;
 const MASK_CTRL: usize = 1 << 18;
 
-/// Tags clicked in the menu, drained by the tick (the ODOC_PENDING pattern — both ends run on the
+/// Commands clicked in the menu, drained by the tick (the ODOC_PENDING pattern — both ends run on the
 /// AppKit main thread; the Mutex only satisfies the `static` requirement).
 pub(crate) struct MenuCommand {
     pub(crate) tag: i32,
+    pub(crate) library: LibraryRoute,
     pub(crate) repeated: bool,
     pub(crate) context: Option<u64>,
 }
@@ -197,7 +198,7 @@ thread_local! {
 
 // ── the ObjC controller (FalconMenuController: NSObject) ─────────────────────────────────────────
 
-/// `falconMenuAction:` — every custom item's action. Enqueue the tag; nothing else (no Slint calls
+/// `falconMenuAction:` — every custom item's action. Enqueue the command (no Slint calls
 /// inside AppKit callbacks — the tick drains + dispatches + logs). Receivers are raw pointers:
 /// `&AnyObject` in a fn-pointer type is higher-ranked over its lifetime, which objc2 0.5's
 /// `MethodImplementation` (implemented per concrete lifetime) rejects — `*mut AnyObject` is the
@@ -219,10 +220,16 @@ extern "C" fn action_cb(_this: *mut AnyObject, _cmd: Sel, sender: *mut AnyObject
             let repeat: Bool = msg_send![event, isARepeat];
             repeat.as_bool()
         });
-        let context = SNAPSHOT.lock().unwrap_or_else(|e|e.into_inner()).as_ref().and_then(|s|s.context);
+        // The next tick can install a newer snapshot before draining this press. Keep the direction
+        // that supplied the displayed title alongside the context serial from that same snapshot.
+        let tag = tag as i32;
+        let (context, library) = {
+            let shown = SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+            (shown.as_ref().and_then(|s| s.context), library_route(tag, shown.as_ref()))
+        };
         {
             let mut q = CMD_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            q.push(MenuCommand { tag: tag as i32, repeated, context });
+            q.push(MenuCommand { tag, library, repeated, context });
         }
         // v0.9.67 (F2 — the Wave-A verify's B-Y1): TELL THE TICK GOVERNOR. This queue is drained by
         // the tick, and since v0.9.66 the tick idles at 8 Hz when nothing is happening — and nothing
@@ -231,8 +238,9 @@ extern "C" fn action_cb(_this: *mut AnyObject, _cmd: Sel, sender: *mut AnyObject
         // same thing the winit event filter does before it lets a keypress proceed, so the tag we
         // just pushed is drained ≤16 ms from here. The lock is released FIRST (above): the snap
         // takes no lock of ours, but a callback that holds a mutex across an unrelated call is the
-        // shape this file's own defensive posture avoids. See `crate::note_menu_activity`.
-        crate::note_menu_activity();
+        // shape this file's own defensive posture avoids. See `crate::frame_control::note_menu_activity`.
+        crate::hands_clock::touch(std::time::Instant::now());
+        crate::frame_control::note_menu_activity();
     }));
     if run.is_err() {
         log_event("menubar: action handler panicked (recovered)");
@@ -635,7 +643,7 @@ unsafe fn try_install() -> Option<MenuRefs> {
         // main()'s flush tail instead of dying inside `terminate:`. (⌘W keeps the title-bar ×
         // semantics.) L21/L26: `enabled_for(TAG_QUIT)` is unconditional, which is now the exact
         // mirror of a handler that can never refuse — pinned by
-        // `a_scrim_bearing_modal_disables_the_two_panel_rows`.
+        // `a_scrim_bearing_modal_disables_the_panel_rows`.
         let n: isize = msg_send![app_sub, numberOfItems];
         let mut retargeted = false;
         for i in 0..n {
@@ -818,7 +826,7 @@ unsafe fn bump_wait(why: &str) {
 /// Called once per 16 ms tick on the UI thread: store the fresh snapshot (validation reads it),
 /// install the bar once muda's exists, RE-CHECK that the bar we installed into is still the one
 /// AppKit shows (v0.9.59 S1 ruling 1), re-apply titles/checks on state change, and return the
-/// clicked tags for the caller's dispatch.
+/// queued commands for the caller's dispatch.
 ///
 /// v0.9.60 (W2-1): `snap` is now OPTIONAL. `None` means the tick's cheap fingerprint
 /// ([`menubar_model::tick_fingerprint`]) says nothing the menu renders from has moved since the

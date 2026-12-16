@@ -15,8 +15,10 @@ cargo build --locked --release --bin falcon
 
 The portable Cargo configuration retains Windows static-CRT flags. Set `CARGO_TARGET_DIR` if you
 want build output outside this checkout. Do not set `SLINT_SCALE_FACTOR` while compiling: that
-changes generated UI geometry. The patched `vendor/winit`, `vendor/zune-jpeg` and `vendor/femtovg`
-directories are required, including their licences and original-file hash inventories. zune-jpeg
+changes generated UI geometry. Keep the patched `vendor/winit`, `vendor/jpeg-decoder`, `vendor/zune-jpeg`, `vendor/femtovg`,
+`vendor/i-slint-backend-winit`, `vendor/i-slint-renderer-femtovg` and `vendor/wgpu-hal` directories with their licences.
+`falcon/Cargo.toml` lists them under `[patch.crates-io]`. The winit and zune-jpeg copies also carry hash inventories of
+their original files (`scripts/winit-upstream-sha256.json`, `scripts/zune-jpeg-upstream-sha256.json`). zune-jpeg
 includes Falcon's independently written integer transpose. Keep `Cargo.lock` unchanged for a
 reproducible build.
 
@@ -44,7 +46,7 @@ archive. A local preparation tree has no published revision yet.
 Private camera photos and decoded photo tiles are absent. Portable synthetic tests still run.
 Real-camera, optional-codec and GPU checks print SKIP when their required inputs or hardware are
 unavailable; the test framework can count these returns as passes. Preserve those messages and
-report coverage separately. See [fixture setup](docs/testing/private-fixtures.md).
+report coverage separately. See [fixture setup](../testing/private-fixtures.md).
 
 The CPU JPEG fallback works without a developer CUDA installation. Falcon does not
 bundle CUDA/nvJPEG runtimes or an HEVC software decoder. Test each intended package on a clean
@@ -62,6 +64,19 @@ resources and records the toolchain, source revision and executable/lockfile/not
 It refuses a dirty or missing Git checkout and accepts no separately supplied executable. Extracted
 source archives can still use the normal Cargo build instructions above; the verified Windows
 package helper requires a Git checkout. Check the resulting app's launch before distributing it.
+
+The Windows helper runs both shader steps on the staged executable before it opens the zip.
+It includes the resulting `falcon-dx12.shaders` beside `Falcon.exe`. To run the steps by hand
+on the final executable, including any signing step, use these commands.
+
+```text
+python scripts/dx12-shaders.py make path/to/staged/falcon.exe
+python scripts/dx12-shaders.py check path/to/staged/falcon.exe
+```
+
+Both steps require a DirectX 12 device and the system FXC compiler. Either failure stops
+packaging before the zip exists. The check matches the executable digest and replays the starts
+in fresh processes. Every covered stage must reach presentation without a compiler call.
 
 Maintainers regenerate notices using cargo-about 0.9.2 and scripts/generate-notices.py; `--check`
 regenerates and compares without changing files. Unverified saved JSON is not accepted. A normal

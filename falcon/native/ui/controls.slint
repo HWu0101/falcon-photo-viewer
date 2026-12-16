@@ -1,8 +1,8 @@
-// v0.9.5 (ui.rs extraction series): the button/input controls (IconBtn, PillBtn,
-// TextField, ActionBtn) extracted VERBATIM from the slint! macro in src/ui.rs.
-// `export` added — they were macro-file-local; importers pull them by name.
+// The button and input controls (the zoom / focus-check readout, IconBtn, PillBtn, TextField,
+// ActionBtn); importers pull them by name.
 
 import { Theme, Tip } from "theme.slint";
+import { LibraryViewGlyph, FolderGlyph, PhotoViewGlyph, MenuGlyph, AaHairline } from "glyphs.slint";
 
     // v0.8.125 (C2 / design-sweep O3+Y73): THE zoom / focus-check readout, lifted out of the single
     // view's RAW panel so COMPARE can host the SAME control instead of a compare-only twin (the UI
@@ -12,9 +12,10 @@ import { Theme, Tip } from "theme.slint";
     // (`pct-valid`), and whether the full-res DETAIL frame is what is being shown (`detail-live`).
     // A tap toggles 1:1 / Fit — which is why this is a control and not a label.
     //
-    // `compact` is the compare CONTROL-BAR dialect: same words, same colour rule, same click, at
-    // that bar's 20px chip geometry beside its "Center" sibling instead of the panel's 30px block
-    // chip. ONE component, two host dialects (ledger L7) — not two designs.
+    // `compact` is the compare CONTROL-BAR dialect: same words, same colour rule, same click, as a
+    // chip beside its "Center" sibling instead of the panel's 30px block chip: 20 px high unless its
+    // host sets the height (the corner pill's zoom button, and the bar's with the new glass: 26 px).
+    // ONE component, two host dialects (ledger L7) — not two designs.
     export component FocusBadge inherits Rectangle {
         in property <int> pct: 100;
         in property <bool> pct-valid: true;   // G1: false = the % would describe another shot → "—"
@@ -29,7 +30,37 @@ import { Theme, Tip } from "theme.slint";
         // RAW-only shot or an unreadable header). DIMMED but still clickable: the handler's refusal
         // names WHICH of those two it is, and a greyed-out inert control could say neither (L21).
         in property <bool> available: true;
+        // Lane Z (glass trial, 13 November 2026): does the frame on screen CARRY the photograph's own
+        // resolution? False only on a RAW-only shot whose frame is smaller than its developed size (the
+        // RAW's ~1600 px embedded preview in Preview mode, a capped develop). The percentage is still
+        // true there, but neither the 1:1 claim nor "Loading…" (nothing sharper is on its way), so the
+        // word stays the zoom band's own "Zoomed". True = exactly as before.
+        in property <bool> full-res: true;
         in property <bool> compact: false;
+        // Glass trial, step 3 (branch `claude/glass-trial`): the left pill's dialect, "today's focus badge
+        // without its box" (BRIEF-3): the same words, number, click and text colours, no fill, no border, no
+        // padding, Inter 12 medium; where the boxed badge fills with the accent at a sharp 1:1, the bare text
+        // takes the accent instead (a stand-in nobody chose). False everywhere else = exactly as before.
+        in property <bool> bare: false;
+        // The bare dialect's resting text colour for the word AND the number (the owner, on the left pill:
+        // "the "Fit" text need to be brighter"): the host passes its value ink (#f7f7f7 over the glass,
+        // #cccccc on a frame without it). The accent at a sharp 1:1 and the warning colour while a zoomed
+        // photo still loads are kept. Unused by the boxed dialects.
+        in property <brush> bare-ink: Theme.text-dim;
+        // Brief 4, T6 (the owner on the left pill: "the zoom x% has no hover so make it look similar to the
+        // zoom fit button in AB compare"): the left pill now wears the COMPACT dialect (the Compare bar's
+        // button: outline, word left / number right, hover face) at its own height, and keeps the bright
+        // text as built: `host-ink` true = the word and the number rest in `bare-ink` (the pill's value
+        // ink) instead of the compact greys. The accent fill at a sharp 1:1 and the amber while a zoomed
+        // photo loads are the compact dialect's own. False everywhere else = exactly as before.
+        in property <bool> host-ink: false;
+        // The face is opaque (the accent fill at a sharp 1:1): the host's glass draws no backing under it.
+        out property <bool> face-solid: root.sharp && !root.bare;
+        // What the word and the number paint (named for the rig).
+        out property <brush> word-ink: root.sharp ? (root.bare ? Theme.accent : Theme.text-on-accent) : (root.softzoom ? Theme.warn : (root.bare || root.host-ink ? root.bare-ink : Theme.text-mute));
+        out property <brush> num-ink: root.sharp ? (root.bare ? Theme.accent : Theme.text-on-accent) : (root.softzoom ? Theme.warn : (root.bare || root.host-ink ? root.bare-ink : Theme.text-dim));
+        // What the face paints (named for the rig).
+        out property <brush> face: self.background;
         in property <bool> hit: true;         // M6 input gate
         callback clicked();
         // The badge is mount-gated in both hosts, and a destroyed TouchArea never fires
@@ -42,10 +73,10 @@ import { Theme, Tip } from "theme.slint";
         // N25: only claim SHARP 1:1 (solid accent "Focus 1:1") when the full-res detail is actually
         // shown. At 1:1 over the still-loading proxy → amber "Loading…" (no accent), so a sharpness
         // judgement is never made on an upscaled proxy.
-        property <bool> sharp: root.pct >= 100 && root.detail-live && root.pct-valid;
+        property <bool> sharp: root.pct >= 100 && root.detail-live && root.pct-valid && root.full-res;
         // `zoom > 1.0` too: the producers fall back to pct=100 when the base width is momentarily 0
         // (no layout yet), which would blink amber "Loading…" at Fit — nonsensical.
-        property <bool> softzoom: root.pct >= 100 && root.zoom > 1.0 && !root.detail-live && root.pct-valid;
+        property <bool> softzoom: root.pct >= 100 && root.zoom > 1.0 && !root.detail-live && root.pct-valid && root.full-res;
         // v0.8.96-audit (C3): the THIRD state — a latched failure must not read as a wait, because
         // the amber "Full-res unavailable — tap to retry" card is on screen in the very same frame.
         property <bool> stalled: root.softzoom && root.failed;
@@ -63,19 +94,19 @@ import { Theme, Tip } from "theme.slint";
         property <bool> fitloading: root.zoom <= 1.0 && root.pending;
         height: root.compact ? 20px : 30px;
         border-radius: root.compact ? Theme.radius-xs : Theme.radius-ctrl;
-        opacity: root.available ? 1.0 : 0.45;
+        opacity: root.available ? 1.0 : 0.35; // CL3 (14 November 2026): one switched-off level, 35 %
         // RAISED chip (M3) in the panel — a well vanished on dark photos; in the bar it wears the
         // bar's own chip material so it sits with its neighbours.
-        background: root.sharp ? Theme.accent
+        background: root.bare ? transparent : root.sharp ? Theme.accent
             : (root.compact ? (zta.has-hover ? Theme.hover : transparent)
                             : (zta.has-hover ? Theme.block-hover : Theme.block));
         border-width: root.compact ? 1px : 0px; // flat in the panel: accent TEXT signals 1:1
         border-color: root.sharp ? Theme.accent
-            : (root.softzoom ? Theme.warn : (root.compact ? Theme.border-strong : Theme.border));
+            : (root.softzoom ? Theme.warn : (root.compact ? Theme.border-strong : Theme.no-line));
         animate background { duration: Theme.anim; easing: ease; }
         fblay := HorizontalLayout {
-            padding-left: root.compact ? Theme.space-2 : Theme.space-3;
-            padding-right: root.compact ? Theme.space-2 : Theme.space-3;
+            padding-left: root.bare ? 0px : root.compact ? Theme.space-2 : Theme.space-3;
+            padding-right: root.bare ? 0px : root.compact ? Theme.space-2 : Theme.space-3;
             spacing: Theme.space-1;
             // `fbtext` is named for the rig: a Text's default accessible-label IS its text, so the
             // states are readable through the element finder — the only way a test can pin WHICH
@@ -87,26 +118,26 @@ import { Theme, Tip } from "theme.slint";
                     : (root.stalled ? @tr("falcon" => "Not sharp")
                     : (root.softzoom ? @tr("falcon" => "Loading…")
                     : (root.fitloading ? @tr("falcon" => "Loading…") : (root.zoom > 1.0 ? @tr("falcon" => "Zoomed") : @tr("falcon" => "Fit")))));
-                color: root.sharp ? Theme.text-on-accent : (root.softzoom ? Theme.warn : Theme.text-mute);
+                color: root.word-ink;
                 font-size: root.compact ? Theme.font-sm : Theme.font-md;
-                font-weight: root.compact ? 700 : 600;
+                font-weight: root.bare ? 500 : root.compact ? 700 : 600;
                 vertical-alignment: center; horizontal-stretch: 1;
             }
             // v0.8.126 (R7): `fbpct` / `fbunit` are named for the rig, like `fbtext` above - the
             // compact dialect is a FIXED-width chip flanked by two filename labels, so its widest
             // state has to be measurable rather than estimated. The percentage that feeds it is
-            // clamped producer-side (`tick::ZOOM_PCT_DISPLAY_MAX`); unclamped it is unbounded
+            // clamped producer-side (`comparison::ZOOM_PCT_DISPLAY_MAX`); unclamped it is unbounded
             // below source width and no fixed width could hold it.
             fbpct := Text {
                 text: root.pct-valid ? root.pct : "—";
-                color: root.sharp ? Theme.text-on-accent : (root.softzoom ? Theme.warn : Theme.text-dim);
+                color: root.num-ink;
                 font-size: root.compact ? Theme.font-sm : Theme.font-md;
-                font-weight: root.compact ? 700 : 600; vertical-alignment: center;
+                font-weight: root.bare ? 500 : root.compact ? 700 : 600; vertical-alignment: center;
             }
             fbunit := Text {
                 text: root.pct-valid ? "%" : "";
-                color: root.sharp ? Theme.text-on-accent : (root.softzoom ? Theme.warn : Theme.text-dim);
-                font-size: root.compact ? Theme.font-sm : Theme.font-md; vertical-alignment: center;
+                color: root.num-ink;
+                font-size: root.compact ? Theme.font-sm : Theme.font-md; font-weight: root.bare ? 500 : 400; vertical-alignment: center;
             }
         }
         zta := TouchArea {
@@ -123,19 +154,31 @@ import { Theme, Tip } from "theme.slint";
         in property <bool> hit: true;  // M6 (v0.8.19): hit-test gate — false = input passes THROUGH (fading immersive chrome); visuals untouched (unlike `enabled`, the P5 mute, which dims and still swallows)
         in property <length> radius: Theme.radius-sm;
         // Glyph buttons draw their hover/active wash as a centred rounded SQUARE (radius-sm) —
-        // the title-bar hover-square language scaled down (v0.7.1; was a circle). The title-bar
-        // buttons use `bar: true` for the larger 13px-radius square; `circle: false` = a plain
+        // the title-bar hover-square language scaled down (v0.7.1). The title-bar
+        // buttons use `bar: true` for the larger rounded square; `circle: false` = a plain
         // full-rect wash (rare).
         in property <bool> circle: true;
-        // v0.7.0 title-bar wash: a centred rounded-13px SQUARE, side = min(w,h) - 6px (3px in on the
-        // tight axis, matching the floating panels' 3px edge gap). Replaces both the circle wash and
-        // the full-height rectangular wash on every title-bar button.
+        // Only the fold arrow beside a folder picture stretches its wash vertically.
+        in property <length> wash-height: 0px;
+        // The title-bar wash: a rounded SQUARE inset 2px across and 4px down in its cell (36 x 36 in
+        // the 44px bar's 40px cell), its radius `Theme.radius` (12px) at that size and in proportion
+        // on a shorter bar: the one wash of every title-bar button. The reasons are at `barwash`.
         in property <bool> bar: false;
         // v0.8.17 (Fix C): true = the non-danger hover wash is the OPAQUE Theme.hover-flat (a body pixel-identical to the
         // translucent wash on solid-BASE hosts: title bar, panel headers, export sheet; kept artifact-safe if a lift ever returns).
         // false = keep the translucent Theme.hover (hosts over a DIFFERENT solid, e.g. the export preset
         // rows on Theme.block, where a base-flatten would mis-tint). Danger + active branches are unchanged.
         in property <bool> visible-flat-hover: true;
+        // A7 (16 November 2026; P1 B, the owner's pick: "the white 15 % wash, the app's one hover wash"): true while the
+        // button's host is glass or the soft edge (the host says so). Then the hover behind the icon is the
+        // translucent `Theme.hover` (white 15 %), whatever `visible-flat-hover` says, so the glass shows through it; the
+        // icon keeps its colour (IC13). A `danger` button keeps its red (the close button: today's, until the owner
+        // speaks). False: exactly as before.
+        in property <bool> on-glass: false;
+        // The wash's colour while `active` (and not under the pointer): the soft accent unless the host passes another. The
+        // title bar passes its chosen fill for its four panel buttons (toolbar.slint, `chosen-fill`: the title bar's light
+        // blue in "Glass pills" and "Dark pills").
+        in property <color> active-fill: Theme.accent-soft;
         // G11 (v0.8.44): optional delayed-tooltip label ("" = none). Reported to the shared Tip
         // channel from ta's `changed has-hover`; the window-root layer renders it after the dwell.
         in property <string> tip: "";
@@ -159,6 +202,9 @@ import { Theme, Tip } from "theme.slint";
             }
         }
         callback clicked;
+        // A right press on the button (the Folders panel's row arrows: a right click there copies the row's path, as
+        // on the rest of the row). Nothing happens where no host listens.
+        callback right-pressed;
         out property <bool> hovered: ta.has-hover; // exposed so hover-glass panels can OR child hovers
         // v0.8.65 (C3/M6): the button's absolute window x, for anchoring a menu under it (the Open…
         // menu). Read on the x=0 full-size TouchArea, NEVER this positioned root — Slint 1.17.0
@@ -170,8 +216,8 @@ import { Theme, Tip } from "theme.slint";
         // soft danger TINT so the danger-stroked glyph stays visible — the old solid Theme.danger
         // flooded red-on-red and the icon vanished (user report, W3c). The RECTANGULAR danger wash
         // (circle: false — the Windows-convention title-bar close) keeps the solid red.
-        property <color> wash: !root.enabled ? transparent : (ta.has-hover ? (root.danger ? (root.use-circle ? Theme.danger-soft : Theme.danger) : (root.visible-flat-hover ? Theme.hover-flat : Theme.hover))
-                                            : (root.active ? (Theme.accent-soft) : transparent)); // H4 + P5: disabled shows no wash
+        property <color> wash: !root.enabled ? transparent : (ta.has-hover ? (root.danger ? (root.use-circle ? Theme.danger-soft : Theme.danger) : (root.visible-flat-hover && !root.on-glass ? Theme.hover-flat : Theme.hover))
+                                            : (root.active ? root.active-fill : transparent)); // H4 + P5: disabled shows no wash
         border-radius: root.radius;
         opacity: root.enabled ? 1.0 : 0.35; // P5: disabled = muted glyph (colour-agnostic; the child Path owns its colour)
         background: (root.use-circle || root.bar) ? transparent : root.wash;
@@ -179,11 +225,12 @@ import { Theme, Tip } from "theme.slint";
         if root.use-circle : iconwash := Rectangle {
             // v0.7.1: the glyph wash is a rounded SQUARE at radius-sm (the title-bar square language,
             // scaled down), slightly larger than the old circle (min-4 vs min-6) — user request.
-            width: min(root.width, root.height) - 4px; height: self.width; border-radius: Theme.radius-sm;
+            width: min(root.width, root.height) - 4px;
+            height: root.wash-height > 0px ? root.wash-height : self.width;
+            border-radius: Theme.radius-sm;
             x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
             background: root.wash;
             animate background { duration: Theme.anim; easing: ease; }
-            // v0.8.14 (Item 3): press-lift on the glyph hover SQUARE (black shadow; every IconBtn consumer -- panel close/minimise + title-bar buttons)
         }
         if root.bar : barwash := Rectangle {
             // EQUAL PERCEIVED spacing on ALL four sides AND a TRUE SQUARE (owner rulings, v0.8.180
@@ -199,14 +246,13 @@ import { Theme, Tip } from "theme.slint";
             x: 2px; y: 4px;
             width: parent.width - 4px;
             height: parent.height - 8px;
-            // The hover-square language (H3: tokenized; 12px since the L41 even-radius pass — the old
-            // "13px" here was that pass's ghost). 2026-09-25 (owner, Mac title-bar toolbar): the radius
-            // keeps the 36px square's proportion when the bar is shorter — 36 → 12 (Windows, unchanged),
-            // 30 → 10 (the Mac's 38 pt title bar) — rounded to an even value (L41).
+            // The hover-square language (H3: tokenized, `Theme.radius`, 12px — even, the L41 rule).
+            // 2026-09-25 (owner, Mac title-bar toolbar): the radius keeps the 36px square's proportion
+            // when the bar is shorter — 36 → 12 (Windows), 30 → 10 (the Mac's 38 pt title bar) —
+            // rounded to an even value (L41).
             border-radius: Math.round(Theme.radius * (self.height / 36px) / 2px) * 2px;
             background: root.wash;
             animate background { duration: Theme.anim; easing: ease; }
-            // v0.8.14 (Item 3): press-lift on the 38px title-bar hover SQUARE (black shadow -- stays black on the danger close button)
         }
         ta := TouchArea {
             enabled: root.hit;
@@ -215,7 +261,7 @@ import { Theme, Tip } from "theme.slint";
             // enter/leave order is not guaranteed, so a late leave must not clobber B's fresh tip.
             // v0.8.45 (Fix 2): cx reads SELF (this TouchArea, x=0 in root, width 100%) — Slint
             // 1.17.0's absolute-position on a layout-positioned component root double-counts the
-            // element's own x (cx drifted by exactly the button's x; rig: tipgeom_tests.rs). Every
+            // element's own x (cx drifted by exactly the button's x; rig: tipgeom_title_bar_tests.rs). Every
             // proven call site (menus/drags) reads it on an x=0 TouchArea — same rule here.
             changed has-hover => {
                 if (root.tip != "") {
@@ -224,6 +270,9 @@ import { Theme, Tip } from "theme.slint";
                 }
             }
             clicked => { if (root.enabled) { root.clicked(); } }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) { root.right-pressed(); }
+            }
         }
         @children
     }
@@ -234,9 +283,12 @@ import { Theme, Tip } from "theme.slint";
         in property <string> text;
         in property <bool> danger: false;
         in property <bool> enabled: true;
-        // Idle fill: the universal dark well — visible on base AND block, so the old per-context
-        // rest-fill overrides ("well-on-card" vs "on-panel deviation") are gone (v0.7.0 / D4).
-        in property <color> rest-fill: Theme.well;
+        // Idle fill: the universal dark well — visible on base AND block, so no host needs a
+        // rest fill of its own (v0.7.0 / D4).
+        // A7 batch 2, the sweep (16 November 2026): on a big panel's glass (the host passes its `BigGlass` flag) dark glass
+        // 55: the rest fill, the white 10 % line and the one hover on glass over it. The danger red and the U3 rims stay.
+        in property <bool> glass: false;
+        in property <color> rest-fill: root.glass ? Theme.dark-glass : Theme.well;
         // ── v0.8.186 (U3, OWNER RULING): THE LINKAGE RIM, WITHOUT THE FILL ───────────────────────
         // "a blue rim around the same undo button in the events panel and the corresponding
         // notification, indicating it is the same thing/action, … and a similar light gray/white-ish
@@ -261,51 +313,195 @@ import { Theme, Tip } from "theme.slint";
         // linkage cue is the more specific statement — but it means `rim` silently overrides the
         // danger border, so a future danger pill that also wants a rim must say which it means.
         in property <int> rim: 0;
+        // An icon beside the words (the front page's card buttons "Show all in photo view" and "Show all in library"):
+        // 0 none (every other mount), 3 the Library's (`LibraryViewGlyph`), 6 the photo view's (`PhotoViewGlyph`), both
+        // in the icon grey as the Photo | Library switch draws them at rest, 6 px from the words; before them, or after
+        // them with `icon-after` (the owner, 1 December 2026: "the full show all in ... [icon]"). With no words the
+        // button is its icon alone. The codes are `ActionBtn`'s.
+        in property <int> icon: 0;
+        in property <bool> icon-after: false;
+        // A tooltip under the button ("" none): the full words of a button drawn in a shorter form.
+        in property <string> tip: "";
+        // The button's width for words `words` wide (0: the icon alone): what its layout gives it.
+        property <length> glyph-w: root.icon == 3 ? 22px : root.icon == 6 ? 18px : 0px;
+        public pure function fit(words: length) -> length {
+            return 2 * Theme.space-2 + root.glyph-w + (root.icon > 0 && words > 0 ? Theme.space-1h : 0px) + words;
+        }
         callback clicked;
         height: Theme.hit-compact;
         border-radius: Theme.radius-sm;
         // opaque: a filled rest chip (the toast "Undo"/"Show" actions were collapsing to bare text
         // once the outline went transparent — error-recovery affordances must stay visible; audit fix)
-        background: (ta.has-hover && root.enabled) ? (root.danger ? Theme.danger : Theme.well-hover)
+        property <brush> fill-now: (ta.has-hover && root.enabled) ? (root.danger ? Theme.danger : (root.glass ? Theme.dark-glass-hover : Theme.well-hover))
                                  : (root.rest-fill);
         border-width: 1px;
-        border-color: !root.enabled ? Theme.border
+        border-color: !root.enabled ? Theme.no-line
                     : (root.rim == 1 ? Theme.accent : (root.rim == 3 ? Theme.border-lift // v0.8.186 (U3); 3, not 2 — see the note above
-                    : (root.danger ? Theme.danger : Theme.border-strong))); // v0.8.18: restored the v0.8.10 constant border-strong rim (the v0.8.14 hover-null reverted with the lift family)
-        animate background { duration: Theme.anim; easing: ease; }
+                    : (root.danger ? Theme.danger : (root.glass ? Theme.dark-glass-rim : Theme.border-strong)))); // v0.8.18: restored the v0.8.10 constant border-strong rim (the v0.8.14 hover-null reverted with the lift family)
+        // The fade is on the component's own property, never on the inherited one itself: an `animate` on an inherited
+        // property of a component's top element makes the interface compiler copy the component into every use
+        // (`MenuItem`'s note in menu.slint).
+        animate fill-now { duration: Theme.anim; easing: ease; }
+        background: root.fill-now;
         HorizontalLayout {
             padding-left: Theme.space-2; padding-right: Theme.space-2;
-            Text {
-                text: root.text; color: root.enabled ? Theme.text : Theme.text-mute; font-size: Theme.font-sm; font-weight: 600;
+            spacing: root.icon > 0 && root.text != "" ? Theme.space-1h : 0px;
+            if root.icon > 0 && !root.icon-after : VerticalLayout {
+                alignment: center;
+                if root.icon == 3 : LibraryViewGlyph { tint: Theme.icon; }
+                if root.icon == 6 : PhotoViewGlyph { tint: Theme.icon; }
+            }
+            if root.text != "" || root.icon == 0 : Text {
+                text: root.text; color: root.enabled ? Theme.text : Theme.text.with-alpha(0.35); font-size: Theme.font-sm; font-weight: 600; // CL3 (14 November 2026, "35 % everywhere"): switched off = 35 % of the usual ink (was the third grey)
                 vertical-alignment: center; horizontal-alignment: center;
             }
+            if root.icon > 0 && root.icon-after : VerticalLayout {
+                alignment: center;
+                if root.icon == 3 : LibraryViewGlyph { tint: Theme.icon; }
+                if root.icon == 6 : PhotoViewGlyph { tint: Theme.icon; }
+            }
         }
-        ta := TouchArea { clicked => { if (root.enabled) { root.clicked(); } } }
+        ta := TouchArea {
+            // A click takes the button's own tooltip with it: the click may unmount the button under the resting pointer
+            // (a front page's pair shows the Library), and an unmounted button never reports the pointer leaving.
+            clicked => {
+                if (root.tip != "" && Tip.text == root.tip) { Tip.text = ""; Tip.cy = 0px; }
+                if (root.enabled) { root.clicked(); }
+            }
+            // The tooltip (`tip`), centred 6 px under the button; the unhover clears only a tip it still owns.
+            changed has-hover => {
+                if (root.tip != "") {
+                    if (self.has-hover) {
+                        Tip.text = root.tip; Tip.cx = self.absolute-position.x + root.width / 2;
+                        Tip.cy = self.absolute-position.y + root.height + 6px; Tip.above = false;
+                    } else if (Tip.text == root.tip) { Tip.text = ""; Tip.cy = 0px; }
+                }
+            }
+        }
     }
 
-    // Bordered numeric text field (resolution limits, custom fps, output sizes). ONE height / radius /
-    // fill / focus-ring so every input matches. Caller handles label + suffix in its own row.
+    // THE TEXT FIELD: ONE height / radius / fill / rim so every input matches. Two kinds, one component:
+    //  - NUMBERS (the default: resolution limits, custom fps, output sizes): digits only, the accent rim while it is
+    //    typed in. The caller handles label + suffix in its own row, and its `accepted` restores the keyboard focus.
+    //  - WORDS (`words: true`; the Folders panel's search field, 30 November 2026, the owner's board field `1627:1082`
+    //    and its active state `1640:861`): free text, two-way in `text`. As drawn: the well and the white 8 % rim, which
+    //    stays as it is while the field is typed in; a `MenuGlyph` at its left end (`lead-icon`; the glyph's box 10 px
+    //    in, the words 8 px after it); the placeholder in the grey ONLY while the field is empty AND not typed in (it
+    //    goes the moment the field takes the keyboard, where the caret stands instead); the caret the accent blue,
+    //    1.5 px wide and 16 px tall, drawn here (Slint 1.17 draws its own caret in the text's colour and offers no
+    //    other, so its own is given no width and this one stands at the place Slint reports, blinking as Slint's does:
+    //    half a second shown, half a second not, shown again at every keystroke); `trail` px kept free at the right end
+    //    for what the host puts there (its children: a key's words, a cancel button). Words longer than the field
+    //    scroll so the caret stays in view.
+    //    KEYS: `key(event)` sees every key press BEFORE the text does (a `FocusScope`'s capture, the one way Up, Down
+    //    and Enter can be taken from a single-line `TextInput`, which eats them): the host accepts the ones it acts on
+    //    (the search: Up, Down, Enter, Esc) and rejects the rest, which then type.
+    //    FOCUS: `focus-changed(bool)` on every change the field itself sees (the host turns composed input on and off
+    //    with it; a numbers field never does: digits need no IME). A field that is UNMOUNTED while it holds the
+    //    keyboard reports nothing: its host's own mount condition gives the keys back (main_window.slint,
+    //    `folders-panel-mounted`).
     export component TextField inherits Rectangle {
         in property <string> value;
         in property <length> field-width: 80px;
         in property <length> field-height: 30px;
         in property <bool> round: false;       // pill shape (radius = height/2) — the Figma speed-popup field
-        in property <brush> field-bg: Theme.well;
+        // A7 batch 2 (item 4): in a block on a big panel's glass, dark glass 55 (its fill and its white 10 % line).
+        in property <bool> glass: false;
+        in property <brush> field-bg: root.glass ? Theme.dark-glass : Theme.well;
+        in property <bool> words: false;
+        in-out property <string> text: root.value;
+        in property <string> placeholder;
+        in property <int> lead-icon: 0;        // a `MenuGlyph` kind (0: none)
+        in property <length> trail: 0px;       // the room kept free at the right end (0: the field's own 10 px)
+        out property <bool> focused: ti.has-focus;
+        out property <bool> hovered: fta.has-hover;
         callback accepted(string);
+        callback edited(string);
+        callback key(KeyEvent) -> EventResult;
+        callback focus-changed(bool);
+        // The field takes the keyboard, its caret after the last character. It says so itself (`tell`): a field that
+        // takes the keyboard while it is being made (its host's `init`) has the focus before Slint starts watching
+        // `has-focus`, so the `changed` handler below would never report it.
+        public function take-focus() {
+            ti.focus();
+            ti.set-selection-offsets(root.text.character-count, root.text.character-count);
+            root.tell(true);
+        }
+        property <bool> told;
+        function tell(on: bool) {
+            if (on != root.told) { root.told = on; root.focus-changed(on); }
+        }
         width: root.field-width;
         height: root.field-height;
-        border-radius: root.round ? root.field-height / 2 : Theme.radius-sm;
+        border-radius: root.round ? root.field-height / 2 : root.words ? Theme.radius-ctrl : Theme.radius-sm;
         background: root.field-bg;
         border-width: 1px;
-        border-color: ti.has-focus ? Theme.accent : Theme.border-strong;
-        ti := TextInput {
-            x: 10px; width: parent.width - 20px; vertical-alignment: center;
-            color: Theme.text; font-size: Theme.font-md;
-            input-type: number; single-line: true;
-            text: root.value;
-            // NOTE: the caller's `accepted` must restore keyboard focus (keys.focus()) — a bare
-            // clear-focus() from this nested component drops focus to nowhere, killing arrow-key nav.
-            accepted => { root.accepted(self.text); }
+        border-color: root.words ? Theme.border-strong : ti.has-focus ? Theme.accent : (root.glass ? Theme.dark-glass-rim : Theme.border-strong);
+        property <length> text-x: root.lead-icon > 0 ? 32px : 10px;
+        property <length> caret-x;
+        property <bool> caret-on: true;
+        // The icon at its left end: with the new glass in the icon grey (IC13, the owner, 14 November 2026: "#e8e8e8 on
+        // solid surfaces, #f7f7f7 on glass and the soft edge", "All of them"), `icon-glass` on the dark glass 55 it
+        // sits on in a big panel's block and `icon` on the solid well; legacy blur keeps its grey.
+        if root.lead-icon > 0 : MenuGlyph {
+            kind: root.lead-icon; weight: 1.5px; tint: !Theme.new-glass ? Theme.text-mute : root.glass ? Theme.icon-glass : Theme.icon;
+            x: 10px; y: (parent.height - self.height) / 2;
+        }
+        fta := TouchArea {
+            enabled: root.words;
+            mouse-cursor: root.words ? MouseCursor.text : MouseCursor.default;
+            // A press beside the words (on the glyph, past the last character) takes the keyboard as a press on them does.
+            clicked => { root.take-focus(); }
+            FocusScope {
+                focus-on-click: false; focus-on-tab-navigation: false;
+                capture-key-pressed(e) => { return root.words ? root.key(e) : EventResult.reject; }
+                tclip := Rectangle {
+                    x: root.text-x; width: parent.width - root.text-x - (root.trail > 0px ? root.trail : 10px);
+                    clip: root.words;
+                    ti := TextInput {
+                        x: 0px;
+                        width: root.words ? max(parent.width, self.preferred-width) : parent.width;
+                        height: 100%; vertical-alignment: center;
+                        color: Theme.text; font-size: Theme.font-md;
+                        input-type: root.words ? InputType.text : InputType.number; single-line: true;
+                        // Slint's own caret: none in a words field (the blue one below stands for it); in a numbers field
+                        // the 1 px both of Falcon's widget styles give it (fluent on Windows, cupertino on a Mac).
+                        text-cursor-width: root.words ? 0px : 1px;
+                        text <=> root.text;
+                        // NOTE: the caller's `accepted` must restore keyboard focus (keys.focus()) — a bare
+                        // clear-focus() from this nested component drops focus to nowhere, killing arrow-key nav.
+                        accepted => { root.accepted(self.text); }
+                        edited => { root.caret-on = true; root.edited(self.text); }
+                        cursor-position-changed(at) => {
+                            root.caret-x = at.x;
+                            root.caret-on = true;
+                            if (root.words) {
+                                if (at.x + self.x < 0px) { self.x = -at.x; }
+                                else if (at.x + self.x > parent.width - 2px) { self.x = parent.width - 2px - at.x; }
+                            }
+                        }
+                        changed has-focus => { root.caret-on = true; root.tell(self.has-focus); }
+                    }
+                    if root.words && ti.has-focus && root.caret-on : caret := AaHairline {
+                        x: ti.x + root.caret-x; y: (parent.height - self.height) / 2;
+                        width: 1.5px; height: 16px;
+                        vertical: true; weight: 1.5px; tint: Theme.accent;
+                    }
+                }
+            }
+            // The host's own parts (the search field's key words and its cancel button) are part of the field: the
+            // pointer on them is the pointer on the field (`hovered`), so a press on them is not a press beside it.
+            @children
+        }
+        if root.words && root.text == "" && !ti.has-focus : Text {
+            x: root.text-x; height: 100%; vertical-alignment: center;
+            text: root.placeholder;
+            color: Theme.text-mute; font-size: Theme.font-md;
+        }
+        Timer {
+            interval: 500ms;
+            running: root.words && ti.has-focus;
+            triggered => { root.caret-on = !root.caret-on; }
         }
     }
 
@@ -324,7 +520,7 @@ import { Theme, Tip } from "theme.slint";
         //
         // The rim grammar the ruling points at is THIS component's own: an enabled action states
         // its colour on the border (`Theme.danger` on Move rejected, `Theme.accent-web` on Export
-        // displayed) and drops to `Theme.border` — which is transparent, i.e. no rim at all — the
+        // displayed) and drops to `Theme.no-line` — which is transparent, i.e. no rim at all — the
         // moment it is disabled. What those two ALSO do is tint their rest fill (`danger-soft` /
         // `accent-web-soft`), and the ruling explicitly does not want that here. So the colour is
         // split off the variant: `rim` overrides the BORDER only, inside the enabled arm, leaving
@@ -340,34 +536,140 @@ import { Theme, Tip } from "theme.slint";
         // The label's own width, for a caller that sizes the button to fit it (the welcome footer
         // under Settings → Developer → Widen controls to fit text).
         out property <length> label-width: label-text.preferred-width;
+        // An icon beside the label, 6 px from it, icon and label centred together: 0 none (every other mount). The front
+        // page's two heading buttons "Show all in photo view" and "Show all in library": 3 the Library's
+        // (`LibraryViewGlyph`), 6 the photo view's (`PhotoViewGlyph`), both in the icon grey as the Photo | Library switch
+        // draws them at rest. The Folders panel's two open buttons (29 November 2026; the owner's board, section C5,
+        // "one blue fill one blue outline"): 4 the folder (`FolderGlyph`, 16 px), 5 the photo (`PhotoViewGlyph`, its
+        // 18 px box), in the label's ink. Before the label, or after it with `icon-after` (the owner, 1 December 2026:
+        // "the full show all in ... [icon]"); with no label the button is its icon alone.
+        in property <int> icon: 0;
+        in property <bool> icon-after: false;
+        property <length> glyph-w: root.icon == 3 ? 22px : root.icon == 4 ? 16px : (root.icon == 5 || root.icon == 6) ? 18px : 0px;
+        // The icon's room: its box and the gap to the label.
+        out property <length> icon-width: root.icon == 0 ? 0px : root.glyph-w + (root.label == "" ? 0px : Theme.space-1h);
+        property <length> group-x: (root.width - label-text.width - root.icon-width) / 2;
+        property <length> icon-x: root.icon-after ? root.group-x + label-text.width + root.icon-width - root.glyph-w : root.group-x;
+        // The button's width for a label `words` wide (0: the icon alone), as a caller that fits it sizes it.
+        public pure function fit(words: length) -> length {
+            return root.glyph-w + (root.icon > 0 && words > 0 ? Theme.space-1h : 0px) + words + 2 * Theme.space-3;
+        }
+        // A tooltip under the button ("" none): the full words of a button drawn in a shorter form.
+        in property <string> tip: "";
+        // The label's size (`Theme.font-md` everywhere else; the Folders panel's open buttons `Theme.font-body`, 13 px,
+        // as drawn).
+        in property <length> label-size: Theme.font-md;
+        // The OUTLINED button (the Folders panel's "Open image…", the board's C5): at rest the neutral rest fill (the dark
+        // glass on a big panel's glass, the well otherwise) inside a 1.5 px accent line, the label and its icon in the
+        // accent; under the pointer the accent fill and the on-accent ink, as every accent action.
+        in property <bool> outline: false;
+        // A label that may be longer than the button (the Folders panel's "Show folders next to …", a folder's name in
+        // it): with `inset` set (0 or more) the label and its icon keep `inset` from each side and a longer label ends
+        // in "…". Unset (-1, every other button): the label keeps its own width, as before.
+        in property <length> inset: -1px;
         callback clicked;
+        // A7 batch 2, the sweep (16 November 2026): on a big panel's glass (the host passes its `BigGlass` flag) the
+        // neutral parts are dark glass 55: the ghost's rest and a switched-off button's fill, the ghost's white 10 % line
+        // and the one hover on glass over it. The accent, danger and warn tints, fills and rims stay.
+        in property <bool> glass: false;
+        property <color> well-c: root.glass ? Theme.dark-glass : Theme.well;
         height: 34px;
         border-radius: Theme.radius-ctrl;
         property <color> base: root.variant == 1 ? Theme.danger
-                             : (root.variant == 2 ? Theme.well-hover
+                             : (root.variant == 2 ? (root.glass ? Theme.dark-glass-hover : Theme.well-hover)
                              : (root.variant == 3 ? Theme.warn
                              : (root.web ? Theme.accent-web : Theme.accent)));
         // variant 2 (Cancel family): rest = the DARK WELL + hairline (v0.7.2 — the old transparent
         // rest made every idle Cancel invisible, user-caught), hover = the solid well-hover lift.
-        background: !root.enabled ? Theme.well
+        property <brush> fill-now: !root.enabled ? root.well-c
                   : root.primary ? (ta.has-hover ? root.base.darker(0.18) : root.base)
+                  : (root.outline && !ta.has-hover) ? root.well-c
                   : (ta.has-hover ? root.base
                   : (root.variant == 1 ? Theme.danger-soft
-                  : (root.variant == 2 ? Theme.well
+                  : (root.variant == 2 ? root.well-c
                   : (root.variant == 3 ? Theme.warn-soft
                   : (root.web ? Theme.accent-web-soft : Theme.accent-soft)))));
-        border-width: 1px;
-        border-color: !root.enabled ? Theme.border
+        border-width: root.outline ? 1.5px : 1px;
+        border-color: !root.enabled ? Theme.no-line
                     : (root.rim == 1 ? Theme.accent : (root.rim == 2 ? Theme.danger // v0.8.163 (§7 item 4): the rim-only override, enabled-arm ONLY
-                    : (root.variant == 1 ? Theme.danger : (root.variant == 2 ? Theme.border-strong : (root.variant == 3 ? Theme.warn : root.base))))); // v0.8.18: restored the v0.8.10 variant-2 constant border-strong (the v0.8.14 hover-null reverted with the lift family)
-        animate background { duration: Theme.anim; easing: ease; }
+                    : (root.variant == 1 ? Theme.danger : (root.variant == 2 ? (root.glass ? Theme.dark-glass-rim : Theme.border-strong) : (root.variant == 3 ? Theme.warn : root.base))))); // v0.8.18: restored the v0.8.10 variant-2 constant border-strong (the v0.8.14 hover-null reverted with the lift family)
+        // The fade is on the component's own property, never on the inherited one itself: an `animate` on an inherited
+        // property of a component's top element makes the interface compiler copy the component into every use
+        // (`MenuItem`'s note in menu.slint).
+        animate fill-now { duration: Theme.anim; easing: ease; }
+        background: root.fill-now;
         // v0.8.46: the v0.8.38 G5 Enter-target ring (hairline inset marker) was REMOVED here —
         // owner-revoked ("remove this blue line design"). Enter mappings + the G5 severity ladder stay.
+        // The label's ink (and the open buttons' icons'): switched off 35 % of the text white; the accent on an outlined
+        // button at rest; the on-accent ink on a filled one.
+        property <color> ink: !root.enabled ? Theme.text.with-alpha(0.35)
+            : ((root.primary || ta.has-hover) ? (root.variant == 3 ? Theme.text-on-star : Theme.text-on-accent)
+            : (root.outline ? Theme.accent : Theme.text));
         label-text := Text {
             text: root.label;
-            color: !root.enabled ? Theme.text-mute : ((root.primary || ta.has-hover) ? (root.variant == 3 ? Theme.text-on-star : Theme.text-on-accent) : Theme.text);
-            font-size: Theme.font-md; font-weight: 600;
-            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            // CL3 (14 November 2026, "35 % everywhere"): switched off = 35 % of the usual ink (was the third grey); a switched-off button sits on the dark
+            // well whatever its variant, where its ink is the text white (a dark on-gold ink would vanish there).
+            color: root.ink;
+            font-size: root.label-size; font-weight: 600;
+            width: root.inset < 0 ? self.preferred-width : min(self.preferred-width, max(0px, parent.width - root.icon-width - 2 * root.inset));
+            overflow: elide;
+            x: root.icon-after ? root.group-x : root.group-x + root.icon-width; y: (parent.height - self.height) / 2;
         }
-        ta := TouchArea { clicked => { if (root.enabled) { root.clicked(); } } }
+        if root.icon == 3 : libicon := LibraryViewGlyph {
+            x: root.icon-x; y: Theme.view-y(parent.height, self.height);
+            tint: Theme.icon;
+        }
+        if root.icon == 4 : FolderGlyph {
+            width: 16px; height: 16px;
+            x: root.icon-x; y: Theme.view-y(parent.height, self.height);
+            tint: root.ink;
+        }
+        if root.icon == 5 || root.icon == 6 : photoicon := PhotoViewGlyph {
+            x: root.icon-x; y: Theme.view-y(parent.height, self.height);
+            tint: root.icon == 6 ? Theme.icon : root.ink;
+        }
+        ta := TouchArea {
+            // A click takes the button's own tooltip with it: the click may unmount the button under the resting pointer
+            // (a front page's pair shows the Library), and an unmounted button never reports the pointer leaving.
+            clicked => {
+                if (root.tip != "" && Tip.text == root.tip) { Tip.text = ""; Tip.cy = 0px; }
+                if (root.enabled) { root.clicked(); }
+            }
+            // The tooltip (`tip`), centred 6 px under the button; the unhover clears only a tip it still owns.
+            changed has-hover => {
+                if (root.tip != "") {
+                    if (self.has-hover) {
+                        Tip.text = root.tip; Tip.cx = self.absolute-position.x + root.width / 2;
+                        Tip.cy = self.absolute-position.y + root.height + 6px; Tip.above = false;
+                    } else if (Tip.text == root.tip) { Tip.text = ""; Tip.cy = 0px; }
+                }
+            }
+        }
+    }
+
+    // A8 (16 November 2026; A3, the owner's pick "A3; S1"): THE DIM BEHIND A DIALOG, ONE DEFINITION. The scrim's colour
+    // (`Theme.scrim`, #0a0a0a) at an alpha that depends only on the height in the window, y logical px from its top:
+    // a(y) = 0.40 + (170/255 - 0.40) * smoothstep(clamp(y / 110, 0, 1)), so 40 % at the top, the full 67 % (the scrim's own
+    // 0xaa) from 110 px down, no step anywhere (`tb_dialogs.dim_ramp`). The curve is drawn as 16 straight pieces between
+    // its values at every sixteenth of the 110 px (the largest gap to the curve 0.2 of 255, under the 1 of 255 the
+    // brief allows), only while `ramp` is true; false: today's flat scrim. `wy`: where this piece's top lies in the window
+    // (each dim from the stage's top; the piece over the title bar, drawn inside the bar under its items, from 0).
+    // The curve's piece and the flat piece below it meet on a whole screen pixel (`join`, 110 px rounded to the
+    // display's pixels): the flat piece is a plain rectangle, drawn by its exact coverage, and the curve's is a
+    // gradient, filled pixel by pixel, so a join inside a pixel (137.5 at 125 %) left a lighter line across the window.
+    // Pure paint: no TouchArea, so it never takes a click.
+    export component DialogDim inherits Rectangle {
+        in property <bool> ramp: false;
+        in property <length> wy: 0px;
+        property <length> join: Math.round(110px / 1px * Theme.device-scale) / Theme.device-scale * 1px;
+        clip: root.ramp;
+        background: root.ramp ? transparent : Theme.scrim;
+        if root.ramp : Rectangle {
+            y: -root.wy; width: 100%; height: root.join;
+            background: @linear-gradient(180deg, Theme.scrim.with-alpha(0.40000) 0%, Theme.scrim.with-alpha(0.40299) 6.25%, Theme.scrim.with-alpha(0.41146) 12.5%, Theme.scrim.with-alpha(0.42461) 18.75%, Theme.scrim.with-alpha(0.44167) 25%, Theme.scrim.with-alpha(0.46185) 31.25%, Theme.scrim.with-alpha(0.48438) 37.5%, Theme.scrim.with-alpha(0.50846) 43.75%, Theme.scrim.with-alpha(0.53333) 50%, Theme.scrim.with-alpha(0.55820) 56.25%, Theme.scrim.with-alpha(0.58229) 62.5%, Theme.scrim.with-alpha(0.60482) 68.75%, Theme.scrim.with-alpha(0.62500) 75%, Theme.scrim.with-alpha(0.64206) 81.25%, Theme.scrim.with-alpha(0.65521) 87.5%, Theme.scrim.with-alpha(0.66367) 93.75%, Theme.scrim.with-alpha(0.66667) 100%);
+        }
+        if root.ramp && root.height + root.wy > root.join : Rectangle {
+            y: max(0px, root.join - root.wy); width: 100%; height: root.height - self.y;
+            background: Theme.scrim;
+        }
     }

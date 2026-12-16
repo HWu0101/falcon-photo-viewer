@@ -1,0 +1,37 @@
+// Test-only probe (IC13, CL3, CL6; 14 November 2026, branch claude/glass-trial): the production glyphs, a menu
+// row and a star, with the inputs that decide their inks driven from the test, exposing the inks they paint.
+import { MenuItem } from "../../ui/menu.slint";
+import { MinimizeIcon, MagnifierIcon, CloseGlyph, ChevronGlyph, EllipsisGlyph, PinGlyph } from "../../ui/glyphs.slint";
+import { Star } from "../../ui/widgets.slint";
+
+export component IconInkProbe inherits Window {
+    in property <bool> on-glass: false;
+    in property <bool> hot: false;
+    in property <bool> enabled: true;
+    in property <bool> tight: false;
+    out property <color> menu-icon: mi.row-icon;
+    out property <color> menu-label: mi.label-ink;
+    // The Flag row while the photo is flagged (14 November 2026, "Blue and filled").
+    in property <bool> flag-on: false;
+    out property <color> flag-icon: fl.row-icon;
+    out property <brush> flag-fill: fl.row-icon-fill;
+    out property <color> flag-label: fl.label-ink;
+    out property <brush> minimize: mn.tint;
+    out property <color> magnifier: mg.ink;
+    out property <color> close-ink: cg.tint;
+    out property <brush> chevron: cv.tint;
+    out property <brush> ellipsis: el.tint;
+    out property <color> pin: pn.tint;
+    out property <color> star-empty: st.empty-ink;
+    VerticalLayout {
+        mi := MenuItem { text: "Rotate right"; icon: 1; enabled: root.enabled; tight: root.tight; }
+        fl := MenuItem { text: "Flag"; icon: 3; checked: root.flag-on; icon-on: root.flag-on; tight: root.tight; }
+        mn := MinimizeIcon { on-glass: root.on-glass; hot: root.hot; }
+        mg := MagnifierIcon { on-glass: root.on-glass; hot: root.hot; }
+        cg := CloseGlyph { width: 16px; height: 16px; }
+        cv := ChevronGlyph { }
+        el := EllipsisGlyph { }
+        pn := PinGlyph { width: 16px; height: 16px; }
+        st := Star { index: 1; rating: 0; }
+    }
+}

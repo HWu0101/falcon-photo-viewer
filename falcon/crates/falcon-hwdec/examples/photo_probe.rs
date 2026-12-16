@@ -153,7 +153,7 @@ fn windows_main() {
 
     // ── 2. dims ──
     println!("\n=== DIMS GATE — hw assembly vs the shipping WIC path ===");
-    println!("{:<22} {:<14} {:>12} {:>12}  {}", "file", "tier", "hw", "wic", "verdict");
+    println!("{:<22} {:<14} {:>12} {:>12}  verdict", "file", "tier", "hw", "wic");
     for (path, src) in &sources {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
         let Some(shot) = shot_for(path) else {
@@ -251,8 +251,8 @@ fn windows_main() {
     // ── 4. timing ──
     println!("\n=== TIMING — photo to final RGB, median of {reps} ===");
     println!(
-        "{:<22} {:<14} {:>10} {:>10} {:>10} {:>10}  {}",
-        "file", "tier", "hw ms", "dec+up", "asm+read", "wic ms", "speedup"
+        "{:<22} {:<14} {:>10} {:>10} {:>10} {:>10}  speedup",
+        "file", "tier", "hw ms", "dec+up", "asm+read", "wic ms"
     );
     for (path, src) in &sources {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
@@ -440,7 +440,7 @@ fn print_delta(a: &[u8], b: &[u8], w: u32, h: u32) {
 /// columns would find nothing at all on the rotated file, which is the one most likely to be wrong.
 #[cfg(windows)]
 fn seam_columns(src: &falcon_hwdec::TileSource) -> Vec<u32> {
-    let quarter = src.irot % 180 != 0;
+    let quarter = !src.irot.is_multiple_of(180);
     // In display space the seams that run vertically come from the mosaic's tile COLUMNS when the
     // image is upright, and from its tile ROWS when it is turned a quarter.
     let (pitch, count, extent) = if quarter {
@@ -512,6 +512,7 @@ fn split_by_columns(
     let (mut bmax, mut bsum, mut bn) = (0u32, 0u64, 0u64);
     for y in 0..h as usize {
         let row = y * w as usize * 3;
+        #[expect(clippy::needless_range_loop, reason = "`x` is also the pixel's byte offset into `a` and `b`, not only an index of `mask`")]
         for x in 0..w as usize {
             let o = row + x * 3;
             let d = (0..3)

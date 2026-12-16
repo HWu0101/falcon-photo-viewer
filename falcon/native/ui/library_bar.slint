@@ -1,0 +1,815 @@
+// The Library's own pieces of the title bar (mounted by toolbar.slint) and its bottom bar (mounted by roll.slint).
+
+import { Theme, Tip } from "theme.slint";
+import { PhotoViewGlyph, LibraryViewGlyph, SizeGlyph, UpGlyph } from "glyphs.slint";
+import { SolidPanel } from "panels.slint";
+import { TbGlassPiece } from "structs.slint";
+
+    // THE BAR'S SEG SLIDERS IN WHOLE REAL PIXELS (one rule, three switches: `FolderTimelineSwitch`, `LevelSwitch`,
+    // `SizeSwitch`; B4, 19 November 2026, the main session for the owner: "ONE distance, the same whole number of real
+    // pixels on all five sides"). A cell drawn `c` px wide is the nearest whole number of real pixels (`cell`); the one
+    // distance drawn `g` px is the whole number that keeps the track (`n` cells and `n + 1` distances) nearest its drawn
+    // width (`gap`); the track is those (`track`). The drawn sizes are named here once: the Folder | Timeline switch's
+    // side 72 px, the levels' cell 82.25 px, the size switch's step 36 px, the one distance 3 px. The bar reads the same
+    // numbers for its width in one row in Timeline (`LibraryBottomBar.timeline-row-w`) without mounting anything.
+    export global SegGeom {
+        out property <length> side: 72px;
+        out property <length> level-cell: 82.25px;
+        out property <length> size-step: 36px;
+        out property <length> distance: 3px;
+        public pure function cell(c: length) -> length {
+            return Math.round(c * Theme.device-scale / 1px) * 1px / Theme.device-scale;
+        }
+        public pure function gap(n: int, c: length) -> length {
+            return Math.round((n * c + (n + 1) * self.distance - n * self.cell(c)) * Theme.device-scale / ((n + 1) * 1px)) * 1px / Theme.device-scale;
+        }
+        public pure function track(n: int, c: length) -> length {
+            return n * self.cell(c) + (n + 1) * self.gap(n, c);
+        }
+    }
+
+    // THE PHOTO | LIBRARY SWITCH (17 November 2026; SPEC-B3-step6bc section 1.2 and 1.4, rulings 1, 2, 5 and 14; the
+    // owner, 3 November: "Title bar: in the Library, a two-way switch: Photo | Library", and of its look, 15 November:
+    // "the style of the 2-element seg slider instead of leaving a line in between", "the icon should always be
+    // perfectly centered, horizontally and vertically", "B · No glass, a flat blue wash"; 19 November 2026: "this is
+    // Falcon's own seg slider design, which means the spacing in all gaps are equal, and should be the same for the
+    // photo|library switch - it is simply a recolor/resize of the normal 2-element seg slider, and 40 for its height").
+    // While the view is Library it stands in the title bar's row where the filmstrip, grid and Library buttons stand
+    // in the photo view.
+    //  - `Seg`'s geometry (segs.slint) at its own size: two equal cells of `cell-width` (the window's `view-cell`,
+    //    main_window.slint, 34 px) and the same distance `gap` (2 px) from the track's edge to a cell on all four
+    //    sides and between the two cells: 2 + 34 + 2 + 34 + 2 = 74 px across, 26 px down (the title bar row's
+    //    height), corner 6. In REAL pixels, at every scale: the track's height is `Theme.even-px` of 26 px, the row's
+    //    (40 at 150 %); a cell's width is `Theme.view-near-px(cell-width)`, the nearest whole number of the icons'
+    //    parity (even, odd at 150 %); `gap` is ONE whole number, the one that keeps the track nearest its 74 px; the
+    //    track's width follows. Per scale (100, 125, 150, 175, 200 %): gap 2, 3, 3, 3, 4; cell 34 x 22, 42 x 28,
+    //    51 x 34, 60 x 40, 68 x 44; track 74 x 26, 93 x 34, 111 x 40, 129 x 46, 148 x 52.
+    //  - The thumb is the chosen cell (corner 4), FLAT in both looks and every step of "Title bar": no glass, no edge.
+    //    The accent at 16 % (`Theme.accent-soft`); in "Glass pills" and "Dark pills" the title bar's light blue
+    //    (`Theme.accent-title-bar`, the accent at 22 %; toolbar.slint, `chosen-fill`, has the owner's words). It
+    //    glides between the cells as `SegPill`'s handle does (`Theme.anim-fast`).
+    //  - `glass` true (the title bar on the soft edge, the new glass): the track is `Theme.dark-glass` (black 55 %); in
+    //    "Glass pills" a piece of the corner pills' glass instead, and in "Dark pills" the same black 55 % drawn by the
+    //    window just under the bar (`way`, below).
+    //    False (legacy blur): the solid well (`Theme.well`). In both looks the track has NO line on or inside its
+    //    edge, as `Seg`'s track (the owner, 19 November 2026: "I did not ask for a rim, so removed it"): the track's
+    //    own fill shows the one distance at its edges as between the cells.
+    //  - The icons: the chosen side's in `Theme.accent`, the other's in the look's icon ink, as every title-bar icon
+    //    (`SectionChip`'s `tone`, hud.slint): `Theme.icon-glass` (`#f7f7f7`) in the new glass, `Theme.icon` (`#e8e8e8`)
+    //    in legacy blur. Each
+    //    is centred across in its cell, exactly (both rooms equal in real pixels, measured by coverage: platform-tests
+    //    `stage_look_switch.rs`), and down by `Theme.view-y`: exactly centred, except at 150 %, where the drawings are
+    //    made for the middle of a real pixel and the 40 px track's middle is a whole one, so each stands half a real
+    //    pixel above it (the room above one real pixel less than the room below).
+    //  - The pointer over the cell that is not chosen brings the app's hover wash (`Theme.hover`) on that cell, as
+    //    `Seg`; a press has no look of its own. A tap picks the cell under it, a sideways drag the cell under the
+    //    finger (`SegPill`'s gesture, verbatim); the two meet at the middle of the gap between the cells.
+    //  - Each cell has its own tooltip, through the shared `Tip` channel (as `SectionChip`): written when the pointer
+    //    enters that cell's side, centred under the cell, and cleared when the pointer leaves or a pick is made (the
+    //    pick may unmount this switch, and an unmounted `TouchArea` reports no leave).
+    export component ViewSwitch inherits Rectangle {
+        in property <bool> library: true;   // the chosen side: true = Library, false = Photo
+        in property <bool> glass: false;
+        in property <bool> hit: true;       // input gate (the fading title bar)
+        in property <string> photo-tip: "";
+        in property <string> library-tip: "";
+        in property <length> cell-width;    // a cell's width before `Theme.view-near-px`: the window's `view-cell`
+        callback picked(bool);              // true = Library, false = Photo
+        // Settings, DEVELOPER, "Title bar" (toolbar.slint, `tb-way`; 0 on a solid bar): 1 "Glass pills", the track a piece of
+        // the corner pills' glass (`tb-slot`, no fill of its own; the glass's own look while the pointer is on the switch);
+        // 2 "Dark pills", the track's dark glass 55 drawn by the window just under the bar (`tb-slot` as a fill piece, so a
+        // dialog's dim lies over it as over way A's glass). In both the chosen cell is the title bar's light blue, flat.
+        // 0: as before.
+        in property <int> way: 0;
+        in property <int> tb-slot: -1;
+        property <float> hov-amt: ta.has-hover ? 1.0 : 0.0;
+        animate hov-amt { duration: Theme.anim; easing: ease; }
+        out property <length> cell: Theme.view-near-px(root.cell-width);
+        // The one distance (2 px) in whole real pixels: the number that keeps the track (two cells and three gaps)
+        // nearest its width as drawn, so it gives where whole pixels cannot hold the drawn 74 px.
+        out property <length> gap: Math.round((2 * root.cell-width + 3 * 2px - 2 * root.cell) * Theme.device-scale / 3px) * 1px / Theme.device-scale;
+        width: 2 * root.cell + 3 * root.gap; height: Theme.even-px(26px);
+        border-radius: Theme.radius-sm;
+        // (Way B: the track's dark fill is drawn at the window's level, `tbglass` as a fill.)
+        background: root.way == 1 ? (tbglass.ok ? transparent : Theme.dark-glass) : root.way == 2 ? transparent : root.glass ? Theme.dark-glass : Theme.well;
+        tbglass := TbGlassPiece {
+            x: 0; y: 0; width: root.width; height: root.height;
+            slot: root.tb-slot; shown: root.way != 0; glass: root.way == 1; fill: Theme.dark-glass;
+            radius: root.border-radius; hover: root.hov-amt; fade: root.opacity;
+        }
+        property <int> sel: root.library ? 1 : 0;
+        property <int> hov: ta.has-hover ? root.seg-at(ta.mouse-x) : -1;
+        property <int> drag-seg: -1;       // the last half reported in this drag
+        property <int> press-seg: -1;      // the half under the press (picked on a clean tap)
+        property <bool> committed: false;  // a sideways drag already picked in this gesture
+        pure function seg-at(mx: length) -> int {
+            return mx >= root.width / 2 ? 1 : 0;
+        }
+        function pick(i: int) {
+            if (Tip.text != "" && (Tip.text == root.photo-tip || Tip.text == root.library-tip)) { Tip.text = ""; }
+            root.picked(i == 1);
+        }
+        changed hov => {
+            if (root.hov == 0 && root.photo-tip != "") {
+                Tip.text = root.photo-tip; Tip.cx = ta.absolute-position.x + root.gap + root.cell / 2;
+            } else if (root.hov == 1 && root.library-tip != "") {
+                Tip.text = root.library-tip; Tip.cx = ta.absolute-position.x + root.width - root.gap - root.cell / 2;
+            } else if (Tip.text != "" && (Tip.text == root.photo-tip || Tip.text == root.library-tip)) {
+                Tip.text = "";
+            }
+        }
+        thumb := Rectangle {
+            x: root.gap + root.sel * (root.cell + root.gap); y: root.gap;
+            width: root.cell; height: root.height - 2 * root.gap;
+            border-radius: Theme.radius-xs;
+            background: root.way != 0 ? Theme.accent-title-bar : Theme.accent-soft;
+            animate x { duration: Theme.anim-fast; easing: ease-out; }
+        }
+        wash := Rectangle {
+            x: root.gap + (1 - root.sel) * (root.cell + root.gap); y: root.gap;
+            width: root.cell; height: root.height - 2 * root.gap;
+            border-radius: Theme.radius-xs;
+            background: (root.hov >= 0 && root.hov != root.sel) ? Theme.hover : transparent;
+        }
+        photo-icon := PhotoViewGlyph {
+            x: root.gap + (root.cell - self.width) / 2;
+            y: Theme.view-y(root.height, self.height);
+            tint: root.sel == 0 ? Theme.accent : (root.glass ? Theme.icon-glass : Theme.icon);
+        }
+        library-icon := LibraryViewGlyph {
+            x: root.width - root.gap - root.cell + (root.cell - self.width) / 2;
+            y: Theme.view-y(root.height, self.height);
+            tint: root.sel == 1 ? Theme.accent : (root.glass ? Theme.icon-glass : Theme.icon);
+        }
+        ta := TouchArea {
+            enabled: root.hit;
+            mouse-cursor: pointer;
+            moved => {
+                if (self.pressed
+                    && Math.abs(self.mouse-x - self.pressed-x) > Math.abs(self.mouse-y - self.pressed-y)
+                    && root.seg-at(self.mouse-x) != root.drag-seg) {
+                    root.drag-seg = root.seg-at(self.mouse-x);
+                    root.pick(root.drag-seg);
+                    root.committed = true;
+                }
+            }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                    root.press-seg = root.seg-at(self.mouse-x);
+                    root.drag-seg = root.press-seg;
+                    root.committed = false;
+                } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                    if (!root.committed && root.press-seg >= 0) { root.pick(root.press-seg); }
+                }
+            }
+        }
+    }
+
+    // THE FOLDER | TIMELINE SWITCH (17 November 2026; SPEC-B3-step6bc section 8, ruling 3 and item 8 of "The main
+    // session can settle"; the owner, 14 November: "a · A two-way switch like the levels' switch, the chosen side in
+    // the solid blue"; the two words are the owner's). The first control of the Library's bottom bar.
+    //  - `Seg`'s geometry, its equal gaps (the owner, 19 November 2026: "this is Falcon's own seg slider design, which
+    //    means the spacing in all gaps are equal", "yes for Folder | Timeline switch"): two sides of 72 px (`side-w`,
+    //    the drawn chosen side) and the same distance `gap` (3 px) from the track's edge to a side and between the two
+    //    sides: 3 + 72 + 3 + 72 + 3 = 153 px across, 34 px down. In REAL pixels, at every scale: a side's width is the
+    //    nearest whole number to 72 px (72 x 28 at every scale used today); `gap` is ONE whole number, the one that keeps
+    //    the track nearest its 153 px; the track's width follows. Per scale (100, 125, 150, 175, 200 %): gap 3, 4, 5, 5,
+    //    6 real pixels; side 72, 90, 108, 126, 144; track 153, 192, 231, 267, 306 (153, 153.6, 154, 152.57, 153 px).
+    //    At 150 % the two nearest gaps (4 and 5) are equally far from 153 px; `Math.round` takes 5, as `ViewSwitch`'s.
+    //    Down the SAME distance (the main session for the owner, 19 November 2026: "ONE distance, the same whole
+    //    number of real pixels on all five sides"): the side `gap` in from the track's top and bottom. The track's
+    //    height is its drawn 34 px in whole real pixels, rounded down where 34 px is not whole (`Theme.device-scale`
+    //    1.25 and 1.75), and the side's height gives: track 34, 42, 51, 59, 68 real pixels, side 28, 34, 41, 49, 56.
+    //  - The track's corner is 8 (`Theme.radius-ctrl`). `glass` true (the new glass): `Theme.dark-glass`
+    //    (black 55 %). False (legacy blur): the solid well (`Theme.well`), exactly as `Seg`'s track in the released
+    //    app (the Library in legacy blur is a theme: each surface as the app's own control of that kind has it). In
+    //    both looks NO line on or inside the track's edge, as `Seg`'s track (the owner, 19 November 2026: "I did not
+    //    ask for a rim, so removed it").
+    //  - The chosen side is a side's rectangle, corner 5: at x `gap` (Folder; 3 at 100 %) or `2 * gap + side-w`
+    //    (Timeline; 78 at 100 %). SOLID `Theme.accent` in both looks. It glides between its places as `Seg`'s handle
+    //    (`Theme.anim-fast`).
+    //  - The words: `Theme.font-md`, weight 600, the chosen one `Theme.text`, the other `Theme.text-dim`, each
+    //    centred on its side (39 and 114 px from the track's left at 100 %: the middle of the chosen side in each of
+    //    its two places, as `Seg` centres its words). Plain text until the Library's words are translated.
+    //  - `timeline` is the side the window asks for (`roll-timeline`, which Rust sets), and a pick calls `picked` with
+    //    the side; the window decides. The switch shows the side asked for, so its chosen side moves when Rust takes
+    //    the pick.
+    //  - `timeline-held` true: Timeline cannot be chosen. A click on it or a drag onto it picks nothing, the pointer
+    //    over it brings no wash, and its word is at 35 % (by its colour, as `Seg`'s dead labels). Nobody holds it since
+    //    the timeline is built (19 November 2026): the look stays here, and the levels' held cells (`LevelSwitch`) are
+    //    the same look.
+    //  - The pointer over a side that is not chosen and can be chosen brings the app's hover wash (`Theme.hover`) on
+    //    that side's rectangle, as `Seg` (mounted only then, so the rig can see it); a press has no look of its own. A
+    //    tap picks the side under it, a sideways drag the side under the finger (`Seg`'s gesture; the two halves meet
+    //    at the middle of the gap between the sides). No tooltip.
+    //  - DECLARED OPTIONS (29 November 2026, the Folders panel's "By folder | Merged", the owner: "Consistency! all
+    //    elements of the same type should follow the same set of patterns. same for the by folder | merged switch in
+    //    the folders panel."): `first-word` and `second-word` (the two sides' words; "Folder" and "Timeline" by
+    //    default) and `enabled` (false: the P5 mute of `Seg`, the kind's disabled look: the chosen side at 35 %, both
+    //    words at 35 %, no wash, and it swallows the pointer, picking nothing).
+    export component FolderTimelineSwitch inherits Rectangle {
+        in property <bool> timeline: false;      // the chosen side: false = Folder, true = Timeline
+        in property <bool> glass: Theme.new-glass; // the new glass (it follows the look; the bar hands its own on)
+        in property <bool> timeline-held: false;
+        in property <bool> live: true;           // takes the pointer (false: the bar hidden in the full view)
+        in property <string> first-word: "Folder";
+        in property <string> second-word: "Timeline";
+        in property <bool> enabled: true;        // false: the P5 mute (dimmed, swallows, picks nothing)
+        callback picked(bool);                   // true = Timeline, false = Folder
+        // A side's width in whole real pixels, the nearest to the drawn 72 px; the one distance (3 px) in whole real
+        // pixels, the number that keeps the track (two sides and three gaps) nearest its drawn 153 px (`SegGeom`).
+        out property <length> side-w: SegGeom.cell(SegGeom.side);
+        out property <length> gap: SegGeom.gap(2, SegGeom.side);
+        width: 2 * root.side-w + 3 * root.gap; height: Math.floor(34px * Theme.device-scale / 1px) * 1px / Theme.device-scale;
+        border-radius: Theme.radius-ctrl;
+        background: root.glass ? Theme.dark-glass : Theme.well;
+        property <int> sel: root.timeline ? 1 : 0;
+        property <int> hov: ta.has-hover && root.enabled ? root.side-at(ta.mouse-x) : -1;
+        property <int> drag-side: -1;      // the last side reported in this drag
+        property <int> press-side: -1;     // the side under the press (picked on a clean tap)
+        property <bool> committed: false;  // a sideways drag already picked in this gesture
+        pure function side-at(mx: length) -> int {
+            return mx >= root.width / 2 ? 1 : 0;
+        }
+        pure function can(i: int) -> bool {
+            return root.enabled && (i == 0 || !root.timeline-held);
+        }
+        function pick(i: int) {
+            if (root.can(i)) { root.picked(i == 1); }
+        }
+        side := Rectangle {
+            x: root.gap + root.sel * (root.side-w + root.gap); y: root.gap;
+            width: root.side-w; height: root.height - 2 * root.gap;
+            border-radius: Theme.radius-ctrl - 3px;
+            background: root.enabled ? Theme.accent : Theme.accent.with-alpha(0.35);
+            animate x { duration: Theme.anim-fast; easing: ease-out; }
+        }
+        if root.hov >= 0 && root.hov != root.sel && root.can(root.hov) : wash := Rectangle {
+            x: root.gap + root.hov * (root.side-w + root.gap); y: root.gap;
+            width: root.side-w; height: root.height - 2 * root.gap;
+            border-radius: Theme.radius-ctrl - 3px;
+            background: Theme.hover;
+        }
+        folder-word := Text {
+            text: root.first-word;
+            color: !root.enabled ? (root.sel == 0 ? Theme.text : Theme.text-dim).with-alpha(0.35) : root.sel == 0 ? Theme.text : Theme.text-dim;
+            font-size: Theme.font-md; font-weight: 600;
+            x: root.gap + (root.side-w - self.width) / 2; y: (root.height - self.height) / 2;
+        }
+        timeline-word := Text {
+            text: root.second-word;
+            color: !root.enabled ? (root.sel == 1 ? Theme.text : Theme.text-dim).with-alpha(0.35) : root.timeline-held ? Theme.text-dim.with-alpha(0.35) : root.sel == 1 ? Theme.text : Theme.text-dim;
+            font-size: Theme.font-md; font-weight: 600;
+            x: 2 * root.gap + root.side-w + (root.side-w - self.width) / 2; y: (root.height - self.height) / 2;
+        }
+        ta := TouchArea {
+            enabled: root.live;
+            moved => {
+                if (self.pressed
+                    && Math.abs(self.mouse-x - self.pressed-x) > Math.abs(self.mouse-y - self.pressed-y)
+                    && root.side-at(self.mouse-x) != root.drag-side) {
+                    root.drag-side = root.side-at(self.mouse-x);
+                    root.pick(root.drag-side);
+                    root.committed = true;
+                }
+            }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                    root.press-side = root.side-at(self.mouse-x);
+                    root.drag-side = root.press-side;
+                    root.committed = false;
+                } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                    if (!root.committed && root.press-side >= 0) { root.pick(root.press-side); }
+                }
+            }
+        }
+    }
+
+    // THE LEVELS (19 November 2026; PLAN-B4 section 2, LB48 to LB50, LB53 A and LB54; SPEC-B4-step6-drawings section 1;
+    // the owner, 19 November 2026: "Consistency! all elements of the same type should follow the same set of patterns").
+    // The bar's middle control, mounted only while Timeline is the side asked for: Years, Months, Days, All photos, left
+    // to right. Its kind is Falcon's seg slider, and it is `Seg`'s geometry (segs.slint, "the 3px rule") as
+    // `FolderTimelineSwitch` and `SizeSwitch` follow it in this bar:
+    //  - Four equal cells of 82.25 px (`cell-w`, the drawn chosen cell) and ONE distance `gap` (3 px) from the track's
+    //    edge to a cell and between the cells: 3 + 4 x 82.25 + 3 x 3 + 3 = 344 px as drawn, 34 px down. In REAL pixels,
+    //    by `FolderTimelineSwitch`'s rule (the cell and the gap whole, the track gives): a cell is the nearest whole
+    //    number to 82.25 px, `gap` the ONE whole number that keeps the track nearest its 344 px. Per scale (100, 125, 150,
+    //    175, 200 %): gap 3, 4, 5, 5, 6 real pixels; cell 82, 103, 123, 144, 165 (164.5 rounds up); track 343, 432, 517,
+    //    601, 690 (343, 345.6, 344.67, 343.43, 345 px). Down the same `gap` from the top and the bottom, on
+    //    `FolderTimelineSwitch`'s track height (34, 42, 51, 59, 68 real pixels; the cells 28, 34, 41, 49, 56 high).
+    //  - The track's look in each look, the chosen cell (corner 5, SOLID `Theme.accent` in both looks, its glide), the
+    //    words (`Theme.font-md`, weight 600, `Theme.text` on the chosen cell and `Theme.text-dim` on the others, each
+    //    centred on its cell), the hover wash on a cell that can be chosen and is not, the tap and the sideways drag
+    //    (the cells meet at the middle of the gap between them): `FolderTimelineSwitch`'s, value for value.
+    //  - `level` is the level the window asks for (`roll-timeline-level`: 0 All photos, 1 Days, 2 Months, 3 Years); the
+    //    cell counted from the left is 3 less it. A pick calls `picked` with the level; the window decides (Rust sets
+    //    `level` when it takes it).
+    //  - A LEVEL THAT IS NOT READY (its number not below `ready`, the window's `roll-levels-ready`: today Months and
+    //    Years) is held exactly as `FolderTimelineSwitch`'s held side: no wash under the pointer, its word at 35 % (by
+    //    its colour, as `Seg`'s dead labels), and a click on it or a drag onto it picks nothing.
+    //  - No tooltip. Plain words until the Library's words are translated.
+    export component LevelSwitch inherits Rectangle {
+        in property <int> level: 0;              // the level asked for: 0 All photos, 1 Days, 2 Months, 3 Years
+        in property <int> ready: 2;              // the levels below this number can be chosen
+        in property <bool> glass: Theme.new-glass; // the new glass (it follows the look; the bar hands its own on)
+        in property <bool> live: true;           // takes the pointer (false: the bar hidden in the full view)
+        callback picked(int);                    // the level picked
+        // A cell's width in whole real pixels, the nearest to the drawn 82.25 px; the one distance (3 px) in whole real
+        // pixels, the number that keeps the track (four cells and five distances) nearest its drawn 344 px (`SegGeom`).
+        out property <length> cell-w: SegGeom.cell(SegGeom.level-cell);
+        out property <length> gap: SegGeom.gap(4, SegGeom.level-cell);
+        width: 4 * root.cell-w + 5 * root.gap; height: Math.floor(34px * Theme.device-scale / 1px) * 1px / Theme.device-scale;
+        border-radius: Theme.radius-ctrl;
+        background: root.glass ? Theme.dark-glass : Theme.well;
+        property <int> sel: 3 - root.level;
+        property <int> hov: ta.has-hover ? root.cell-at(ta.mouse-x) : -1;
+        property <int> drag-cell: -1;      // the last cell reported in this drag
+        property <int> press-cell: -1;     // the cell under the press (picked on a clean tap)
+        property <bool> committed: false;  // a sideways drag already picked in this gesture
+        pure function cell-at(mx: length) -> int {
+            return clamp(Math.floor((mx - root.gap / 2) / (root.cell-w + root.gap)), 0, 3);
+        }
+        pure function cell-x(i: int) -> length {
+            return root.gap + i * (root.cell-w + root.gap);
+        }
+        pure function can(i: int) -> bool {
+            return 3 - i < root.ready;
+        }
+        function pick(i: int) {
+            if (root.can(i)) { root.picked(3 - i); }
+        }
+        chosen := Rectangle {
+            x: root.cell-x(root.sel); y: root.gap;
+            width: root.cell-w; height: root.height - 2 * root.gap;
+            border-radius: Theme.radius-ctrl - 3px;
+            background: Theme.accent;
+            animate x { duration: Theme.anim-fast; easing: ease-out; }
+        }
+        if root.hov >= 0 && root.hov != root.sel && root.can(root.hov) : wash := Rectangle {
+            x: root.cell-x(root.hov); y: root.gap;
+            width: root.cell-w; height: root.height - 2 * root.gap;
+            border-radius: Theme.radius-ctrl - 3px;
+            background: Theme.hover;
+        }
+        years-word := Text {
+            text: "Years";
+            color: !root.can(0) ? Theme.text-dim.with-alpha(0.35) : root.sel == 0 ? Theme.text : Theme.text-dim;
+            font-size: Theme.font-md; font-weight: 600;
+            x: root.cell-x(0) + (root.cell-w - self.width) / 2; y: (root.height - self.height) / 2;
+        }
+        months-word := Text {
+            text: "Months";
+            color: !root.can(1) ? Theme.text-dim.with-alpha(0.35) : root.sel == 1 ? Theme.text : Theme.text-dim;
+            font-size: Theme.font-md; font-weight: 600;
+            x: root.cell-x(1) + (root.cell-w - self.width) / 2; y: (root.height - self.height) / 2;
+        }
+        days-word := Text {
+            text: "Days";
+            color: !root.can(2) ? Theme.text-dim.with-alpha(0.35) : root.sel == 2 ? Theme.text : Theme.text-dim;
+            font-size: Theme.font-md; font-weight: 600;
+            x: root.cell-x(2) + (root.cell-w - self.width) / 2; y: (root.height - self.height) / 2;
+        }
+        all-word := Text {
+            text: "All photos";
+            color: !root.can(3) ? Theme.text-dim.with-alpha(0.35) : root.sel == 3 ? Theme.text : Theme.text-dim;
+            font-size: Theme.font-md; font-weight: 600;
+            x: root.cell-x(3) + (root.cell-w - self.width) / 2; y: (root.height - self.height) / 2;
+        }
+        ta := TouchArea {
+            enabled: root.live;
+            moved => {
+                if (self.pressed
+                    && Math.abs(self.mouse-x - self.pressed-x) > Math.abs(self.mouse-y - self.pressed-y)
+                    && root.cell-at(self.mouse-x) != root.drag-cell) {
+                    root.drag-cell = root.cell-at(self.mouse-x);
+                    root.pick(root.drag-cell);
+                    root.committed = true;
+                }
+            }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                    root.press-cell = root.cell-at(self.mouse-x);
+                    root.drag-cell = root.press-cell;
+                    root.committed = false;
+                } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                    if (!root.committed && root.press-cell >= 0) { root.pick(root.press-cell); }
+                }
+            }
+        }
+    }
+
+    // THE SIZE SWITCH (17 November 2026; SPEC-B3-step6bc section 9 and ruling 7; the owner, 3 November: "A view size
+    // switch sits beside it with 3 presets. Ctrl + mouse wheel still gives a custom size, and then no preset is lit."
+    // and "The size switch tooltips are `Small`, `Medium`, `Large`."). The second control of the Library's bottom bar.
+    //  - `tile-w` carries the window's size switch value. A pick asks for 94 (Small), 190 (Medium) or 357 (Large).
+    //  - The track is 120 x 34 as drawn, corner 8 (`Theme.radius-ctrl`), in each look exactly as
+    //    `FolderTimelineSwitch`'s: the new glass `Theme.dark-glass`, legacy blur `Theme.well`, and in both NO line on
+    //    or inside its edge.
+    //  - `FolderTimelineSwitch`'s rule (the main session for the owner, 19 November 2026: "ONE distance, the same
+    //    whole number of real pixels on all five sides"): three equal steps of 36 px (`step-w`, the drawn chosen step)
+    //    and ONE distance `gap` (3 px) from the track's edge to a step, between the steps and from the track's top and
+    //    bottom to a step: 3 + 3 x 36 + 2 x 3 + 3 = 120 px across at 100 %, the steps at x 3, 42 and 81 (`pitch` 39).
+    //    In REAL pixels at every scale: a step is the nearest whole number to 36 px, `gap` the ONE whole number that
+    //    keeps the track nearest its 120 px, and the track's width follows; its height is `FolderTimelineSwitch`'s.
+    //    Per scale (100, 125, 150, 175, 200 %): gap 3, 4, 5, 5, 6 real pixels; step 36, 45, 54, 63, 72 wide and 28, 34,
+    //    41, 49, 56 high; track 120, 151, 182, 209, 240 wide (120, 120.8, 121.33, 119.43, 120 px). At 150 % the two
+    //    nearest gaps (4 and 5) are equally far from 120 px; `Math.round` takes 5, as the bar's other two switches.
+    //  - The chosen step: corner 5, SOLID `Theme.accent` in both looks. It glides between steps in `Theme.anim-fast`.
+    //  - NO STEP LIT: wheel sizes between presets or beyond Large draw no chosen step, and the three
+    //    icons are `Theme.text-dim`. The chosen step fades out and in (`Theme.anim-fast`, its opacity); it fades in
+    //    AT its step (`glide` is false for that one move: no slide from the place it left).
+    //  - The icons (`SizeGlyph`, glyphs.slint, with the table of what lands where at each scale): `Theme.text` on
+    //    the chosen step, `Theme.text-dim` on the others, each centred on its step (21, 60 and 99 px from the
+    //    track's left, 17 px from its top, at 100 %) and moved to the nearest whole real pixel (`Theme.on-px`, in
+    //    window coordinates), so its tiles are sharp at every scale. The steps stand on whole real pixels at every
+    //    scale; where a step's centre and the icon's own size do not both allow a whole pixel, the icon stands half a
+    //    real pixel off the step's centre (the nearest whole pixel).
+    //  - The pointer over a step that is not chosen brings the app's hover wash (`Theme.hover`) on that step's
+    //    shape (mounted only then); a press has no look of its own. A tap picks the step under it, a sideways drag
+    //    the step under the finger (`Seg`'s gesture; the track's thirds).
+    //  - Tooltips, through the app's shared tooltip (`Tip`): `Small`, `Medium`, `Large`, centred on the step under
+    //    the pointer and standing ABOVE the bar (`Tip.above`: its lower edge on `tip-foot`, which the bar gives as
+    //    3 px above its own top edge, the mirror of the title bar's 3 px). Plain words until the Library's words are
+    //    translated. A positioned host: it resets `Tip.cy` and `Tip.above` when the pointer leaves, and the window
+    //    clears its tip when the Library is left under the pointer (`changed library-mounted`, main_window.slint).
+    export component SizeSwitch inherits Rectangle {
+        in property <length> tile-w: 190px;
+        in property <bool> glass: Theme.new-glass; // the new glass (it follows the look; the bar hands its own on)
+        in property <length> tip-foot: 0px;      // the tooltip's lower edge, in window px
+        in property <bool> live: true;           // takes the pointer (false: the bar hidden in the full view)
+        callback picked(length);                 // the tile width asked for: 94, 190 or 357 px
+        // A step's width in whole real pixels, the nearest to the drawn 36 px; the one distance (3 px) in whole real
+        // pixels, the number that keeps the track (three steps and four distances) nearest its drawn 120 px (`SegGeom`).
+        out property <length> step-w: SegGeom.cell(SegGeom.size-step);
+        out property <length> gap: SegGeom.gap(3, SegGeom.size-step);
+        width: 3 * root.step-w + 4 * root.gap; height: Math.floor(34px * Theme.device-scale / 1px) * 1px / Theme.device-scale;
+        border-radius: Theme.radius-ctrl;
+        background: root.glass ? Theme.dark-glass : Theme.well;
+        property <length> pitch: root.step-w + root.gap;
+        property <int> sel: root.tile-w == 94px ? 0 : root.tile-w == 190px ? 1 : root.tile-w == 357px ? 2 : -1;
+        property <int> place: 1;           // where the chosen step is, or was last (kept while no step is lit)
+        property <bool> was-lit: true;     // a step was lit before the last change
+        property <bool> glide: false;      // the move to `place` is a glide (from a lit step), not a fade-in in place
+        property <int> hov: ta.has-hover ? root.step-at(ta.mouse-x) : -1;
+        property <int> drag-step: -1;      // the last step reported in this drag
+        property <int> press-step: -1;     // the step under the press (picked on a clean tap)
+        property <bool> committed: false;  // a sideways drag already picked in this gesture
+        pure function step-at(mx: length) -> int {
+            return clamp(Math.floor(mx * 3 / root.width), 0, 2);
+        }
+        pure function word(i: int) -> string {
+            return i == 0 ? "Small" : i == 1 ? "Medium" : "Large";
+        }
+        function pick(i: int) {
+            root.picked(i == 0 ? 94px : i == 1 ? 190px : 357px);
+        }
+        init => { root.place = max(0, root.sel); root.was-lit = root.sel >= 0; }
+        changed sel => {
+            if (root.sel >= 0) { root.glide = root.was-lit; root.place = root.sel; }
+            root.was-lit = root.sel >= 0;
+        }
+        changed hov => {
+            if (root.hov >= 0) {
+                Tip.text = root.word(root.hov);
+                Tip.cx = root.absolute-position.x + root.gap + root.hov * root.pitch + root.step-w / 2;
+                Tip.cy = root.tip-foot;
+                Tip.above = true;
+            } else {
+                if (Tip.text == "Small" || Tip.text == "Medium" || Tip.text == "Large") { Tip.text = ""; }
+                Tip.cy = 0px;
+                Tip.above = false;
+            }
+        }
+        step := Rectangle {
+            x: root.gap + root.place * root.pitch; y: root.gap;
+            width: root.step-w; height: root.height - 2 * root.gap;
+            border-radius: Theme.radius-ctrl - 3px;
+            background: Theme.accent;
+            opacity: root.sel >= 0 ? 1 : 0;
+            animate x { duration: root.glide ? Theme.anim-fast : 0ms; easing: ease-out; }
+            animate opacity { duration: Theme.anim-fast; }
+        }
+        if root.hov >= 0 && root.hov != root.sel : wash := Rectangle {
+            x: root.gap + root.hov * root.pitch; y: root.gap;
+            width: root.step-w; height: root.height - 2 * root.gap;
+            border-radius: Theme.radius-ctrl - 3px;
+            background: Theme.hover;
+        }
+        // An icon's place in this switch: centred on step `i`, then on the nearest whole real pixel of the window.
+        pure function icon-x(i: int, w: length) -> length {
+            Theme.on-px(root.absolute-position.x + root.gap + i * root.pitch + (root.step-w - w) / 2) - root.absolute-position.x
+        }
+        pure function icon-y(h: length) -> length {
+            Theme.on-px(root.absolute-position.y + (root.height - h) / 2) - root.absolute-position.y
+        }
+        // The unchosen icons in the icon grey of their surface (IC13, the owner, 14 November 2026: "#e8e8e8 on solid
+        // surfaces, #f7f7f7 on glass and the soft edge", "All of them"): `icon-glass` on the bar's glass. Legacy blur
+        // keeps its grey (`text-dim`), as the Folders panel's icons do (the decision does not name legacy blur). The
+        // chosen icon stays the text white.
+        small := SizeGlyph {
+            n: 3; tint: root.sel == 0 ? Theme.text : (root.glass ? Theme.icon-glass : Theme.text-dim);
+            x: root.icon-x(0, self.width); y: root.icon-y(self.height);
+        }
+        medium := SizeGlyph {
+            n: 2; tint: root.sel == 1 ? Theme.text : (root.glass ? Theme.icon-glass : Theme.text-dim);
+            x: root.icon-x(1, self.width); y: root.icon-y(self.height);
+        }
+        large := SizeGlyph {
+            n: 1; tint: root.sel == 2 ? Theme.text : (root.glass ? Theme.icon-glass : Theme.text-dim);
+            x: root.icon-x(2, self.width); y: root.icon-y(self.height);
+        }
+        ta := TouchArea {
+            enabled: root.live;
+            moved => {
+                if (self.pressed
+                    && Math.abs(self.mouse-x - self.pressed-x) > Math.abs(self.mouse-y - self.pressed-y)
+                    && root.step-at(self.mouse-x) != root.drag-step) {
+                    root.drag-step = root.step-at(self.mouse-x);
+                    root.pick(root.drag-step);
+                    root.committed = true;
+                }
+            }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                    root.press-step = root.step-at(self.mouse-x);
+                    root.drag-step = root.press-step;
+                    root.committed = false;
+                } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                    if (!root.committed && root.press-step >= 0) { root.pick(root.press-step); }
+                }
+            }
+        }
+    }
+
+    // THE UP BUTTON (2 December 2026; the owner's NV5, 15 November 2026: "the back button can be replaced by an up button
+    // that takes the user to the 1st photo of the currently browsed folder(subfolder, not the whole year's top if opened
+    // a huge multilayered folder)", and its icon B, "the arrow up to a bar"; Figma parts `1046:40`, `1046:77`, card
+    // `1070:3753`). The bar's first control, at its left, 8 px before the Folder | Timeline switch, as the parts draw the
+    // button they replace. Not in the upper bar (`levels-only`).
+    //  - What it does: a click brings the slice the roll's top is in back to the roll's top, its heading where the
+    //    roll's first heading stands at its very top: the folder (or the combined group, or the folder of an expanded
+    //    group) as its heading names it, never the top of the whole Library. It is the floating heading's click
+    //    (roll_headings.rs, `up_heading_top`; roll_view.rs, `Seek::Heading`), from the bar. In the Timeline the slice is
+    //    the day (Days) or the year (Months), as their headings name them.
+    //  - `ready` (the window's `roll-up-ready`, which Rust sets each frame): false while the roll already stands at
+    //    that slice's first photo, and at the levels with no headings (All photos, Years). Then it is held exactly as
+    //    `FolderTimelineSwitch`'s held side: its icon at 35 % (by its colour), no wash under the pointer, and a click
+    //    does nothing (the button still takes the pointer, so nothing under it hears the press).
+    //  - Its look is the bar's controls' (the parts drew the button the size of the bar's tracks, 34 x 34): a square
+    //    as high as the switches' tracks in whole real pixels (34, 42, 51, 59, 68 at 100, 125, 150, 175, 200 %) and as
+    //    wide, corner 8 (`Theme.radius-ctrl`), the track's fill in each look (`Theme.dark-glass` with the new glass,
+    //    `Theme.well` with legacy blur), no line on or inside its edge. The pointer over it brings the app's hover wash
+    //    (`Theme.hover`) on the inner square the switches' cells take, the one distance in from every edge (`gap`,
+    //    3, 4, 5, 5, 6 real pixels), corner 5; a press has no look of its own.
+    //  - The icon (`UpGlyph`, 16 x 16) in the icons' grey of each look (`Theme.icon-glass` with the new glass,
+    //    `Theme.icon` with legacy blur: every icon in the brighter grey, IC13 "All of them"), centred on the button and
+    //    moved to the nearest whole real pixel (`Theme.on-px`, in window coordinates), as the size switch's icons.
+    //  - Its tooltip (`tip`, the bar's words: "Up to this folder's first photo", "... day's ...", "... year's ...";
+    //    none at All photos and Years), through the app's shared tooltip, centred on it and standing ABOVE the bar
+    //    (`Tip.above`, its lower edge on `tip-foot`), as the size switch's.
+    export component UpButton inherits Rectangle {
+        in property <bool> glass: Theme.new-glass; // the new glass (it follows the look; the bar hands its own on)
+        in property <bool> ready: true;
+        in property <bool> live: true;           // takes the pointer (false: the bar hidden in the full view)
+        in property <string> tip;
+        in property <length> tip-foot: 0px;      // the tooltip's lower edge, in window px
+        callback clicked;
+        out property <length> gap: SegGeom.gap(2, SegGeom.side);
+        height: Math.floor(34px * Theme.device-scale / 1px) * 1px / Theme.device-scale;
+        width: self.height;
+        border-radius: Theme.radius-ctrl;
+        background: root.glass ? Theme.dark-glass : Theme.well;
+        function show-tip() {
+            if (root.tip != "") {
+                Tip.text = root.tip;
+                Tip.cx = root.absolute-position.x + root.width / 2;
+                Tip.cy = root.tip-foot;
+                Tip.above = true;
+            }
+        }
+        changed tip => {
+            if (ta.has-hover) {
+                if (root.tip != "") { root.show-tip(); } else { Tip.text = ""; Tip.cy = 0px; Tip.above = false; }
+            }
+        }
+        if ta.has-hover && root.ready : wash := Rectangle {
+            x: root.gap; y: root.gap;
+            width: root.width - 2 * root.gap; height: root.height - 2 * root.gap;
+            border-radius: Theme.radius-ctrl - 3px;
+            background: Theme.hover;
+        }
+        icon := UpGlyph {
+            tint: root.ready ? (root.glass ? Theme.icon-glass : Theme.icon) : (root.glass ? Theme.icon-glass : Theme.icon).with-alpha(0.35);
+            x: Theme.on-px(root.absolute-position.x + (root.width - self.width) / 2) - root.absolute-position.x;
+            y: Theme.on-px(root.absolute-position.y + (root.height - self.height) / 2) - root.absolute-position.y;
+        }
+        ta := TouchArea {
+            enabled: root.live;
+            changed has-hover => {
+                if (self.has-hover) {
+                    root.show-tip();
+                } else {
+                    if (root.tip != "" && Tip.text == root.tip) { Tip.text = ""; }
+                    Tip.cy = 0px;
+                    Tip.above = false;
+                }
+            }
+            clicked => { if (root.ready) { root.clicked(); } }
+        }
+    }
+
+    // THE LIBRARY'S BOTTOM BAR (17 November 2026; SPEC-B3-step6bc section 7, ruling 15; the owner's sketch of
+    // 14 November, "1 · Beside the two buttons, the bar grows"). Mounted by `RollStage` (roll.slint), so only while the
+    // Library is shown: a small bar floating over the roll's lower edge, centred.
+    //  - Its size is its contents': 6 px padding all round (`pad`: in whole real pixels, the nearest to 6 px, so its
+    //    sliders stand on whole real pixels at every scale: 6, 8, 9, 11, 12 real pixels at 100, 125, 150, 175, 200 %),
+    //    its controls 34 px high (in whole real pixels: 34, 42, 51, 59, 68) and 8 px apart. In Folder: the Up button
+    //    (`UpButton`, 34 px square at 100 %), the Folder | Timeline switch (153 px) and the size switch (120 px), 335 x 46
+    //    at 100 %; the whole real pixels make it 336.8 x 46.4, 337.33 x 46, 334.29 x 46.29 and 335 x 46 px at 125, 150,
+    //    175 and 200 %. In Timeline the levels (`LevelSwitch`, 343 px at 100 %) stand after the switch, 8 px after it:
+    //    686 x 46 with Days or All photos; with Months or Years the size switch is not shown (the owner, 19 November 2026:
+    //    "hidden"): 558 x 46. The width follows its contents at
+    //    once (no animation: the bar has no rule of its own for a change of its contents), and the roll keeps it centred
+    //    on whole real pixels (roll.slint).
+    //  - Its surface: `SolidPanel` (`Theme.base`, corner `Theme.radius`, `Theme.shadow-control`) with the
+    //    `Theme.border-strong` hairline with legacy blur and in any frame its glass is not drawn. With the new glass it is
+    //    glass (LGLASS, 25 November 2026; the owner's pick of 15 November: glass "as the corner pills"), held at the info
+    //    panel's look under the pointer (LGLASS2; the owner, 25 November 2026: "these new small glass pieces should use the
+    //    darkened glass"): the roll mounts its glass picture just under it and hands `glass` (`SolidPanel.glass`: no
+    //    fill, no shadow) from its spot's `fits`; on its glass it has no hairline (the glass draws its own inner line, as
+    //    the pills' does). `new-glass` chooses its controls' look.
+    //  - `guard` takes the pointer over the whole bar (its padding too), so nothing under the bar reacts to a press
+    //    or to the pointer there. The wheel is not the guard's: over the bar it still scrolls the roll.
+    //  - `timeline`, `level` and `levels-ready` are the window's (`roll-timeline`, `roll-timeline-level`,
+    //    `roll-levels-ready`, which Rust sets); a pick on the switch or the levels calls `pick-timeline` or `pick-level`
+    //    and the window decides.
+    //  - `tile-w` carries the window's size switch value. A pick sets the preset's target width.
+    //    The size switch's tooltips and the Up button's stand 3 px above the bar's top edge.
+    //  - `up-ready` and `up-tip` are the Up button's (`roll-up-ready`, which Rust sets, and the roll's words); its click
+    //    calls `up`.
+    //  - IN A NARROW WINDOW (30 November 2026; the owner's LB51, 14 November: 'for narrow screens "Version 3 (a small
+    //    bar of their own, above)"', and LB52: the levels beside the rest while they fit, above it when they do not):
+    //    the roll mounts this bar twice. The main bar with `levels-apart` leaves the levels out; the upper bar with
+    //    `levels-only` holds the levels alone (the levels with the bar's 6 px all round: 355 x 46 at 100 %). `timeline-row-w` is the
+    //    bar's width in one row in Timeline at the level asked for (`level`): 686 px at 100 % with Days and All photos
+    //    (the size switch shown), 558 px with Months and Years (hidden), from `SegGeom`'s numbers, so the roll decides
+    //    before anything is mounted (roll.slint, `levels-above`): the levels move above exactly when this row no longer
+    //    fits (drift item 10, 2 December 2026).
+    export component LibraryBottomBar inherits SolidPanel {
+        in property <bool> new-glass: Theme.new-glass; // it follows the look; the roll hands its own on
+        in property <bool> timeline: false;      // the side asked for: false = Folder, true = Timeline
+        in property <int> level: 0;              // the level asked for: 0 All photos, 1 Days, 2 Months, 3 Years
+        in property <int> levels-ready: 2;       // the levels below this number can be chosen
+        callback pick-timeline(bool);
+        callback pick-level(int);
+        in-out property <length> tile-w: 190px;
+        // Whether the bar takes the pointer (the roll's `bar-live`): false while it is hidden or fading out in the full
+        // view, so a press, a hover or a wheel step at its place goes to the roll under it, as if the bar were not
+        // there. Its three `TouchArea`s are switched off (a switched-off `TouchArea` hands every event on).
+        in property <bool> live: true;
+        in property <bool> levels-apart: false;  // the levels stand in a bar of their own (this bar leaves them out)
+        in property <bool> levels-only: false;   // this bar is that one: the levels alone
+        // The padding in whole real pixels, the nearest to 6 px; the space between two controls.
+        out property <length> pad: Math.round(6px * Theme.device-scale / 1px) * 1px / Theme.device-scale;
+        out property <length> space: 8px;
+        in property <bool> up-ready: true;
+        in property <string> up-tip;
+        callback up();
+        // The Up button's side (its height, the tracks' height in whole real pixels; it is square).
+        out property <length> up-side: Math.floor(34px * Theme.device-scale / 1px) * 1px / Theme.device-scale;
+        // The bar in one row in Timeline at the level asked for: its padding, the Up button, the switch, the levels and,
+        // with Days and All photos, the size switch.
+        out property <length> timeline-row-w: 2 * root.pad + root.up-side + root.space + SegGeom.track(2, SegGeom.side)
+            + root.space + SegGeom.track(4, SegGeom.level-cell)
+            + (root.level < 2 ? root.space + SegGeom.track(3, SegGeom.size-step) : 0px);
+        width: row.preferred-width; height: row.preferred-height;
+        border-width: root.glass ? 0px : 1px; border-color: Theme.border-strong; // LGLASS: the glass draws its own line
+        guard := TouchArea { enabled: root.live; }
+        row := HorizontalLayout {
+            padding: root.pad; spacing: root.space;
+            if !root.levels-only : upbutton := UpButton {
+                glass: root.new-glass;
+                ready: root.up-ready;
+                tip: root.up-tip;
+                tip-foot: root.absolute-position.y - 3px;
+                live: root.live;
+                clicked => { root.up(); }
+            }
+            if !root.levels-only : viewswitch := FolderTimelineSwitch {
+                glass: root.new-glass;
+                timeline: root.timeline;
+                live: root.live;
+                picked(t) => { root.pick-timeline(t); }
+            }
+            if root.timeline && (root.levels-only || !root.levels-apart) : levels := LevelSwitch {
+                glass: root.new-glass;
+                level: root.level;
+                ready: root.levels-ready;
+                live: root.live;
+                picked(l) => { root.pick-level(l); }
+            }
+            if !root.levels-only && (!root.timeline || root.level < 2) : sizeswitch := SizeSwitch {
+                glass: root.new-glass;
+                tile-w: root.tile-w;
+                tip-foot: root.absolute-position.y - 3px;
+                live: root.live;
+                picked(w) => { root.tile-w = w; }
+            }
+        }
+    }
+
+    // THE NOTE AT THE SWITCH (19 November 2026; LB55 "as drawn", board `1133:2`; SPEC-B4-step6-drawings section 2).
+    // "Putting the dates in order…" (the board's own words, "wording: first idea") from the pick of Timeline until the
+    // roll is in date order (the window's `roll-putting-dates-in-order`, which Rust raises and clears). Its kind is a
+    // tooltip ("A small glass label as the tooltip's; no spinner"), so its look is the app's tooltip's (`tiplayer`,
+    // main_window.slint) value for value: `Theme.badge-bg` (black 80 %), corner `Theme.radius-sm` (6), the words in
+    // `Theme.tip-ink` at `Theme.font-sm` (11), 8 px in from the left and 4 px down, the box the words and 16 px across,
+    // 8 px down: the tooltip's look as it is drawn without a glass slot, with legacy blur and in any frame its glass is
+    // not drawn. With the new glass it is glass (LGLASS, 25 November 2026; the owner's "B": the note takes the bar's
+    // glass in the same job, the corner pills' held at the info panel's look under the pointer, LGLASS2): the roll mounts
+    // its glass picture just under it and hands `glass` from its spot's `fits`, and on its glass it has no fill. The shared tooltip cannot carry it: it never shows in the full
+    // view, where the note follows the bar, and every hover would write over it.
+    //  - It comes and goes as the tooltip does: after the tooltip's wait (600 ms) a 90 ms fade in; it goes at once. The
+    //    tooltip has no answer of its own to "Interface motion", so neither has the note.
+    //  - `follow` is the bar's own fade in the full view (roll.slint's `bar-eff`): hidden with the bar, back with it.
+    //  - Its place is the roll's (roll.slint, `datenote`): centred across on the bar, its lower edge 8 px above the bar's
+    //    top, or 6 px above the reading line while that is due. It takes no pointer (no `TouchArea`); while it shows, the
+    //    tile under it shows no hover, as under the floating label (roll.slint, `hover-on`).
+    export component DatesNote inherits Rectangle {
+        in property <bool> shown;
+        in property <float> follow: 1;
+        in property <bool> glass: false;   // LGLASS: its glass is drawn for exactly this rectangle (the roll's): no fill
+        property <float> target: root.shown ? 1.0 : 0.0;
+        property <float> reveal: self.target;
+        animate reveal { delay: self.target > 0.5 ? 600ms : 0ms; duration: self.target > 0.5 ? 90ms : 0ms; easing: ease; }
+        visible: self.reveal > 0.01;
+        opacity: self.reveal * root.follow;
+        width: notetext.preferred-width + 16px;
+        height: notetext.preferred-height + 8px;
+        background: root.glass ? transparent : Theme.badge-bg;
+        border-radius: Theme.radius-sm;
+        notetext := Text { text: "Putting the dates in order…"; color: Theme.tip-ink; font-size: Theme.font-sm; x: 8px; y: 4px; }
+    }
+
+    // THE QUIET READING LINE (19 November 2026; LB23 A and LB28 C, node `1076:4402`; SPEC-B4-step6-drawings section 3).
+    // While the window's `roll-date-progress-on` holds (Timeline asked for, dates still being read): one row of content,
+    // the accent dot, then `text` ("Reading dates: 18400 of about 240000 · a few minutes", Rust's words), then, when
+    // `cloud` is not empty, that text ("38 only in the cloud stay on their file date"). Its kind is a floating passive
+    // label over the roll, so its surface, hairline, corner, inks and fade are the floating label's (`FloatHeading`,
+    // roll_heading.slint) value for value: `SolidPanel`'s own fill and shadow with the 1 px `Theme.border-strong`
+    // hairline with legacy blur and in any frame its glass is not drawn, and with the new glass the floating label's
+    // glass (LGLASS, 25 November 2026: the corner pills' held at the info panel's look under the pointer, LGLASS2; no
+    // hairline: `glass` from the roll's spot), corner 8
+    // (`Theme.radius-ctrl`), the label's name ink (`Theme.text`) and detail ink (`Theme.text-mute`), its fade
+    // (`Theme.anim-fast` on its opacity, at once with "Interface motion" off, `motion`).
+    //  - THE MEASURES (app px, as drawn): 30 high; the dot 8 x 8, round, `Theme.accent`, 14 px from the left, centred
+    //    down; `text` 8 px after the dot (30 px from the left), Regular 12 (`Theme.font-md`); the second text 12 px after
+    //    it, Regular 11 (`Theme.font-sm`); 12 px before the right edge. Each text's box is as wide as its text and then up
+    //    to the next whole real pixel (`whole`, as `FloatHeading`'s), so the box hugs its content.
+    //  - WHILE IT FADES OUT the texts it last showed stay (`shown-text`, `shown-cloud`): Rust empties them with the line
+    //    off, and the box keeps its width through its fade.
+    //  - `follow` is the bar's own fade in the full view (roll.slint's `bar-eff`): hidden with the bar, back with it.
+    //  - Its place is the roll's (roll.slint, `dateline`): centred across on the bar, its lower edge 6 px above the bar's
+    //    top. It takes no pointer (no `TouchArea`); while it shows, the tile under it shows no hover, as under the
+    //    floating label (roll.slint, `hover-on`).
+    export component ReadingLine inherits SolidPanel {
+        in property <bool> shown;
+        in property <string> text;
+        in property <string> cloud;
+        in property <bool> motion: true;   // "Interface motion" (the window's `motion-ui`): false, it comes and goes at once
+        in property <float> follow: 1;
+        // `len` up to the next whole real pixel (as `FloatHeading`'s `whole`).
+        pure function whole(len: length) -> length {
+            Math.ceil(len * Theme.device-scale / 1px + 0.01) * 1px / Theme.device-scale
+        }
+        property <string> shown-text: root.text;
+        property <string> shown-cloud: root.cloud;
+        changed shown => { if (root.shown) { root.shown-text = root.text; root.shown-cloud = root.cloud; } }
+        changed text => { if (root.shown) { root.shown-text = root.text; } }
+        changed cloud => { if (root.shown) { root.shown-cloud = root.cloud; } }
+        width: 30px + progress.width + (root.shown-cloud != "" ? 12px + cloudtext.width : 0px) + 12px;
+        height: 30px;
+        border-radius: Theme.radius-ctrl;
+        border-width: root.glass ? 0px : 1px; border-color: Theme.border-strong; // LGLASS: the glass draws its own line
+        property <float> k: root.shown ? 1 : 0;
+        animate k { duration: Theme.anim-fast; }
+        opacity: (root.motion ? root.k : (root.shown ? 1 : 0)) * root.follow;
+        dot := Rectangle {
+            x: 14px; y: (root.height - self.height) / 2; width: 8px; height: 8px;
+            border-radius: 4px;
+            background: Theme.accent;
+        }
+        progress := Text {
+            x: 30px; height: root.height;
+            width: root.whole(self.preferred-width);
+            text: root.shown-text; color: Theme.text; font-size: Theme.font-md;
+            vertical-alignment: center;
+        }
+        cloudtext := Text {
+            x: progress.x + progress.width + 12px; height: root.height;
+            width: root.whole(self.preferred-width);
+            visible: root.shown-cloud != "";
+            text: root.shown-cloud; color: Theme.text-mute; font-size: Theme.font-sm;
+            vertical-alignment: center;
+        }
+    }

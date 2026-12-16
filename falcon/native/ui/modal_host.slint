@@ -1,0 +1,216 @@
+// THE DIALOG SHELL AND ITS BUTTON ROW: one overlay, one card and one row of buttons for the window's modal dialogs (the
+// clean-up's step 1.4 (c), 23 November 2026, on the owner's rules: one component a kind, a variation is a declared
+// option, no second block). Each dialog's host in `main_window.slint` stays gated on its dim
+// (`if root.dim-<key> : <name> := ModalHost { ... }`) and passes its id in the glass registry (`glass-id:
+// GlassIds.<key>`), its card's size and its content; the open flags, the keys (Escape, Enter) and the order of the
+// dialogs stay the window's.
+//
+// - `ModalLayer`: the overlay below the title bar, without a card: the dim, the blocker and the dialog's glass picture;
+//   its children are the card. For a dialog whose card is its own (`GlassPanel`, `AboutCard`): that card holds the
+//   dialog's `GlassSpot` (panels.slint) and its `glass:` is the look and that spot's `fits`.
+// - `ModalHost`: a `ModalLayer` with the dialogs' card (`SolidPanel`) in it, which holds the spot; its children are the
+//   card's content.
+// - `DialogButtons`: a dialog's row of buttons, each an `ActionBtn` described by a `DialogButton`.
+// - `FolderList`: a dialog's list of one line a folder, which scrolls inside the dialog when it is long.
+
+import { Theme, Gesture } from "theme.slint";
+import { MiniVBar } from "widgets.slint";
+import { ActionBtn, DialogDim } from "controls.slint";
+import { SolidPanel, GlassSpot, GlassPicture } from "panels.slint";
+import { GlassRect } from "structs.slint";
+
+// THE OVERLAY. From the stage's top (`content-top`: the title bar stays live above it) to the window's bottom: the flat
+// scrim, or with the dialogs' glass look (`glass-look`, the window's `dlg-d`) the dim whose top eases into the title bar
+// (`DialogDim`); the blocker, which keeps every click off what lies behind; and the dialog's glass picture through the
+// real backdrop, just under the card and outside it (`GlassPicture`: the tile the registry's slot of `glass-id` names;
+// only its own opacity, no `visible:`, no children). The host gives the layer its height (`height: parent.height -
+// self.y;`): a component cannot read its parent. Its width is the parent's.
+export component ModalLayer inherits Rectangle {
+    // Where the stage's top lies in the window (the window's `content-top`).
+    in property <length> content-top;
+    // The dialogs' glass look (the window's `dlg-d`).
+    in property <bool> glass-look;
+    // The dialog's host in the glass registry (`GlassIds`, structs.slint): its picture shows the slot planned for it.
+    in property <int> glass-id: -1;
+    // How strongly the glass picture is drawn: `ModalHost` gives 1 while its card's glass is drawn this frame, else 0.
+    in property <float> picture-opacity: 1;
+    // A click outside the card fires `dismissed` (the font picker and About close on it); off, it changes nothing.
+    in property <bool> click-away: false;
+    callback dismissed();
+    y: root.content-top;
+    background: root.glass-look ? transparent : Theme.scrim;
+    if root.glass-look : dim := DialogDim { ramp: true; wy: root.content-top; width: 100%; height: 100%; }
+    // It keeps the wheel off them too: what scrolls in the dialog stands above it and takes its steps first, and
+    // this takes the rest, so a step over the dialog or its dim never moves the Library or the Review panel behind it.
+    blocker := TouchArea {
+        clicked => {
+            if (root.click-away) {
+                root.dismissed();
+            }
+        }
+        scroll-event(e) => { return EventResult.accept; }
+    }
+    if root.glass-look : picture := GlassPicture {
+        id: root.glass-id; ox: 0px; oy: root.content-top;
+        opacity: root.picture-opacity;
+    }
+    @children
+}
+
+// THE OVERLAY WITH THE DIALOGS' CARD. The card is centred across, and down it is centred and then moved by less than a
+// device pixel so that the edge `snap-row` above its bottom (the button row's top: the card's padding 16 and the
+// buttons' 34) lands on a whole device pixel: centred on a height with fractional text metrics, the buttons' 1 px
+// borders fell between two device rows (at 150 % thin on top and thick below, the owner's report); a footer that
+// stands on a whole pixel draws its borders even. The card takes the big panels' glass (the owner's pick S1, step A8)
+// while the dialog's slot was planned for exactly its rectangle this frame (its spot's `fits`); otherwise the solid
+// sheet. The card's spot reports the card to the glass registry under the host's `glass-id`.
+export component ModalHost inherits ModalLayer {
+    // The display's scale (the window's `win-sf`).
+    in property <float> win-sf: 1.0;
+    in property <length> card-width;
+    // The card's height: the host's content's `preferred-height`, or its own clamp of it.
+    in property <length> card-height;
+    // From the card's bottom up to the edge that lands on a whole device pixel (the welcome panel's padding 18: 52px).
+    in property <length> snap-row: 50px;
+    // The card in window logical px, as its spot reports it: the rectangle its glass is planned for.
+    out property <GlassRect> geo: spot.geo;
+    // Whether the card's glass is drawn this frame.
+    out property <bool> glass: card.glass;
+    picture-opacity: card.glass ? 1 : 0;
+    card := SolidPanel {
+        glass: root.glass-look && spot.fits;
+        // The card's report to the glass registry (a plain child filling it: `GlassSpot`), at mount and on every change
+        // of its rectangle. A `for` inside the card (a row of buttons) is made after the spot's `init`, so the card grows
+        // once right after it; the spot's change handler pushes the full rectangle within the same frame step (Slint
+        // makes every `if` and `for` and runs the change handlers before `BeforeRendering`), so the glass is planned for
+        // the card of that very frame.
+        spot := GlassSpot { id: root.glass-id; width: 100%; height: 100%; }
+        width: root.card-width;
+        height: root.card-height;
+        x: (parent.width - self.width) / 2;
+        property <float> sfx: max(root.win-sf, 0.5);
+        property <length> raw-y: (parent.height - self.height) / 2;
+        property <length> btn-top: parent.y + self.raw-y + self.height - root.snap-row;
+        y: self.raw-y + Math.round(self.btn-top / 1px * self.sfx) / self.sfx * 1px - self.btn-top;
+        @children
+    }
+}
+
+// A dialog button's tone, which `DialogButtons.variant-of` turns into `ActionBtn.variant`: the accent (`plain`), the
+// danger of a destructive act (`destructive`), the quiet ghost of Cancel (`quiet`), the warning (`warn`).
+export enum DialogTone { plain, destructive, quiet, warn }
+
+// One button of a dialog's row: its words, its tone, whether it is the row's solid primary, and whether it takes a press
+// (a struct's `bool` starts false: a host writes `enabled: true` for every live button). Declared options: `web`, a
+// web-export action (the teal web accent, `ActionBtn.web`); `base-width`, a fixed width (0, the default: the button takes
+// its share of the row), which grows under Settings → Developer → Widen controls to fit text by as much as the label is
+// wider than `en-width`, the width of the English label the base width was tuned for.
+export struct DialogButton { text: string, tone: DialogTone, primary: bool, enabled: bool, web: bool, base-width: length, en-width: length }
+
+// The two answers of the confirm dialog that are not a press on a button, as its `confirm-answer(int)` carries them
+// beside a button's place (0 and up): Escape and Enter. Named once, here; Rust reads them from this global
+// (`confirm_dialog::Via::from_raw`).
+export global ConfirmVia {
+    out property <int> escape: -1;
+    out property <int> enter: -2;
+}
+
+// THE CONFIRM DIALOG'S SPEC, AS THE WINDOW HOLDS IT (`confirm_dialog.rs`, the clean-up's step 1.5 (a), 23 November
+// 2026). Rust builds what the confirm dialog shows from its kind and the window's facts and publishes it in three
+// properties of the window: `confirm-words` (this struct: the fields that change together and rarely), and
+// `confirm-notices` and `confirm-buttons` (two lists). A struct property marks every binding that reads any of its
+// fields dirty on any write, so a list never sits inside it: each list is one model, set once and then changed row by
+// row, so a republish never re-creates a button under a pressed pointer. A spec says what is drawn, never which kind
+// it is (no kind number here).
+// The count's colour: the accent (a deliverable), the danger (a destruction), the text (neither), the warning (a
+// condition the person did not ask for).
+export enum ConfirmCountTone { accent, danger, text, warn }
+// What the dialog mounts besides its words: nothing, or the copy's own controls (what to copy, and "Include N rejected
+// photos?" when the set has rejects), which stay markup and keep their state in the window's root.
+export enum ConfirmExtra { none, copy-options }
+// `show-count`: the count beside the title (every kind but the delete, whose body names its photos); `wide`: the card
+// of a row of three buttons (480 px against 392).
+// `heading`: a line above the count's line (the Library's delete over several folders; "" for none). `places`: the
+// copy's switch "COPY TO" is shown (the Library's copy, when its two places differ). `library`: the copy's rejected
+// photos' row counts the Library's set.
+export struct ConfirmWords { show-count: bool, count: int, count-tone: ConfirmCountTone, title: string, body: string, wide: bool, extra: ConfirmExtra, heading: string, places: bool, library: bool }
+
+// A DIALOG'S LIST OF ONE LINE A FOLDER (the Library's file actions over several folders: Move rejected, Empty and
+// Delete; the owner's pick of 27 November 2026: a long list scrolls inside the dialog). Each line is the dialog's body
+// text. The part is as tall as its lines up to `max-lines` lines, and never taller than `room` (what the host can give
+// it of the window, so the dialog stays inside the window with its buttons visible); past that the lines scroll, with
+// the app's small scroll bar at the right edge.
+export component FolderList inherits Rectangle {
+    in property <[string]> lines;
+    in property <color> ink;
+    // The dialog's glass (the host's `BigGlass.<key>`): the bar's light look on it.
+    in property <bool> glass: false;
+    in property <int> max-lines: 6;
+    in property <length> room: 10000px;
+    // One line's height and the gap between two lines.
+    property <length> line-h: probe.preferred-height;
+    property <length> gap: Theme.space-1;
+    // The tallest the part gets: `max-lines` lines, within `room`, and never under two lines.
+    out property <length> cap: max(2 * root.line-h + root.gap, min(root.max-lines * root.line-h + (root.max-lines - 1) * root.gap, root.room));
+    out property <bool> scrolls: flbox.preferred-height > root.cap + 0.5px;
+    height: min(flbox.preferred-height, root.cap);
+    probe := Text { visible: false; text: "0"; font-size: Theme.font-sm; }
+    flflick := Flickable {
+        x: 0; y: 0;
+        // The bar's 12 px are kept free whether or not the list scrolls: a line's wrap must not depend on the list's
+        // height, which depends on the wrap.
+        width: parent.width - 12px;
+        height: parent.height;
+        viewport-width: self.width;
+        viewport-height: flbox.preferred-height;
+        // A scroll of the list by a hand tells the publish gate, as every scrolling list does.
+        flicked => { Gesture.input(); }
+        flbox := VerticalLayout {
+            width: parent.width;
+            spacing: root.gap;
+            for line in root.lines : Text {
+                text: line;
+                color: root.ink; font-size: Theme.font-sm; wrap: word-wrap;
+            }
+        }
+    }
+    if root.scrolls : flbar := MiniVBar {
+        x: parent.width - 8px; y: 0;
+        width: 8px; height: parent.height;
+        vp-h: flflick.height; content-h: flflick.viewport-height; vp-y: flflick.viewport-y;
+        soft: root.glass;
+        seek(y) => { flflick.viewport-y = y; }
+    }
+}
+
+// A DIALOG'S ROW OF BUTTONS, left to right as `buttons` lists them, `Theme.space-2` apart, each taking the dialog's glass
+// (`glass`, the host's `BigGlass.<key>`). `pressed` gives the index of the button pressed; a switched-off button takes
+// no press. Its children stand left of the buttons (a note, a text field).
+export component DialogButtons inherits HorizontalLayout {
+    in property <[DialogButton]> buttons;
+    in property <bool> glass: false;
+    callback pressed(index: int);
+    // The one place a tone becomes `ActionBtn.variant` (0 accent, 1 danger, 2 ghost, 3 warn).
+    public pure function variant-of(tone: DialogTone) -> int {
+        return tone == DialogTone.destructive ? 1 : (tone == DialogTone.quiet ? 2 : (tone == DialogTone.warn ? 3 : 0));
+    }
+    spacing: Theme.space-2;
+    @children
+    for b[i] in root.buttons : btn := ActionBtn {
+        glass: root.glass;
+        label: b.text;
+        variant: root.variant-of(b.tone);
+        primary: b.primary;
+        enabled: b.enabled;
+        web: b.web;
+        // A base width, kept, or under "Widen controls to fit text" grown by the label's extra width over the English
+        // (ONE width rule, off = exactly the base: the welcome's 110 / 88, L47). It holds the button at that width in the
+        // row as a fixed `width:` would: at least it, at best it, and none of the row's spare width. Without one (0) the
+        // button's layout is the plain `ActionBtn`'s (no minimum, no preferred width, a share of the spare width).
+        property <length> fixed-width: max(b.base-width, Theme.fit-text ? b.base-width + self.label-width - b.en-width : 0px);
+        min-width: b.base-width != 0px ? self.fixed-width : 0px;
+        preferred-width: b.base-width != 0px ? self.fixed-width : 0px;
+        horizontal-stretch: b.base-width != 0px ? 0 : 1;
+        clicked => { root.pressed(i); }
+    }
+}

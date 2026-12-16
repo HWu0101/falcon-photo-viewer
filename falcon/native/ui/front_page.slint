@@ -1,0 +1,527 @@
+// THE FRONT PAGE OF FOLDER CARDS (stage 6, the folder step; the owner, 2 November 2026: opening a folder "whose photos
+// are all in folders inside it shows the shoot's front page", with cards and its two "Show all" buttons). Shown on the
+// photo side while the window's `front-page-open` is true, in place of the empty card. The page itself has no glass: it
+// is drawn the same in the new glass and in legacy blur.
+//
+// - THE HEADER: the folder's name, the detail line ("9 folders") and the page's PAIR of buttons (below). The heading
+//   and the pair stand on the grid's left and right edges; the header scrolls with the cards.
+// - THE PAIR "Show all in photo view" | "Show all in library" (the owner, 1 December 2026: "both places; always show
+//   pair; show all in photo view & show all in library"): all the photos of the folder and of the folders inside it,
+//   connected, in the photo view (`show-all-photo`, `photo`) or in the Library (`show-all`, `library`). The photo view's
+//   button stands left of the Library's, 8 px apart, each with its view's icon as the Photo | Library switch draws it,
+//   after the words. THREE FORMS BY THE ROOM (the owner: "if too narrow then shorten to Open in [icon] and even shorter
+//   then [icon], but in normal cases the full show all in ... [icon]"), the same form for both buttons, from the words'
+//   measured widths: the full words; "Open in" and the icon; the icon alone. A shortened button has the full words as
+//   its tooltip (a click takes it away). The page's pair has the grid's width less the folder's name (at most half the
+//   grid) and 16 px, and shows once the page's cards are known (`room-known`: the grid has its real width then); a
+//   card's pair has the card's width.
+// - THE GRID: 480 px cards, as many columns as fit with at least the board's 68 px side margin, the grid centred and a
+//   short last row centred (the owner, 2 November: "this layout is bugged the folder cards are shifted to left so fix
+//   it"; 29 November, "3a": the cards keep their 480 px width). Rust works out every place (`front_page_view::layout`)
+//   and gives the page only the cards near the view, each with its place (`FrontCard.at`).
+// - THE SCROLLING: the Library's own: a `Flickable` moved by the wheel only, and the scroll bars' one look (`MiniVBar`)
+//   at the Library's place, 4 px in from the right edge (on the edge with Settings, DEVELOPER, "Library scroll bar at the
+//   window's edge"), its light look on the soft edge.
+// - A CARD (`FolderCard`): the cover (its photos or its blocks), the name line, the marks bar under it when the folder
+//   has photos of its own, and the pair of buttons in its footer when it has folders (the owner, 27 November:
+//   variant A; 29 November, "1b": a folder with both has the bar and, 12 px under it, the buttons). A click on the card
+//   (outside its blocks and its buttons) or on a block enters that folder (`enter`); the card's buttons show the card's
+//   folder in the photo view (`photo`) or the Library (`library`). The pointer's wash is the app's (`Theme.hover`) on
+//   the block or the cover it is on.
+// - A BLOCK (`FolderBlock`): a subfolder, in the colour of what it holds (the owner, 2 November: "they could even have
+//   colors (for example get the colors we used for file format icons, gradient if has both in one folder)"): an outline
+//   folder on a block with photos; on a block of folders the small filled folders, one per subfolder (variant 7, the
+//   owner's pick of 27 November: "cells at one size"), and the chevron; its name under them.
+// The parts with no built counterpart (the card, its cover, the blocks, the small folders) take the boards' numbers
+// (SPEC-STAGE6 B); the buttons, the text styles, the scroll bar and the marks bar are the built ones.
+// The same card at two thirds is a pinned folder on the start screen (`StartScreen`, at the end of this file).
+import { Theme, Gesture, Tip } from "theme.slint";
+import { MiniVBar } from "widgets.slint";
+import { PillBtn, ActionBtn } from "controls.slint";
+import { CloudGlyph, UnsupportedGlyph, FolderBlockGlyph, FolderCellGlyph, FolderBlockChevronGlyph, FolderLargeGlyph, LineIcon, DashedOutline } from "glyphs.slint";
+import { MarksBar } from "folder_parts.slint";
+import { FrontCard, FrontBlock, FrontCell, FrontRect, PinnedFolderCard } from "structs.slint";
+
+// The fill of a block or a small folder by what its folder holds (`kind`; `cell`: a small folder): RAW blue, finished
+// cyan, both a diagonal gradient of the two, only folders grey, nothing viewable (and not counted yet) the darkest grey.
+export global FolderTone {
+    public pure function of(kind: int, cell: bool) -> brush {
+        return kind == 1 ? Theme.folder-raw
+            : kind == 2 ? Theme.folder-finished
+            : kind == 3 ? @linear-gradient(135deg, Theme.folder-raw 0%, Theme.folder-finished 100%)
+            : kind == 4 ? (cell ? Theme.folder-cell-only : Theme.folder-only)
+            : (cell && kind == 0) ? Theme.folder-cell-only
+            : Theme.folder-none;
+    }
+}
+
+// ONE BLOCK of a card's cover (its place and every part's place from Rust, `FrontBlock`). `scale`: its card's (a pinned
+// folder's card draws its cover at two thirds: the block's lines and words with it).
+export component FolderBlock inherits Rectangle {
+    in property <FrontBlock> block;
+    in property <float> scale: 1;
+    callback clicked;
+    width: root.block.at.w; height: root.block.at.h;
+    background: root.block.plus > 0 ? Theme.folder-cover : FolderTone.of(root.block.kind, false);
+    accessible-role: button;
+    accessible-label: root.block.plus > 0 ? plustxt.text : root.block.name;
+    // A block with photos (and one with nothing viewable, at 35 %): the outline folder, centred above the name.
+    if root.block.plus == 0 && root.block.glyph.w > 0 : glyph := FolderBlockGlyph {
+        x: root.block.glyph.x; y: root.block.glyph.y; width: root.block.glyph.w; height: root.block.glyph.h;
+        line: Theme.icon-stroke * root.scale;
+        opacity: root.block.kind == 5 ? 0.35 : 1;
+    }
+    // A folder whose photos are all only in the cloud (the owner, 29 November 2026, "4a": only the outline cloud, no
+    // words): the cloud the covers draw for a photo only in the cloud, centred in the folder's outline.
+    if root.block.plus == 0 && root.block.cloud.w > 0 : cloud := CloudGlyph {
+        x: root.block.cloud.x; y: root.block.cloud.y; width: root.block.cloud.w; height: root.block.cloud.h;
+        line: Theme.icon-stroke * root.scale;
+    }
+    // A block of folders: the small filled folders, one per subfolder (tab at the top left, no line), and the "+n".
+    for c in root.block.cells : cell := FolderCellGlyph {
+        x: c.at.x; y: c.at.y; width: c.at.w; height: c.at.h;
+        tint: FolderTone.of(c.kind, true);
+    }
+    if root.block.more > 0 : more := Text {
+        x: root.block.more-at.x; y: root.block.more-at.y; width: root.block.more-at.w; height: root.block.more-at.h;
+        text: "+" + root.block.more;
+        font-size: root.block.more-size; font-weight: 600; color: Theme.text;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    if root.block.chev.w > 0 : chev := FolderBlockChevronGlyph {
+        x: root.block.chev.x; y: root.block.chev.y; width: root.block.chev.w; height: root.block.chev.h;
+        line: Theme.icon-stroke * root.scale;
+    }
+    // "+n folders": the folders the card has no room for (the owner, 29 November 2026: "2c").
+    plustxt := Text {
+        visible: root.block.plus > 0;
+        width: root.width; height: root.height;
+        text: root.block.plus > 0 ? @tr("falcon" => "+{n} folder" | "+{n} folders" % root.block.plus) : "";
+        font-size: Theme.font-md * root.scale; color: Theme.text-mute;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    if root.block.plus == 0 : name := Text {
+        x: 4px * root.scale; y: root.height - 17px * root.scale; width: root.width - 8px * root.scale;
+        text: root.block.name;
+        font-size: Theme.font-sm * root.scale; color: root.block.kind == 5 ? Theme.text-dim.with-alpha(0.5) : Theme.text-dim;
+        horizontal-alignment: center; overflow: elide;
+    }
+    if ta.has-hover : wash := Rectangle { background: Theme.hover; }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+// ONE CARD (its place, look and parts from Rust, `FrontCard`). `scale`: 1 on the front page; a pinned folder on the start
+// screen is this card at two thirds (the owner, 29 November 2026, "1c": 320 wide, its cover's content scaled, the name
+// and the count line at their own sizes), and its look 5 is a pinned folder that is away (the owner's "3b").
+export component FolderCard inherits Rectangle {
+    callback photo(string);
+    in property <FrontCard> card;
+    in property <float> scale: 1;
+    callback enter(string);
+    callback library(string);
+    width: root.card.at.w; height: root.card.at.h;
+    accessible-role: button;
+    accessible-label: root.card.line.name;
+    // The card's own click: anywhere outside its blocks and its button (they lie above it).
+    cardta := TouchArea { mouse-cursor: pointer; clicked => { root.enter(root.card.line.path); } }
+    coverbox := Rectangle {
+        x: 0; y: 0; width: root.width; height: 212px * root.scale;
+        border-radius: 6px * root.scale; clip: true;
+        background: root.card.look == 4 || root.card.look == 5 ? Theme.folder-none : Theme.folder-cover;
+        for s in root.card.covers : slot := Rectangle {
+            x: s.at.x; y: s.at.y; width: s.at.w; height: s.at.h;
+            clip: true;
+            if s.state == 1 : Image { source: s.picture; image-fit: cover; width: 100%; height: 100%; }
+            // The cloud outline as the Review jump list's thumbnail draws it (`JumpThumb`); nothing is read for it.
+            if s.state == 2 : CloudGlyph {
+                tint: Theme.icon;
+                line: Theme.icon-stroke * root.scale;
+                width: min(parent.width, parent.height) * 0.7; height: self.width;
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            }
+            // A photo that could not be read: the photo grid's tile's broken-picture mark.
+            if s.state == 3 : UnsupportedGlyph {
+                width: 22px * root.scale; height: self.width;
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            }
+        }
+        // "No photos" (the owner, 27 November 2026: "1. say no photos"): the outline folder at 30 % and the words.
+        if root.card.look == 4 : nofolder := FolderBlockGlyph {
+            x: 208px * root.scale; y: 76px * root.scale; width: 64px * root.scale; height: 40px * root.scale;
+            line: Theme.icon-stroke * root.scale;
+            opacity: 0.3;
+        }
+        if root.card.look == 4 : nowords := Text {
+            y: 138px * root.scale; width: root.width;
+            text: @tr("falcon" => "No photos");
+            font-size: Theme.font-body * root.scale; color: Theme.text-mute; horizontal-alignment: center;
+        }
+        // A pinned folder that is away (its drive is not connected, or the folder is gone; the owner, 29 November 2026,
+        // "3b"): the dark empty cover with the outline folder at 35 %, centred, as a block with nothing viewable.
+        if root.card.look == 5 : awayfolder := FolderBlockGlyph {
+            width: 64px * root.scale; height: 40px * root.scale;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            line: Theme.icon-stroke * root.scale;
+            opacity: 0.35;
+        }
+        if cardta.has-hover : wash := Rectangle { background: Theme.hover; }
+        for b in root.card.blocks : block := FolderBlock {
+            x: b.at.x; y: b.at.y;
+            block: b;
+            scale: root.scale;
+            // A "+n folders" block stands for several folders: it enters the card's own folder, which shows them all.
+            clicked => { root.enter(b.plus > 0 ? root.card.line.path : b.path); }
+        }
+    }
+    // The name line, 10 px under the cover: the name at the left, the count (or "not connected") at the right.
+    name := Text {
+        x: 2px; y: coverbox.height + 10px;
+        width: max(0px, root.width - 4px - (root.card.count != "" ? count.preferred-width + 8px : awaywords.text != "" ? awaywords.preferred-width + 8px : 0px));
+        text: root.card.line.name;
+        font-size: Theme.font-body; font-weight: 600; color: Theme.text; overflow: elide;
+    }
+    count := Text {
+        x: root.width - 2px - self.width; y: coverbox.height + 11px;
+        text: root.card.count;
+        font-size: Theme.font-md; color: Theme.text-mute;
+    }
+    // Away: "not connected" where the count was (the owner's "3b": lower case, Medium 12).
+    awaywords := Text {
+        x: root.width - 2px - self.width; y: coverbox.height + 11px;
+        text: root.card.look == 5 ? @tr("falcon" => "not connected") : "";
+        font-size: Theme.font-md; font-weight: 500; color: Theme.text-mute;
+    }
+    if root.card.bar-y >= 0 : bar := MarksBar {
+        x: 0; y: root.card.bar-y; width: root.width; height: 6px; mark-width: 2px;
+        marks: root.card.line.marks;
+    }
+    // The pair of buttons (the file's head: "THE PAIR"), from the card's left edge.
+    if root.card.button-y >= 0 : pair := Rectangle {
+        x: 0; y: root.card.button-y; width: root.width; height: button.height;
+        mphoto := Text { visible: false; text: @tr("falcon" => "Show all in photo view"); font-size: Theme.font-sm; font-weight: 600; }
+        mlibrary := Text { visible: false; text: @tr("falcon" => "Show all in library"); font-size: Theme.font-sm; font-weight: 600; }
+        mopen := Text { visible: false; text: @tr("falcon" => "Open in"); font-size: Theme.font-sm; font-weight: 600; }
+        property <int> form: self.width >= photobtn.fit(mphoto.preferred-width) + 8px + button.fit(mlibrary.preferred-width) ? 0
+            : self.width >= photobtn.fit(mopen.preferred-width) + 8px + button.fit(mopen.preferred-width) ? 1 : 2;
+        photobtn := PillBtn {
+            x: 0; y: 0; width: self.fit(pair.form == 0 ? mphoto.preferred-width : pair.form == 1 ? mopen.preferred-width : 0px);
+            icon: 6; icon-after: true;
+            text: pair.form == 0 ? mphoto.text : pair.form == 1 ? mopen.text : "";
+            tip: pair.form == 0 ? "" : mphoto.text;
+            clicked => { root.photo(root.card.line.path); }
+        }
+        button := PillBtn {
+            x: photobtn.width + 8px; y: 0; width: self.fit(pair.form == 0 ? mlibrary.preferred-width : pair.form == 1 ? mopen.preferred-width : 0px);
+            icon: 3; icon-after: true;
+            text: pair.form == 0 ? mlibrary.text : pair.form == 1 ? mopen.text : "";
+            tip: pair.form == 0 ? "" : mlibrary.text;
+            clicked => { root.library(root.card.line.path); }
+        }
+    }
+}
+
+// THE PAGE: its ground, the scrolling header and cards, and the scroll bar.
+export component FrontPage inherits Rectangle {
+    in property <[FrontCard]> cards;     // only the cards near the view, each with its place on the page
+    in property <string> name;
+    in property <string> detail;
+    in property <length> content-h;      // the whole page's height
+    in property <length> grid-x;         // the grid's left edge and width (the heading and the button stand on them)
+    in property <length> grid-w;
+    // The page's cards are known, so `grid-w` is the grid's real width (before, it is one card's): the heading's pair
+    // shows only from then, in the form its real room gives (no "Open in" for a moment while the cards arrive).
+    in property <bool> room-known: true;
+    in property <bool> soft;             // on the soft edge: the scroll bar's light look, as the Library's
+    in property <bool> bar-on-edge: false;
+    in property <length> ground-top;     // where the page's own ground begins (the title bar's ramp shows above it)
+    in-out property <length> scroll-y;   // the page's place (negative when scrolled), Rust's to read and to set
+    callback enter(string);
+    callback library(string);
+    callback photo(string);
+    callback show-all();
+    callback show-all-photo();
+    ground := Rectangle { y: root.ground-top; height: root.height - root.ground-top; background: Theme.stage; }
+    TouchArea {} // the page takes the clicks and the wheel that fall on no card
+    pageflick := Flickable {
+        interactive: false;
+        width: root.width; height: root.height;
+        viewport-width: self.width;
+        viewport-height: max(self.height, root.content-h);
+        viewport-y <=> root.scroll-y;
+        flicked => { Gesture.input(); }
+        heading := Text {
+            x: root.grid-x; y: 32px; width: max(0px, root.grid-w - showall.width - 8px - showphoto.width - 16px);
+            text: root.name;
+            font-size: Theme.display-md; font-weight: 600; color: Theme.text; overflow: elide;
+        }
+        detailtxt := Text {
+            x: root.grid-x; y: 62px;
+            text: root.detail;
+            font-size: Theme.font-md; color: Theme.text-mute;
+        }
+        // The page's pair of buttons (the file's head: "THE PAIR"), ending at the grid's right edge.
+        mphoto := Text { visible: false; text: @tr("falcon" => "Show all in photo view"); font-size: Theme.font-md; font-weight: 600; }
+        mlibrary := Text { visible: false; text: @tr("falcon" => "Show all in library"); font-size: Theme.font-md; font-weight: 600; }
+        mopen := Text { visible: false; text: @tr("falcon" => "Open in"); font-size: Theme.font-md; font-weight: 600; }
+        property <length> pair-room: root.grid-w - 16px - min(heading.preferred-width, root.grid-w / 2);
+        property <int> pair-form: self.pair-room >= showphoto.fit(mphoto.preferred-width) + 8px + showall.fit(mlibrary.preferred-width) ? 0
+            : self.pair-room >= showphoto.fit(mopen.preferred-width) + 8px + showall.fit(mopen.preferred-width) ? 1 : 2;
+        showphoto := ActionBtn {
+            x: showall.x - 8px - self.width; y: 34px;
+            width: self.fit(pageflick.pair-form == 0 ? mphoto.preferred-width : pageflick.pair-form == 1 ? mopen.preferred-width : 0px);
+            variant: 2;
+            icon: 6; icon-after: true;
+            label: pageflick.pair-form == 0 ? mphoto.text : pageflick.pair-form == 1 ? mopen.text : "";
+            tip: pageflick.pair-form == 0 ? "" : mphoto.text;
+            visible: root.room-known;
+            clicked => { root.show-all-photo(); }
+        }
+        showall := ActionBtn {
+            x: root.grid-x + root.grid-w - self.width; y: 34px;
+            width: self.fit(pageflick.pair-form == 0 ? mlibrary.preferred-width : pageflick.pair-form == 1 ? mopen.preferred-width : 0px);
+            variant: 2;
+            icon: 3; icon-after: true;
+            label: pageflick.pair-form == 0 ? mlibrary.text : pageflick.pair-form == 1 ? mopen.text : "";
+            tip: pageflick.pair-form == 0 ? "" : mlibrary.text;
+            visible: root.room-known;
+            clicked => { root.show-all(); }
+        }
+        for c in root.cards : card := FolderCard {
+            x: c.at.x; y: c.at.y;
+            card: c;
+            enter(path) => { root.enter(path); }
+            library(path) => { root.library(path); }
+            photo(path) => { root.photo(path); }
+        }
+    }
+    if pageflick.viewport-height > pageflick.height : pagebar := MiniVBar {
+        x: root.width - (root.bar-on-edge ? 8px : 12px); width: 8px; height: root.height;
+        vp-h: pageflick.height; content-h: pageflick.viewport-height; vp-y: pageflick.viewport-y;
+        soft: root.soft;
+        seek(y) => { pageflick.viewport-y = y; }
+    }
+}
+
+// THE START SCREEN (no folder open): "No folder open", its hints and the Open button, and under them the folders the
+// person pinned (the owner, 15 November 2026: "A bare start shows your pinned folders"; PIN1 A: "a '+' card at the end; a
+// small × on the card under the pointer"). Shown in place of the stage while the window has nothing open; it has no
+// glass of its own, so it is drawn the same in the new glass and in legacy blur, but for the "+" card's plus, which
+// takes the icon grey with the new glass (`plusicon`).
+// - AFTER AN OPEN WHOSE FOLDER COULD NOT BE READ the same screen is headed "Couldn't read this folder" (`unreadable`):
+//   its folder is the folder with an x (`gonefolder`), in the plain folder's place, width, grey and gap; the rest as is.
+// - THE GROUP (the sketches' picture, 29 November 2026, shown to the owner with no objection): the screen's own content
+//   and the rows of cards are one group, centred in the area under the title bar's band (`ground-top` down); a group
+//   taller than that area less 96 px starts 48 px under the title bar and the whole screen scrolls, by the wheel, with
+//   the scroll bars' one look (`MiniVBar`) as the front page's. The rows start 56 px under the Open button.
+// - THE CARDS (`pins-shown`: Rust counts the screen as shown): each the front page's card at two thirds (`FolderCard`,
+//   `scale`), in rows Rust lays out (`front_page_view::pinned_layout`: as many 320 px cards as fit with 35 px at each
+//   side, 18 px apart across and down, each row centred, the "+" the last item), each with its place (`places`) under
+//   the rows' top (`rows-y`, which Rust reads for the cards in view). A click on a card or one of its blocks opens that
+//   folder (`open`). THE CARD UNDER THE POINTER: a frame over its cover and the round × at the cover's top-right corner,
+//   with the app's tooltip "Unpin" above it; the × unpins the folder (`unpin`): it never deletes anything.
+// - THE "+" (always the last item; alone under the Open button while nothing is pinned): a dashed outline a third of a
+//   card wide and as tall as a cover (its dashes from Rust, `plus-dashes`), with a thin plus and under it the words
+//   "Pin a folder" (the owner, 30 November 2026, of the card: "there should be a pin a folder text here", and where:
+//   "1 under the +, decided so no more sketching go implement"); it asks for a folder to pin (`add`).
+export component StartScreen inherits Rectangle {
+    in property <string> title;                 // "No folder open" (the window's `empty-text`)
+    in property <bool> unreadable: false;       // the title is "Couldn't read this folder": the folder with an x
+    in property <bool> pins-shown;              // the start screen counts as shown: its pinned cards and the "+"
+    in property <[PinnedFolderCard]> cards;     // the pinned folders, in pin order (each drawn from its `card`)
+    in property <[FrontRect]> places;           // each card's place under the rows' top, from Rust
+    in property <FrontRect> plus-at;            // the "+"'s place under the rows' top
+    in property <string> plus-dashes;           // the "+"'s dashed outline, in its own px
+    in property <length> rows-h;                // the rows' whole height
+    in property <length> ground-top;            // where the screen's ground begins (the title bar's ramp shows above it)
+    in property <bool> soft;                    // on the soft edge: the scroll bar's light look
+    in property <bool> bar-on-edge: false;
+    in-out property <length> scroll-y;          // the screen's place (negative when scrolled)
+    callback open-panel();                      // the Open button: the Folders panel opens
+    callback open(string);
+    callback unpin(string);
+    callback add();
+    // The group's place: centred in the area under the band, or (taller than the area less 96 px) 48 px under the title
+    // bar. Without pins shown the content alone is centred, as it always was. Whole px while the cards show.
+    property <length> area-h: root.height - root.ground-top;
+    property <length> head-h: head.preferred-height;
+    property <length> group-h: root.head-h + (root.pins-shown ? 56px + root.rows-h : 0px);
+    property <bool> scrolls: root.pins-shown && root.group-h > root.area-h - 96px;
+    property <length> group-y: !root.pins-shown ? root.ground-top + (root.area-h - root.head-h) / 2
+        : root.scrolls ? 48px : Math.floor((root.ground-top + (root.area-h - root.group-h) / 2) / 1px) * 1px;
+    out property <length> rows-y: root.group-y + root.head-h + 56px;
+    out property <length> content-h: root.scrolls ? root.group-y + root.group-h + 48px : root.height;
+    // The cover's height of a card at two thirds (the "+" and the frame under the pointer are as tall).
+    property <length> cover-h: 212px * 2 / 3;
+    ground := Rectangle { y: root.ground-top; height: root.height - root.ground-top; background: Theme.stage; }
+    TouchArea {} // swallow clicks/scroll over the empty stage
+    startflick := Flickable {
+        interactive: false;
+        width: root.width; height: root.height;
+        viewport-width: self.width;
+        viewport-height: root.content-h;
+        viewport-y <=> root.scroll-y;
+        flicked => { Gesture.input(); }
+        head := VerticalLayout {
+            y: root.group-y; width: root.width; height: self.preferred-height;
+            spacing: 16px;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 80px; height: 80px;
+                    // A2 (15 November 2026; 5b row 15 A): the set's folder, drawn 1:1 in its 60 px box and centred
+                    // (glyphs.slint `FolderLargeGlyph`), in its quiet grey (CL12 A).
+                    if !root.unreadable : plainfolder := FolderLargeGlyph {
+                        x: (parent.width - 60px) / 2; y: (parent.height - 60px) / 2;
+                        tint: Theme.text-mute;
+                    }
+                    // "Couldn't read this folder" (GONEFOLDER, the owner, 6 December 2026, message 856: "use x icon"): in
+                    // its place the folder with an x the Library draws for such a folder (glyphs.slint `FolderBlockGlyph`,
+                    // `crossed`), as wide as the plain folder's drawing (its line centres the plain folder's: its span in
+                    // px at each icon scale, `LineIcon` drawing 1:1), its own proportions, centred where the plain
+                    // folder's is (the middle of this box), in the same grey and line. A Path draws its line inside its
+                    // box, so the box is the line centres and a line more (and a Path keeps its drawing's proportions).
+                    // Its three level lines are as sharp as the plain folder's: the body's top line and the tab's top
+                    // line each a whole number of real pixels above the bottom line (`shoulder`, `tall`: the nearest
+                    // whole number, so no point moves more than half a real pixel), and the bottom line moved from the
+                    // middle by at most half a real pixel onto the real pixels' phase that keeps a line of this width
+                    // sharp (half pixels for an odd number of real pixels wide, whole ones for an even number). Across,
+                    // its upright lines stand on the plain folder's, which are sharp.
+                    if root.unreadable : gonefolder := FolderBlockGlyph {
+                        property <float> span: Theme.icon-scale == 2 ? 45.5 : Theme.icon-scale == 0 ? 45 : 45.3333;
+                        property <float> ds: Theme.device-scale;
+                        property <length> centres: self.span * 1px;
+                        // Real pixels a unit of the drawing.
+                        property <float> unit: self.span / 62.6 * self.ds;
+                        property <float> phase: Math.mod(Math.round(Theme.icon-stroke * self.ds / 1px), 2) == 1 ? 0.5 : 0;
+                        property <length> bottom: parent.absolute-position.y + (parent.height + self.height) / 2 - Theme.icon-stroke / 2;
+                        property <length> sharp: (Math.round(self.bottom * self.ds / 1px - self.phase) + self.phase) * 1px / self.ds;
+                        tall: Math.round(38.6 * self.unit) / self.unit;
+                        shoulder: self.tall - Math.round((38.6 - 6.8) * self.unit) / self.unit;
+                        width: self.centres + Theme.icon-stroke;
+                        height: self.centres * self.tall / 62.6 + Theme.icon-stroke;
+                        x: (parent.width - self.width) / 2;
+                        y: self.sharp + Theme.icon-stroke / 2 - self.height - parent.absolute-position.y;
+                        crossed: true;
+                        tint: Theme.text-mute;
+                    }
+                }
+            }
+            heading := Text {
+                text: root.title;
+                color: Theme.text; font-size: Theme.display-md; font-weight: 600;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: @tr("falcon" => "Open a photo, or any photo in a folder, to start culling.\nYou can also drag a photo or folder onto the window.");
+                color: Theme.text-mute; font-size: Theme.font-lg;
+                horizontal-alignment: center;
+            }
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: openbtn.preferred-width + 40px; height: 40px;
+                    border-radius: Theme.radius-ctrl;
+                    background: openta.has-hover ? Theme.accent : Theme.accent-soft;
+                    border-width: 0px; border-color: Theme.accent;
+                    animate background { duration: Theme.anim; easing: ease; }
+                    openbtn := Text {
+                        text: @tr("falcon" => "Open photo or folder…");
+                        color: openta.has-hover ? Theme.text-on-accent : Theme.text;
+                        font-size: Theme.font-lg; font-weight: 600;
+                        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                    }
+                    // The Folders panel opens, as from the title bar's folder icon (the owner, 30 November 2026): its
+                    // own "Open folder…" and "Open image…" do the choosing.
+                    openta := TouchArea { clicked => { root.open-panel(); } }
+                }
+            }
+        }
+        for c[i] in root.cards : pin := TouchArea {
+            // The card under the pointer: anywhere on it (its blocks and its × too: a touch area's hover holds over the
+            // elements inside it). It reaches 7 px above and right of the card, as far as the × stands out.
+            x: root.places[i].x; y: root.rows-y + root.places[i].y - 7px;
+            width: c.card.at.w + 7px; height: c.card.at.h + 7px;
+            card := FolderCard {
+                x: 0; y: 7px;
+                card: c.card;
+                scale: 2 / 3;
+                enter(path) => { root.open(path); }
+            }
+            if pin.has-hover : frame := Rectangle {
+                x: 0; y: 7px; width: c.card.at.w; height: root.cover-h;
+                border-radius: 4px; border-width: 2px; border-color: #ffffff59; // white 35 %, inside
+            }
+            // The round ×, its centre 4 px in from the cover's top-right corner. Always there (shown with the frame), so
+            // its tooltip is taken back when the pointer leaves it in any way.
+            unpinbtn := Rectangle {
+                x: c.card.at.w - 15px; y: 0; width: 22px; height: 22px;
+                visible: pin.has-hover;
+                border-radius: 11px;
+                background: Theme.block;
+                border-width: 1px; border-color: #ffffff24; // white 14 %, inside
+                drop-shadow-color: #00000066; drop-shadow-blur: 6px; drop-shadow-offset-y: 1px;
+                accessible-role: button;
+                accessible-label: @tr("falcon" => "Unpin");
+                LineIcon {
+                    x: 3px; y: 3px; width: 16px; height: 16px;
+                    vb: 16; line: 1.4px; tint: Theme.icon;
+                    d: "M 5 5 L 11 11 M 11 5 L 5 11";
+                }
+                unpinta := TouchArea {
+                    mouse-cursor: pointer;
+                    changed has-hover => {
+                        if (self.has-hover) {
+                            Tip.text = @tr("falcon" => "Unpin");
+                            Tip.cx = self.absolute-position.x + self.width / 2;
+                            Tip.cy = self.absolute-position.y - 6px;
+                            Tip.above = true;
+                        } else if (Tip.text == @tr("falcon" => "Unpin")) {
+                            Tip.text = "";
+                            Tip.cy = 0px;
+                        }
+                    }
+                    clicked => {
+                        Tip.text = "";
+                        Tip.cy = 0px;
+                        root.unpin(c.path);
+                    }
+                }
+            }
+        }
+        if root.pins-shown : plus := Rectangle {
+            x: root.plus-at.x; y: root.rows-y + root.plus-at.y; width: root.plus-at.w; height: root.plus-at.h;
+            border-radius: 4px;
+            accessible-role: button;
+            accessible-label: @tr("falcon" => "Pin this folder to start screen");
+            // The dashed outline: white 28 %, 1.5 px inside the card, dashes 6 and gaps 5.
+            DashedOutline { width: parent.width; height: parent.height; dashes: root.plus-dashes; }
+            if plusta.has-hover : Rectangle { border-radius: 4px; background: Theme.hover; }
+            // The plus and its words, one pair centred in the card: the plus's arms (17.5 px), 8 px (`Theme.space-2`),
+            // then the words' line. The words are the start screen's small muted line (the cards' count line:
+            // `Theme.font-md`, `Theme.text-mute`), centred across.
+            property <length> arms: 17.5px;
+            property <length> pair-top: (self.height - (self.arms + Theme.space-2 + pinwords.preferred-height)) / 2;
+            // The plus: 28 px, its arms 17.5 px, a thin line (the owner: "A THINNER “+”"); its box 5.25 px round the arms.
+            // With the new glass in the icon grey of a solid surface (IC13, the owner, 14 November 2026: "#e8e8e8 on
+            // solid surfaces", "All of them"; the start screen has no glass); legacy blur keeps its grey.
+            plusicon := LineIcon {
+                x: (parent.width - 28px) / 2; y: parent.pair-top - (28px - parent.arms) / 2; width: 28px; height: 28px;
+                vb: 28; line: 1.4px; tint: Theme.new-glass ? Theme.icon : Theme.text-dim;
+                d: "M 14 5.25 L 14 22.75 M 5.25 14 L 22.75 14";
+            }
+            pinwords := Text {
+                x: 0; y: parent.pair-top + parent.arms + Theme.space-2; width: parent.width; height: self.preferred-height;
+                text: @tr("falcon" => "Pin a folder");
+                font-size: Theme.font-md; color: Theme.text-mute;
+                horizontal-alignment: center;
+            }
+            plusta := TouchArea { mouse-cursor: pointer; clicked => { root.add(); } }
+        }
+    }
+    if startflick.viewport-height > startflick.height : startbar := MiniVBar {
+        x: root.width - (root.bar-on-edge ? 8px : 12px); width: 8px; height: root.height;
+        vp-h: startflick.height; content-h: startflick.viewport-height; vp-y: startflick.viewport-y;
+        soft: root.soft;
+        seek(y) => { startflick.viewport-y = y; }
+    }
+}

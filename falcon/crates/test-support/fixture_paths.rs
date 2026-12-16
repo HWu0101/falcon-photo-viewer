@@ -1,6 +1,6 @@
 //! Optional private image corpora. Nothing here is linked into the application.
 //! Environment variables are read at test/probe runtime, never baked into a binary.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "shared by about 15 test and example targets, each using a part; every item has at least one user (checked 24 November 2026)")]
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -45,6 +45,15 @@ pub fn choose_override(explicit: Option<std::ffi::OsString>, private_windows: Op
         if windows { private_windows.filter(|p| !p.is_empty()) } else { None }
     }).map(PathBuf::from)
 }
+// Falcon's own review-data file, which the app writes into any folder it opens (the name is
+// `SELECTION_FILE` in falcon/native/src/support.rs, not reachable from this helper), and the copies
+// a sync service makes of it (`falcon_review_data-<anything>.json`). It is not corpus content, so a
+// corpus folder's guard neither requires it to be local nor counts it.
+pub fn is_falcon_review_data(name: &str) -> bool {
+    let n = if cfg!(windows) { name.to_ascii_lowercase() } else { name.to_string() };
+    n == "falcon_review_data.json"
+        || (n.starts_with("falcon_review_data-") && n.ends_with(".json") && n.len() > "falcon_review_data-.json".len())
+}
 pub fn check_directory(path: &Path, strict: bool) {
     if !strict { return; }
     let entries = std::fs::read_dir(path).unwrap_or_else(|e| panic!("required private corpus {}: {e}", path.display()));
@@ -52,6 +61,9 @@ pub fn check_directory(path: &Path, strict: bool) {
     for entry in entries {
         let entry = entry.expect("required private corpus entry must be readable");
         if entry.file_type().expect("required private corpus entry type").is_file() {
+            if entry.file_name().to_str().is_some_and(is_falcon_review_data) {
+                continue;
+            }
             assert!(local_file(&entry.path()), "required private corpus file is not locally available: {}", entry.path().display());
             files += 1;
         }

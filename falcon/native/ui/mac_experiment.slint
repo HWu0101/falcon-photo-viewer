@@ -86,11 +86,13 @@ export component MacExperimentPopup inherits Rectangle {
             width: min(260px, root.width - 6px); height: 144px;
             VerticalLayout {
                 spacing: 0px;
-                MenuHeader { text: "Falcon toolbar probe"; }
-                MenuItem { text: "Count + close"; edge-to-edge: true;
+                // The probe's rows are legacy blur's in both looks (30 and 32 px in this panel's fixed 144 px), as
+                // they were before the rows took the look from `Theme`: held by hand.
+                MenuHeader { text: "Falcon toolbar probe"; tight: false; }
+                MenuItem { text: "Count + close"; edge-to-edge: true; tight: false;
                     clicked => { root.open = false; root.action("count-close"); }
                 }
-                MenuItem { text: "Disabled action"; enabled: false; edge-to-edge: true; }
+                MenuItem { text: "Disabled action"; enabled: false; edge-to-edge: true; tight: false; }
             }
         }
     }

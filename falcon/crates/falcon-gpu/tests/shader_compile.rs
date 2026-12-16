@@ -1,49 +1,26 @@
-//! Headless GPU validation that the two fast-tier shaders (`YUV_WGSL` via `YuvConvert`, and `CM_SHADER`)
-//! actually COMPILE on a real device — naga/wgpu validate WGSL at shader-module + pipeline creation, which
-//! the CPU-mirror parity tests do NOT exercise. This catches a malformed shader (bad `textureLoad`, an
-//! undeclared binding, a signature mismatch) at test time instead of at app boot. Gracefully SKIPS when no
-//! GPU adapter is available (headless CI) — the app's boot is the production backstop either way.
+//! Headless GPU validation that the fast tier's colour shader (`CM_SHADER`) actually COMPILES on a real
+//! device — naga/wgpu validate WGSL at shader-module + pipeline creation, which the CPU-mirror parity
+//! tests do NOT exercise. This catches a malformed shader (bad `textureLoad`, an undeclared binding, a
+//! signature mismatch) at test time instead of at app boot. Gracefully SKIPS when no GPU adapter is
+//! available (headless CI) — the app's boot is the production backstop either way. The YUV upload
+//! pipeline (`YuvConvert`) is built in `app_device.rs`.
 
 #[path = "../../test-support/hw_child.rs"]
 mod hw_child;
 
-fn headless() -> Option<(wgpu::Device, wgpu::Queue)> {
+/// The review of the new look's fix 0: a device with exactly the app's renderer limits
+/// (`falcon_gpu::app_device_limits`), for the colour pass, which runs on the app's device.
+fn app_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
-    Some((device, queue))
-}
-
-#[test]
-fn yuv_pipeline_compiles() {
-    if !hw_child::run_here(module_path!(), "yuv_pipeline_compiles") { return; }
-    let Some((device, _queue)) = headless() else {
-        eprintln!("shader_compile: no GPU adapter — skipping (boot is the backstop)");
-        return;
-    };
-    // YuvConvert::new builds the shader module + the full render pipeline from YUV_WGSL (incl. the
-    // v0.8.47 lut_tex binding + LUT encode). A WGSL error surfaces as an Err/panic here.
-    falcon_gpu::YuvConvert::new(&device).expect("YUV_WGSL must compile + build its pipeline");
-}
-
-/// v0.8.145 (E2): the third shader in the crate — the NV12→RGB8 kernel's GPU twin. Compute, not
-/// render, so nothing above validates it; `Nv12Kernel::new` builds the module AND the compute
-/// pipeline, which is where naga runs full validation of the integer arithmetic, the Uint texture
-/// bindings and the storage-buffer write.
-#[test]
-fn nv12_kernel_pipeline_compiles() {
-    if !hw_child::run_here(module_path!(), "nv12_kernel_pipeline_compiles") { return; }
-    let Some((device, _queue)) = headless() else {
-        eprintln!("shader_compile: no GPU adapter — skipping (boot is the backstop)");
-        return;
-    };
-    falcon_gpu::Nv12Kernel::new(&device).expect("NV12_RGB_WGSL must compile + build its pipeline");
+    let limits = falcon_gpu::app_device_limits(&adapter.limits());
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() })).ok()
 }
 
 #[test]
 fn cm_shader_compiles() {
     if !hw_child::run_here(module_path!(), "cm_shader_compiles") { return; }
-    let Some((device, _queue)) = headless() else {
+    let Some((device, _queue)) = app_device() else {
         eprintln!("shader_compile: no GPU adapter — skipping");
         return;
     };

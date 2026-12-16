@@ -1,8 +1,7 @@
-// v0.9.5 (ui.rs extraction series): three Theme-only leaf components extracted
-// VERBATIM from the slint! macro in src/ui.rs (CacheBar, Star, Chip + ChipRole).
-// `export` added — they were macro-file-local; the macro imports them by name.
+// Leaf components that need only the theme and the structs (CacheBar, Star, Chip + ChipRole and
+// their kin); importers pull them by name.
 
-import { Theme } from "theme.slint";
+import { Theme, Gesture } from "theme.slint";
 import { FilmItem, SelTileRow } from "structs.slint";
 import { CloudGlyph } from "glyphs.slint";
 
@@ -46,25 +45,22 @@ import { CloudGlyph } from "glyphs.slint";
         in property <bool> enabled: true; // P5: dim and swallow, without an opacity layer
         property <color> star-tint: root.enabled ? Theme.star : Theme.star.with-alpha(0.35);
         in property <bool> hit: true; // M6 (v0.8.19): input gate — false = input passes through (fading immersive chrome)
-        // ── v0.8.136 (V3, OWNER RULING) — THE STAR HAS NO HALO. Anywhere, ever. ───────────────────
-        // v0.8.130 gave a plural star its own glow; v0.8.133 moved that glow onto a circular carrier
-        // the size of the glyph because a shadow on the root box merged five stars into one slab;
-        // v0.8.135 then painted a glyph-shaped occluder between the two so the halo's core stopped
-        // washing the star it was supposed to decorate. Three waves of arithmetic to make a
-        // drop-shadow behave like a traced outline — and the owner's third feel-test called the
-        // result what it always structurally was: "a weird circle shape instead of star", with the
-        // occluder reading as an ugly opaque patch. A Slint drop-shadow paints the CASTER'S BOX
-        // blurred; a five-point star is not a box and never will be, so the affordance is retired
-        // rather than re-tuned a fourth time. `carrier`, `bgpath`, the `glow` input and the `bg`
-        // input are all DELETED — this component is byte-for-byte the pre-v0.8.130 star again, on
-        // every surface, in every state, which is exactly what "remove these glow" asks for.
+        // Glass trial, step 3 (branch `claude/glass-trial`, the selection glow): on the right pill's lit patch
+        // the empty stars take a dark ink and the gold ones a 1 px dark-gold edge (`pill_glow.py`, LIGHTBOX).
+        // The defaults are today's values, so every other star is unchanged.
+        in property <color> empty-ink: Theme.star-empty; // CL6 (14 November 2026): white at 45 %
+        in property <bool> edged: false;
+        // ── THE STAR HAS NO HALO. Anywhere, ever (v0.8.136, V3, OWNER RULING). ───────────────────
+        // A Slint drop-shadow paints the CASTER'S BOX blurred; a five-point star is not a box and
+        // never will be, so a glow on a star reads as "a weird circle shape instead of star" (the
+        // owner's third feel-test). The star casts nothing, on every surface, in every state, which
+        // is what "remove these glow" asks for.
         //
-        // WHAT SAYS "THESE STARS ACT ON N PHOTOGRAPHS" INSTEAD: `StarBulkPill` below — the cluster
-        // sits ON a button-shaped face while its host's plural predicate holds. One control-sized
-        // signal instead of five glyph-sized ones. (v0.8.136 answered this with a glowing UNDERLINE;
-        // the owner's fourth feel-test retired that too — "too bright... a simpler and more
-        // consistent design" — and a pill is the shape the rest of this app already says "this is a
-        // control that is armed" with.)
+        // WHAT SAYS "THESE STARS ACT ON N PHOTOGRAPHS": `StarBulkPill` below — the cluster sits ON a
+        // button-shaped face while its host's plural predicate holds. One control-sized signal instead
+        // of five glyph-sized ones, and a pill is the shape the rest of this app already says "this is
+        // a control that is armed" with (of a glowing underline the owner said: "too bright... a
+        // simpler and more consistent design").
         background: transparent;
         border-radius: Theme.radius-xs;
         width: root.box; height: root.box * 22 / 24;
@@ -78,8 +74,8 @@ import { CloudGlyph } from "glyphs.slint";
             y: (parent.height - self.height) / 2;
             viewbox-width: 24; viewbox-height: 24;
             fill: root.filled ? root.star-tint : (root.previewed ? Theme.star.with-alpha(0.502) : transparent); // star at 50% (hover-preview only; v0.8.48: derived from the token — 0.502*255 -> the same 0x80 alpha byte — so preview stars stay hue-locked to the colour-managed filled stars beside them)
-            stroke: (root.filled || root.previewed) ? root.star-tint : (root.enabled ? Theme.text-mute : Theme.text-mute.with-alpha(0.35));
-            stroke-width: 1.5px;
+            stroke: (root.filled || root.previewed) ? (root.edged && root.filled ? #966812 : root.star-tint) : (root.enabled ? root.empty-ink : root.empty-ink.transparentize(0.65)); // CL3: switched off = 35 % of it
+            stroke-width: root.edged && root.filled ? 1px : 1.2px; // the design refresh's 1.2 px line (14 November 2026; was 1.5)
             animate width, height, fill, stroke { duration: Theme.anim; easing: ease; }
             // React 5-point star, 24×24 viewbox. THE POLYGON IS THE REGULAR STAR — centre
             // (12, 12.55), outer R 9.88, inner r 4.93, first outer vertex straight up — and every
@@ -96,10 +92,13 @@ import { CloudGlyph } from "glyphs.slint";
             // exactly what shortens that arm and nothing else, which is why only one spike looked
             // wrong. The bottom-left tip is now the mirror of (17.8, 20.6) and the inner-lower-left
             // notch the mirror of (16.7, 14.1), which is the property to re-check by eye.
-            MoveTo { x: 12; y: 2.6; } LineTo { x: 14.9; y: 8.6; } LineTo { x: 21.4; y: 9.5; }
-            LineTo { x: 16.7; y: 14.1; } LineTo { x: 17.8; y: 20.6; } LineTo { x: 12; y: 17.5; }
-            LineTo { x: 6.2; y: 20.6; } LineTo { x: 7.3; y: 14.1; } LineTo { x: 2.6; y: 9.5; }
-            LineTo { x: 9.1; y: 8.6; } Close {}
+            // THE DESIGN REFRESH'S SLIMMER ARMS (the owner, 14 November 2026, "all six as drawn"): the sheet's star
+            // has inner to outer radius 0.45 (kit `1029:911`), so the inner notches move to r 4.446 about the same
+            // centre; the outer points are unchanged.
+            MoveTo { x: 12; y: 2.6; } LineTo { x: 14.61; y: 8.95; } LineTo { x: 21.4; y: 9.5; }
+            LineTo { x: 16.23; y: 13.92; } LineTo { x: 17.8; y: 20.6; } LineTo { x: 12; y: 17; }
+            LineTo { x: 6.2; y: 20.6; } LineTo { x: 7.77; y: 13.92; } LineTo { x: 2.6; y: 9.5; }
+            LineTo { x: 9.39; y: 8.95; } Close {}
         }
         ta := TouchArea { enabled: root.hit; clicked => { if (root.enabled) { root.clicked(); } } }
     }
@@ -158,8 +157,11 @@ import { CloudGlyph } from "glyphs.slint";
     //   role     size          radius     fill                       border             text
     //   hint     18h × hug+12  radius-xs  well                       1px border-strong  text-mute · font-sm · 600
     //   counter  24h × hug+12  radius-sm  well                       none               text-dim  · font-sm · 700
-    //   badge    18 × 18       radius-xs  badge-bg                   none               star      · font-sm · 700
+    //   badge    18 × 18       radius-xs  photo-badge (GL25)         none               star      · font-sm · 700
     //   keycap   96 × 28       radius-sm  well/well-hover/acc-soft   hairline/accent    text/accent · font-sm · 400
+    //   view     26 × 18       radius-xs  accent-soft                1px border-strong  none: its child is a view's icon
+    //            (the Library icon at the right of the folder menu's "Show in library view": the owner's board of
+    //            27 November 2026, section A3, "Library chip")
     //
     // v0.8.160 (Y6): COUNTER TAKES CONTROL GEOMETRY, because A9 made it one. It is the only chip in
     // a row of `PillBtn`s and it is now clickable, so it wears the row's own hit height
@@ -169,7 +171,7 @@ import { CloudGlyph } from "glyphs.slint";
     // Fitts problem besides. The COUNTER SEMANTICS are untouched: it still reads "+N".
     // keycap state arrives via `active` (key-capture mode) + `hover` (the host row's TouchArea);
     // the TouchArea itself stays at the call site (@children) so the wiring never moves.
-    export enum ChipRole { hint, counter, badge, keycap }
+    export enum ChipRole { hint, counter, badge, keycap, view }
     export component Chip inherits Rectangle {
         in property <ChipRole> role: ChipRole.hint;
         in property <string> text;
@@ -180,17 +182,26 @@ import { CloudGlyph } from "glyphs.slint";
         // v0.8.18 rule that text-dim washes out on well-hover. Left false by every other caller, so
         // a chip that is still a read-out renders byte-identically to v0.8.153.
         in property <bool> hover: false;  // keycap + counter: host row / own hover
+        // A7 batch 2 (item 4): a keycap or hint chip in a block on a big panel's glass: dark glass 55.
+        in property <bool> glass: false;
         height: root.role == ChipRole.keycap ? 28px
               : (root.role == ChipRole.counter ? Theme.hit-compact : 18px); // v0.8.160 (Y6)
         width: root.role == ChipRole.badge ? 18px
-             : (root.role == ChipRole.keycap ? 96px : ct.preferred-width + 12px);
-        border-radius: (root.role == ChipRole.hint || root.role == ChipRole.badge) ? Theme.radius-xs : Theme.radius-sm;
-        background: root.role == ChipRole.badge ? Theme.badge-bg
-                  : (root.role == ChipRole.keycap ? (root.active ? Theme.accent-soft : (root.hover ? Theme.well-hover : Theme.well))
-                  : ((root.role == ChipRole.counter && root.hover) ? Theme.well-hover : Theme.well)); // v0.8.154 (A9)
-        border-width: (root.role == ChipRole.hint || root.role == ChipRole.keycap) ? 1px : 0px;
-        border-color: (root.role == ChipRole.keycap && root.active) ? Theme.accent : Theme.border-strong;
-        animate background, border-color { duration: Theme.anim; easing: ease; } // keycap state fades; inert on the static roles
+             : (root.role == ChipRole.view ? 26px
+             : (root.role == ChipRole.keycap ? 96px : ct.preferred-width + 12px));
+        border-radius: (root.role == ChipRole.hint || root.role == ChipRole.badge || root.role == ChipRole.view) ? Theme.radius-xs : Theme.radius-sm;
+        property <brush> fill-now: root.role == ChipRole.badge ? Theme.photo-badge // GL25: the rating badge sits on a picture
+                  : root.role == ChipRole.view ? Theme.accent-soft
+                  : (root.role == ChipRole.keycap ? (root.active ? Theme.accent-soft : (root.hover ? (root.glass ? Theme.dark-glass-hover : Theme.well-hover) : (root.glass ? Theme.dark-glass : Theme.well)))
+                  : ((root.role == ChipRole.counter && root.hover) ? (root.glass ? Theme.dark-glass-hover : Theme.well-hover) : (root.glass ? Theme.dark-glass : Theme.well))); // v0.8.154 (A9)
+        border-width: (root.role == ChipRole.hint || root.role == ChipRole.keycap || root.role == ChipRole.view) ? 1px : 0px;
+        property <brush> rim-now: (root.role == ChipRole.keycap && root.active) ? Theme.accent : (root.glass ? Theme.dark-glass-rim : Theme.border-strong);
+        // The fade is on the component's own properties, never on the inherited one itself: an `animate` on an inherited
+        // property of a component's top element makes the interface compiler copy the component into every use
+        // (`MenuItem`'s note in menu.slint).
+        animate fill-now, rim-now { duration: Theme.anim; easing: ease; } // keycap state fades; inert on the static roles
+        background: root.fill-now;
+        border-color: root.rim-now;
         ct := Text {
             text: root.text;
             color: root.role == ChipRole.badge ? Theme.star
@@ -233,6 +244,46 @@ import { CloudGlyph } from "glyphs.slint";
     // MOUNT IT UNDER AN `if content-h > vp-h`, never `visible:` (ledger L4 — an invisible element
     // still occupies layout and still takes clicks; ledger L49 — the rig cannot see a `visible:` at
     // all, so an `if` is the only gate a row can prove).
+    // A7 (16 November 2026; S3 and P6 B, the owner's picks): THE SCROLL BARS' ONE LOOK ON THE SOFT EDGE AND ON GLASS,
+    // written once and used by all five bars (the grid's bar and the filmstrip's seek bar on the soft edge; Settings',
+    // the Review panel's and the EXIF list's bars while their panel is glass). `soft` true: the track white 12 % (shown
+    // with the pointer on the bar, pressed or lit, as before), the thumb white 35 % at rest, white 55 % with the pointer
+    // on the bar, the accent while dragging, always at full opacity, and under it the thin dark edge (`Theme.bar-rim`,
+    // black 40 %, 1 px outside the thumb all round, corner 4). `soft` false: the host's own colours, exactly as before
+    // (no edge). Each component IS the element it replaces (same place and size), so its host's ids still name it.
+    export component BarTrack inherits Rectangle {
+        in property <bool> soft: false;
+        in property <bool> shown: false;      // the pointer on the bar, pressed or lit
+        in property <color> solid-on;         // the host's own track colour (soft false)
+        property <brush> fill-now: root.shown ? (root.soft ? Theme.edge-track : root.solid-on) : transparent;
+        // The fade is on the component's own property, never on the inherited one itself: an `animate` on an inherited
+        // property of a component's top element makes the interface compiler copy the component into every use
+        // (`MenuItem`'s note in menu.slint).
+        animate fill-now { duration: Theme.anim; easing: ease; }
+        background: root.fill-now;
+    }
+    export component BarThumb inherits Rectangle {
+        in property <bool> soft: false;
+        in property <bool> hot: false;        // the pointer on the bar
+        in property <bool> held: false;       // pressed or lit
+        in property <color> solid-rest;       // the host's own colours (soft false)
+        in property <color> solid-hot;
+        in property <float> solid-hot-k: 0.55;   // today's hover look of the solid bars (grey at 55 %)
+        in property <color> held-c: Theme.accent;
+        in property <length> corner: 3px;
+        if root.soft : thumbrim := Rectangle {
+            x: -1px; y: -1px; width: root.width + 2px; height: root.height + 2px;
+            border-radius: root.corner + 1px;
+            background: Theme.bar-rim;
+        }
+        thumbfill := Rectangle {
+            border-radius: root.corner;
+            background: root.held ? root.held-c : (root.hot ? (root.soft ? Theme.edge-thumb-hot : root.solid-hot) : (root.soft ? Theme.edge-thumb : root.solid-rest));
+            opacity: root.hot && !root.held && !root.soft ? root.solid-hot-k : 1.0;
+            animate background, opacity { duration: Theme.anim; easing: ease; }
+        }
+    }
+
     export component MiniVBar inherits Rectangle {
         in property <length> vp-h;       // the viewport's height
         in property <length> content-h;  // the content's (virtual) height
@@ -245,32 +296,45 @@ import { CloudGlyph } from "glyphs.slint";
         // …and whether the pointer is on the band or pressing it, for a host that opens a jump list
         // from it (the Review panel; the band's ids are inside the host's `if` and cannot be named).
         out property <bool> engaged: barta.has-hover || barta.pressed;
+        // A3d (PLAN-A3 section 10, ruling 7; SE6): the bar's colours, today's values by default, so a host on the soft
+        // edge (the grid dock's bar) passes the soft edge's and every other host (Settings, Review, the full EXIF list)
+        // stays exactly as it was. `thumb-hot-k`: the thumb's opacity under the pointer (today's grey at 55 %).
+        in property <color> track-on: Theme.block;       // the track, shown with the pointer on the bar, pressed or lit
+        in property <color> thumb-rest: Theme.block;
+        in property <color> thumb-hot: Theme.text-mute;
+        in property <float> thumb-hot-k: 0.55;
+        in property <color> thumb-held: Theme.accent;    // pressed or lit
+        // A7 (S3, P6 B): the light look with its thin dark edge (`BarTrack` / `BarThumb` above), passed by a host on the
+        // soft edge or on glass; false: the colours above, as before.
+        in property <bool> soft: false;
         property <length> padt: 8px;
         property <length> trackh: root.height - 2 * root.padt;
         property <length> thumbh: max(28px, root.trackh * (root.vp-h / max(1px, root.content-h)));
         property <float> frac: -root.vp-y / max(1px, root.content-h - root.vp-h);
         barta := TouchArea {
+            // The drag-smoothness round: a press or a drag on the bar tells the publish gate (`Gesture`,
+            // theme.slint), here in the shared bar so no host can leave it out. It carries a press, so like
+            // the filmstrip's drag it is a gesture even against an end.
             // centre the thumb on the cursor: frac maps the thumb's travel range
-            moved => { if (self.pressed) { root.seek(-clamp((self.mouse-y - root.padt - root.thumbh / 2) / max(1px, root.trackh - root.thumbh), 0.0, 1.0) * (root.content-h - root.vp-h)); } }
+            moved => { if (self.pressed) { Gesture.input(); root.seek(-clamp((self.mouse-y - root.padt - root.thumbh / 2) / max(1px, root.trackh - root.thumbh), 0.0, 1.0) * (root.content-h - root.vp-h)); } }
             pointer-event(e) => {
                 if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                    Gesture.input();
                     root.seek(-clamp((self.mouse-y - root.padt - root.thumbh / 2) / max(1px, root.trackh - root.thumbh), 0.0, 1.0) * (root.content-h - root.vp-h));
                 }
             }
         }
-        track := Rectangle { // track (centred in the 8px band)
+        track := BarTrack { // track (centred in the 8px band)
             x: 2px; y: root.padt; width: 4px; height: root.trackh;
             border-radius: 2px;
-            background: barta.has-hover || barta.pressed || root.lit ? Theme.block : transparent;
-            animate background { duration: Theme.anim; easing: ease; }
+            soft: root.soft; solid-on: root.track-on;
+            shown: barta.has-hover || barta.pressed || root.lit;
         }
-        thumb := Rectangle { // thumb (proportional height, accent while engaged)
+        thumb := BarThumb { // thumb (proportional height, accent while engaged)
             x: 1px; y: root.padt + (root.trackh - root.thumbh) * max(0.0, min(1.0, root.frac));
             width: 6px; height: root.thumbh;
-            border-radius: 3px;
-            background: barta.pressed || root.lit ? Theme.accent : (barta.has-hover ? Theme.text-mute : Theme.block);
-            opacity: barta.has-hover && !barta.pressed && !root.lit ? 0.55 : 1.0;
-            animate background, opacity { duration: Theme.anim; easing: ease; }
+            soft: root.soft; hot: barta.has-hover; held: barta.pressed || root.lit;
+            solid-rest: root.thumb-rest; solid-hot: root.thumb-hot; solid-hot-k: root.thumb-hot-k; held-c: root.thumb-held;
         }
     }
 
@@ -281,11 +345,19 @@ import { CloudGlyph } from "glyphs.slint";
     // the gap never drops it) or a drag on the list is in flight, and closes once the pointer has left
     // that zone. It shows after the pointer has been near the bar for 200 ms (owner, testing rc.2:
     // "reduce the hover jump menu's trigger delay", 200 ms for both lists; it was the hover preview's
-    // 333 ms) and goes 120 ms after it leaves the zone (the hover preview's `HOVER_LINGER_MS`), with
-    // no fade, as that card has none (the owner's h4 ruling).
+    // 333 ms) and goes 120 ms after it leaves the zone (the hover preview's `HOVER_LINGER_MS`).
     //
-    // The host works out `near` and `zone` from pointer geometry alone and mounts its list under
-    // `if latch.open` (ledger L4 / L49). Slint keeps this clock, not Rust: an `animate` with a `delay`
+    // IT FADES IN AND OUT with the new glass (the owner, 27 November 2026: "I want fade animations"; `fades`, which the
+    // host binds to its new-look gate and to "Interface motion", as the app's other surfaces that come and go): after the same two delays, `fade` runs 0 to 1 and back with the app's standard
+    // fade (`Theme.anim`, `ease`), from wherever it stands when `open` turns (an opening during a fade-out turns
+    // round). The host mounts its list under `if latch.shown` (the list stays mounted until the fade-out has landed),
+    // gives the list and its glass picture `latch.amount` as their opacity (so the glass and the card fade as one: the
+    // first mounted frame is drawn at 0, which also covers a glass planned one frame late) and gives the list
+    // `live: latch.open` (a list fading out takes no pointer). With legacy blur or motion off (`fades` false) `shown` is `open` and
+    // `amount` is 1: the whole list in one frame, gone in one frame, as before (the old look changes only when the
+    // owner asks for it by name).
+    //
+    // The host works out `near` and `zone` from pointer geometry alone (ledger L4 / L49). Slint keeps this clock, not Rust: an `animate` with a `delay`
     // and no duration, the tooltip layer's idiom (there is no `Timer` element in this UI; see the
     // "Rust owns the clock" note in main_window.slint). `armed` is a plain property that `changed`
     // handlers set and clear, so `open` never reads itself.
@@ -303,7 +375,15 @@ import { CloudGlyph } from "glyphs.slint";
         in property <bool> near;   // the pointer is within the opening reach of the bar
         in property <bool> zone;   // the pointer is inside the keep-open zone
         in property <bool> held;   // a drag on the list is in flight
-        out property <bool> open: self.hold > 0.5;
+        // Glass trial lane H, for the no-click check only (`FALCON_DEBUG_JUMPLIST`): open as if the pointer
+        // rested beside the bar. False everywhere else.
+        in property <bool> force: false;
+        in property <bool> fades: false; // the new glass: the list fades in and out
+        out property <bool> open: self.force || self.hold > 0.5;
+        out property <float> fade: self.open ? 1.0 : 0.0;
+        animate fade { duration: Theme.anim; easing: ease; }
+        out property <bool> shown: self.open || (self.fades && self.fade > 0);
+        out property <float> amount: self.fades ? self.fade : 1.0;
         property <bool> armed: false;
         property <bool> near-v: false;
         property <bool> keep-v: false;
@@ -337,6 +417,10 @@ import { CloudGlyph } from "glyphs.slint";
         out property <bool> dragging: ta.pressed;
         callback jump(int);
         callback scrolled(length);
+        // Glass trial lane H: the host draws this card's glass beneath it (the big panels' glass); while it
+        // is drawn the card has no fill and no shadow of its own. False = today's card, exactly.
+        in property <bool> glass: false;
+        in property <bool> live: true; // false while the list fades out (`JumpLatch`): it takes no pointer
         property <length> pitch: 27px; // a 24 px cell and its 3 px gap
         property <length> top: 9px;    // the card's 6 px padding and the track's 3 px
         property <int> n: max(1, root.rows.length);
@@ -345,15 +429,15 @@ import { CloudGlyph } from "glyphs.slint";
         property <int> sent: -1; // the row the press or the drag last jumped to
         width: col.preferred-width;
         height: 2 * root.top + root.n * root.pitch - 3px;
-        background: Theme.block;
+        background: root.glass ? transparent : Theme.block;
         border-radius: Theme.radius;
         drop-shadow-blur: Theme.shadow-blur;
-        drop-shadow-color: Theme.shadow-control;
+        drop-shadow-color: root.glass ? transparent : Theme.shadow-control;
         drop-shadow-offset-y: Theme.shadow-dy;
         Rectangle {
             x: 6px; y: 6px; width: parent.width - 12px; height: parent.height - 12px;
             border-radius: Theme.radius-ctrl;
-            background: Theme.well;
+            background: root.glass ? Theme.dark-glass : Theme.well; // 16 November 2026: dark glass 55 on its panel's glass
             for t[i] in root.rows : Rectangle {
                 x: 3px; y: 3px + i * root.pitch; width: parent.width - 6px; height: 24px;
                 border-radius: Theme.radius-ctrl - 3px;
@@ -380,6 +464,7 @@ import { CloudGlyph } from "glyphs.slint";
             }
         }
         ta := TouchArea {
+            enabled: root.live;
             pointer-event(e) => {
                 if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
                     root.sent = root.under;
@@ -400,15 +485,18 @@ import { CloudGlyph } from "glyphs.slint";
     }
 
     // A Review jump-list photo: the panel tile's own thumbnail at a few pixels, the empty well while
-    // it is not ready, the cloud outline for a photo only in the cloud (never downloaded for this).
-    component JumpThumb inherits Rectangle {
+    // it is not ready, the cloud outline for a photo only in the cloud (never downloaded for this). Also a folder's
+    // first photo in a menu's folder row (`FolderRow`, folder_parts.slint), fed the same three facts.
+    export component JumpThumb inherits Rectangle {
         in property <FilmItem> item;
-        border-radius: 3px;
+        // Its corner (3 px in the Review jump list and the menus' folder rows; the Folders panel's rows 4 px, as drawn).
+        in property <length> corner: 3px;
+        border-radius: root.corner;
         clip: true;
         background: Theme.well;
         if root.item.valid : Image { source: root.item.thumb; image-fit: cover; width: 100%; height: 100%; }
         if root.item.cloud && !root.item.valid : CloudGlyph {
-            tint: Theme.text-mute;
+            tint: Theme.icon; // IC13
             width: min(parent.width, parent.height) * 0.7; height: self.width;
             x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
         }
@@ -428,8 +516,11 @@ import { CloudGlyph } from "glyphs.slint";
     // keeps the point under the pointer where it is and grows the column up and down around it, so
     // the entry you see under the pointer is the one a press takes. The current entry stands on the
     // solid accent plate (the Settings list's grammar). Beside the entry under the pointer, on the
-    // tooltip's badge, "photos a–b of n". A press jumps to the entry under it and a drag goes entry
-    // by entry; the wheel goes to the host. The photos are the panel's own tiles (`rows`).
+    // tooltip's badge, "photos a–b of n" ("photo a of n" for a row of one photo): a and b are the
+    // row's real places in the list (`singles`: a list whose folders each start a row has rows of
+    // one photo above some rows), n the photos the list holds. A press jumps to the entry under it
+    // and a drag goes entry by entry; the wheel goes to the host. The photos are the panel's own
+    // tiles (`rows`).
     //
     // THIS ELEMENT IS THE LIST'S WHOLE KEEP-OPEN AREA, A FIXED RECTANGLE: from the panel's edge (the
     // card is 8 px in) to past the widest zoom plus a 14 px margin, and above and below the column by
@@ -439,6 +530,9 @@ import { CloudGlyph } from "glyphs.slint";
     export component PhotoJump {
         in property <[SelTileRow]> rows;
         in property <[int]> picks;
+        // For each entry, the one-photo rows above its row (none in a list of one run): its first photo's place in
+        // the list is `2 × row − singles`.
+        in property <[int]> singles;
         in property <length> pitch: 24px;
         in property <int> current: -1;
         in property <int> photos;
@@ -446,6 +540,18 @@ import { CloudGlyph } from "glyphs.slint";
         out property <bool> dragging: root.held && ta.pressed;
         out property <bool> hot: ta.has-hover || ta.pressed;
         out property <length> top: root.slack; // where the first entry starts, unzoomed
+        // Glass trial lane H: the host draws the card's glass beneath the list (the big panels' glass); while
+        // it is drawn the card has no fill and no shadow of its own. False = today's card, exactly. The card's
+        // rectangle in this element's frame, for the host to push in the frame it changes.
+        in property <bool> glass: false;
+        out property <length> card-x: card.x;
+        out property <length> card-y: card.y;
+        out property <length> card-w: card.width;
+        out property <length> card-h: card.height;
+        // Lane H, for the no-click check only (`FALCON_DEBUG_JUMPLIST=<ms>:<entry>`): the zoom held on this
+        // entry as if the pointer rested on its centre. -1 (everywhere else) = the pointer decides, as before.
+        in property <int> hold-entry: -1;
+        in property <bool> live: true; // false while the list fades out (`JumpLatch`): it takes no pointer
         callback jump(int);
         callback scrolled(length);
         property <int> m: root.picks.length;
@@ -462,7 +568,8 @@ import { CloudGlyph } from "glyphs.slint";
         property <bool> held: false; // a press that began over the column
         // The pointer's place in entries, on the fixed frame: entry i's centre is i (an entry is its
         // pitch less the 2 px gap under it, hence the 1 px), -1 when the pointer is not over the column.
-        property <float> hp: root.m > 0 && (root.over || (root.held && ta.pressed))
+        property <float> hp: root.hold-entry >= 0 && root.m > 0 ? Math.min(root.m - 1, root.hold-entry)
+            : root.m > 0 && (root.over || (root.held && ta.pressed))
             ? Math.max(0, Math.min(root.m - 1, (ta.mouse-y - root.top + 1px) / root.pitch - 0.5)) : -1;
         out property <int> under: root.hp < 0 ? -1 : Math.round(root.hp); // the entry under the pointer, -1 for none
         property <int> sent: -1; // the entry the press or the drag last jumped to
@@ -486,13 +593,13 @@ import { CloudGlyph } from "glyphs.slint";
             x: root.cx; y: root.top - root.lift - 6px;
             width: 2 * root.tw + 18px;
             height: root.m * root.pitch - 2px + root.above(root.m) + 12px;
-            background: Theme.block;
+            background: root.glass ? transparent : Theme.block;
             border-radius: Theme.radius;
             drop-shadow-blur: Theme.shadow-blur;
-            drop-shadow-color: Theme.shadow-control;
+            drop-shadow-color: root.glass ? transparent : Theme.shadow-control;
             drop-shadow-offset-y: Theme.shadow-dy;
             for r[i] in root.picks : entry := Rectangle {
-                property <SelTileRow> pair: root.rows[r]; // (`row` is a grid-layout property)
+                property <SelTileRow> pair: root.rows[i]; // this entry's tiles (`row` is a grid-layout property)
                 property <float> s: 1 + root.grow(i);
                 x: 6px; y: 6px + i * root.pitch + root.above(i);
                 width: 2 * self.s * root.tw + 6px; height: self.s * root.th + 4px;
@@ -508,8 +615,8 @@ import { CloudGlyph } from "glyphs.slint";
             }
         }
         if root.under >= 0 : Rectangle {
-            property <SelTileRow> pair: root.rows[root.picks[root.under]];
-            property <int> first: 2 * root.picks[root.under] + 1;
+            property <SelTileRow> pair: root.rows[root.under];
+            property <int> first: 2 * root.picks[root.under] - root.singles[root.under] + 1;
             property <length> cy: card.y + 6px + root.under * root.pitch + root.above(root.under)
                 + ((1 + root.grow(root.under)) * root.th + 4px) / 2;
             // 8 px past where a card that wide would end: beside the zoomed entry, as before.
@@ -526,6 +633,7 @@ import { CloudGlyph } from "glyphs.slint";
             }
         }
         ta := TouchArea {
+            enabled: root.live;
             pointer-event(e) => {
                 if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left && root.over && root.under >= 0) {
                     root.held = true;

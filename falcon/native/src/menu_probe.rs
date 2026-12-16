@@ -24,6 +24,9 @@ pub(crate) fn arm(app: &MainWindow) {
     let about = kind == "about";
     let settings = kind == "settings";
     let speed = kind == "speed";
+    // Glass trial lane H, H5: no menu; the Review panel's hover preview (FALCON_DEBUG_MENU_REVIEW opens Review,
+    // FALCON_DEBUG_HOVER_PREVIEW holds a tile under the pointer) is captured at 8 s.
+    let preview = kind == "preview";
     let review=std::env::var_os("FALCON_DEBUG_MENU_REVIEW").is_some();
     if review {
         let aw=app.as_weak();
@@ -40,6 +43,7 @@ pub(crate) fn arm(app: &MainWindow) {
             log_event("menu-probe: scene not ready");
             return;
         }
+        if preview { return; }
         if about { a.set_settings_open(true); a.invoke_show_about(); return; }
         if settings { a.set_settings_open(true); return; }
         if speed { a.set_loading_open(true); return; }
@@ -47,8 +51,7 @@ pub(crate) fn arm(app: &MainWindow) {
             a.invoke_toolbar_action("sort".into(), 240., a.get_content_top());
             return;
         }
-        a.set_ctx_target(3);
-        a.invoke_ctx_populate(3);
+        if review { a.invoke_review_menu_populate(3, 40., 104.); } else { a.invoke_ctx_populate(3, 40., 60.); }
         if review {
             a.set_sel_ctx_idx(3);a.set_sel_ctx_x(40.);a.set_sel_ctx_y(104.);a.set_sel_ctx_open(true);
         } else {a.set_ctx_x(40.);a.set_ctx_y(60.);a.set_ctx_open(true);}
@@ -69,8 +72,8 @@ pub(crate) fn arm(app: &MainWindow) {
         let Some(a) = aw.upgrade() else {
             return;
         };
-        if !a.get_ctx_open() && !a.get_sel_ctx_open() && !a.get_sort_open()
-            && !a.get_settings_open() && !a.get_loading_open() && !a.get_about_open() {
+        if !a.get_ctx_open() && !a.get_sel_ctx_open() && !a.get_sort_open() && !a.get_row_menu_open() && !a.get_row_list_open()
+            && !a.get_settings_open() && !a.get_loading_open() && !a.get_about_open() && !a.get_sel_preview_shown() {
             log_event("menu-probe: no menu to capture");
             return;
         }

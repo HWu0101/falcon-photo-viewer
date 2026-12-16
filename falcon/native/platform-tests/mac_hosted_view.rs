@@ -55,9 +55,9 @@ fn main() {
                 unsafe { msg_send_id![msg_send_id![class!(NSView), alloc], initWithFrame: frame] };
             unsafe {
                 assert_eq!(host_view.isOpaque(), shell.isOpaque());
-                assert_eq!(
-                    host_view.mouseDownCanMoveWindow(), shell.mouseDownCanMoveWindow(),
-                    "ordinary views must retain AppKit's inherited mouse handling"
+                assert!(
+                    !host_view.mouseDownCanMoveWindow(),
+                    "the main window's view never lets AppKit move or zoom the window from a press: only Falcon's own bar does"
                 );
             }
             unsafe { host_view.addSubview(&shell) };

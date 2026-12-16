@@ -540,6 +540,7 @@ features = [
     "Win32_System_Ole",
     "Win32_Security",
     "Win32_System_SystemInformation",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
@@ -554,3 +555,8 @@ features = [
     "Win32_UI_TextServices",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+# Falcon: a patched vendored copy outside the workspace. Cargo does not cap the lints of a path
+# dependency, and its warnings are not Falcon's to fix, so they are silenced here.
+[lints.rust]
+warnings = "allow"

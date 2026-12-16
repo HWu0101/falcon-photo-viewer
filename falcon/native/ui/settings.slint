@@ -1,27 +1,32 @@
-// v0.9.5 (ui.rs extraction series): the Settings-panel row widgets (ToggleRow,
-// OptionChip, RankRow, CopyRankList) extracted VERBATIM from the slint! macro in
-// src/ui.rs. `export` added — they were macro-file-local.
+// The Settings-panel row widgets (the toggle pill, ToggleRow, OptionChip, RankRow, CopyRankList).
 
-// No `Tip` import: nothing in this file is a tooltip host (v0.8.106 — see OptionChip's note).
-import { Theme } from "theme.slint";
+// One tooltip host in this file: `ToggleRow`'s opt-in `tip` (13 December 2026), a POSITIONED host under its row.
+// OptionChip is still none (v0.8.106 — see its note).
+import { Theme, Tip } from "theme.slint";
 import { FlagGlyph, ArchiveGlyph, RotateGlyph, CloseGlyph } from "glyphs.slint";
-import { CopyPrefRow } from "structs.slint";
+import { CopyPrefRow, GlassRect, BigGlass, BlockSlot } from "structs.slint";
 
-    // v0.8.75 (owner redesign): the toggle PILL (track+knob) extracted VERBATIM from ToggleRow so
-    // the Selection panel's compact "XMP sync" control renders the IDENTICAL visual — one component,
+    // v0.8.75 (owner redesign): the toggle PILL (track+knob), its own component so ToggleRow and
+    // the Selection panel's compact "XMP sync" control render the IDENTICAL visual — one component,
     // both call sites. Fixed literals on purpose (46×26 r13 track, 20px knob, 3px inset): every
-    // caller gets the same pill, so the Settings rows are pixel-identical to the pre-extraction
-    // render. `hovered` is the caller's TouchArea hover (the pill itself is inert — the caller owns
-    // the click surface, exactly as ToggleRow's row-level TouchArea always did).
+    // caller gets the same pill. `hovered` is the caller's TouchArea hover (the pill itself is
+    // inert — the caller owns the click surface, as ToggleRow's row-level TouchArea does).
     export component ToggleTrack inherits Rectangle {
         in property <bool> on: false;
         in property <bool> hovered: false;
+        // A7 batch 2 (item 4): on a big panel's glass the off-pill is dark glass 55 (its fill and its white 10 % line).
+        in property <bool> glass: false;
         width: 46px; height: 26px; border-radius: 13px;
         // the off-pill is the standard dark well — visible on the block row
-        background: root.on ? Theme.accent : (Theme.well);
+        property <brush> fill-now: root.on ? Theme.accent : (root.glass ? Theme.dark-glass : Theme.well);
         border-width: 1px;
-        border-color: root.on ? Theme.accent : (root.hovered ? Theme.border-strong : Theme.border);
-        animate background, border-color { duration: Theme.anim; easing: ease; }
+        property <brush> rim-now: root.on ? Theme.accent : (root.glass ? Theme.dark-glass-rim : (root.hovered ? Theme.border-strong : Theme.no-line));
+        // The fade is on the component's own properties, never on the inherited one itself: an `animate` on an inherited
+        // property of a component's top element makes the interface compiler copy the component into every use
+        // (`MenuItem`'s note in menu.slint).
+        animate fill-now, rim-now { duration: Theme.anim; easing: ease; }
+        background: root.fill-now;
+        border-color: root.rim-now;
         Rectangle {
             width: 20px; height: 20px; border-radius: 10px; background: #f7f7f7; // pure-white toggle knob — kept literal (max contrast on BOTH the accent-on and well-off pill; decoupled from Theme.text on purpose)
             y: (parent.height - self.height) / 2;
@@ -52,18 +57,66 @@ import { CopyPrefRow } from "structs.slint";
         // Rule: groups for related rows, standalone cards for lone toggles — the mix is by design.
         in property <brush> bg: transparent;
         in property <length> bw: 0px;
-        // v0.8.79: the v0.8.77 `pad-h` property is RETIRED — it existed solely so the welcome
-        // panel's compact instance could zero the side padding, and that variant is gone (owner
-        // ruling: shared controls render identically everywhere; the welcome row now hosts the
-        // stock component flush to its card, SettingsGroup-style). Fixed 12px again on purpose:
-        // no instance can re-derive the row's shared geometry. The 3px-inset hover rect below
-        // is THE shared spec.
+        // A7 batch 2 (K2b, item 4): a lone row that is its own block (`blk`, its slot; see `SettingsGroup`) gives up its
+        // fill on its panel's glass; a row on a block on the glass (`glass`, or its own block) has its switch in dark
+        // glass 55.
+        in property <int> blk: -1;
+        in property <bool> glass: false;
+        property <bool> own-glass: BigGlass.on(root.blk);
+        out property <bool> on-glass: root.own-glass || root.glass;
+        BlockSlot { slot: root.blk; width: 100%; height: 100%; } // the fix of the lone rows' blocks (structs.slint)
+        // v0.8.79 (owner ruling: shared controls render identically everywhere): the side padding
+        // is a FIXED 12px, with no property to change it, so no instance can re-derive the row's
+        // shared geometry (outside Settings the copy confirmation, the export sheet and the browse-speed panel host
+        // the stock component as it is). The 3px-inset hover rect below is THE shared spec.
+        // THE ROW'S HOVER TEXT (13 December 2026; the owner: "fold these additional explanations in the hover of that
+        // element instead to keep the interface clean for any non-settings panels, like the speed panel"). Empty by
+        // default: no tooltip, and every row that does not set it (all of Settings', the dialogs') is as it was. Set, it
+        // is the app's one tooltip (`Tip`) while the pointer is anywhere on the row: centred on the row, 6 px under it
+        // (a POSITIONED host, `Tip.cy`), wrapped at the colour note's width (`Tip.wrapped`). It may be a live
+        // expression: while the row is hovered a change is shown at once (`changed tip`), and the row owns the tooltip
+        // by what it WROTE (`tip-shown`, `tip-y`), never by comparing the live `tip`, so a leave after a change still
+        // clears it. A row removed under the pointer never reports the leave: its host clears the text on that edge
+        // (the speed panel: `changed loading-open`, main_window.slint).
+        in property <string> tip: "";
+        property <string> tip-shown: "";
+        property <length> tip-y: 0px;
+        function tip-show() {
+            root.tip-shown = root.tip;
+            root.tip-y = ta.absolute-position.y + root.height + 6px;
+            Tip.wrapped = root.tip;
+            Tip.text = root.tip;
+            Tip.cx = ta.absolute-position.x + root.width / 2;
+            Tip.cy = root.tip-y;
+            Tip.above = false;
+        }
+        // Takes down only what this row wrote: the text if it is still the row's, and `cy` if no other host moved it
+        // (a title-bar host that took the text first leaves `cy` at the row's place; it goes back to 0 here).
+        function tip-drop() {
+            if (root.tip-shown != "") {
+                if (Tip.text == root.tip-shown) { Tip.text = ""; }
+                if (Tip.cy == root.tip-y) { Tip.cy = 0px; }
+                root.tip-shown = "";
+            }
+        }
+        changed tip => {
+            if (ta.has-hover) {
+                if (root.tip != "") { root.tip-show(); } else { root.tip-drop(); }
+            }
+        }
         callback toggled;
         height: 44px;
-        background: root.bg;
+        // CL3 (14 November 2026, "35 % everywhere"): switched off = the WHOLE row at 35 %, once. The row owns the dim
+        // (A2, 15 November: the hosts' own 0.35 and a second 0.35 on the label multiplied to about 12 %).
+        // THE DIM OF A SWITCHED-OFF ROW IS SET WHERE THE ROW IS USED (`opacity: self.row-opacity;`), NOT HERE: an
+        // `opacity` binding on a component's top element makes the interface compiler copy the whole component into
+        // every use (Slint 1.17, `component_requires_inlining`; `MenuItem`'s note in menu.slint; this row has 39 uses).
+        // EVERY USE OF `ToggleRow` CARRIES THAT LINE; a use without it does not dim when it is switched off.
+        out property <float> row-opacity: root.enabled ? 1.0 : 0.35;
+        background: root.own-glass ? transparent : root.bg;
         border-radius: Theme.radius-ctrl;
         border-width: root.bw;
-        border-color: Theme.border;
+        border-color: Theme.no-line;
         // H5 (v0.7.2): rest→hover feedback — a 15% wash over whatever the row shows (toggles were
         // the ONE control family with zero hover response).
         Rectangle {
@@ -77,7 +130,7 @@ import { CopyPrefRow } from "structs.slint";
             padding-left: 12px; padding-right: 12px;
             Text {
                 text: root.label;
-                color: root.enabled ? root.label-color : Theme.text-mute;
+                color: root.label-color; // switched off: the row's own 35 % above (CL3), not a second dim here
                 vertical-alignment: center; horizontal-stretch: 1;
                 font-size: Theme.font-body;
                 font-weight: 500; // v0.8.80 (3B, owner ruling): Medium — one toggle-label weight app-wide (Settings groups, standalone toggles, welcome wheel row). Size unchanged.
@@ -86,10 +139,15 @@ import { CopyPrefRow } from "structs.slint";
                 alignment: center;
                 // v0.8.75: the pill is the shared ToggleTrack now (extracted verbatim above) —
                 // same bindings (`on`, row-TouchArea hover), pixel-identical render.
-                ToggleTrack { on: root.on; hovered: ta.has-hover; }
+                ToggleTrack { on: root.on; hovered: ta.has-hover; glass: root.on-glass; }
             }
         }
-        ta := TouchArea { clicked => { if (root.enabled) { root.toggled(); } } }
+        ta := TouchArea {
+            clicked => { if (root.enabled) { root.toggled(); } }
+            changed has-hover => {
+                if (self.has-hover && root.tip != "") { root.tip-show(); } else if (!self.has-hover) { root.tip-drop(); }
+            }
+        }
     }
 
     // THE one "pick one of N" chip — soft-accent + outline when active. Absorbs Chip / SelChip / OptChip:
@@ -128,42 +186,47 @@ import { CopyPrefRow } from "structs.slint";
         horizontal-stretch: root.stretch ? 1 : 0;
         border-radius: Theme.radius-ctrl;
         // Rest fill: the universal dark well (v0.7.0 / D4) — recessed and visible on base AND block,
-        // so the old per-context overrides (the "approved visibility deviation") are gone.
-        in property <color> rest-fill: Theme.well;
+        // so no host needs a rest fill of its own.
+        // A7 batch 2 (item 4): in a block on a big panel's glass, dark glass 55 (its fill, its white 10 % line, and the
+        // one hover on glass over it).
+        in property <bool> glass: false;
+        in property <color> rest-fill: root.glass ? Theme.dark-glass : Theme.well;
         // Figma: ACTIVE = SOLID accent + light text, NO outline (the accent-border + soft-tint
         // combo read as an "outlined button" — the misread the user's screenshots flagged).
-        // v0.8.105 (W12): the dimmed chip KEEPS its hover step. The dimmed test used to precede the
-        // hover test, so `Theme.well-hover` was unreachable while dimmed — and since OptionChip has
-        // no tooltip and sets no mouse-cursor, a chip that renders exactly like the disabled
-        // treatment gave a sighted user zero evidence that clicking it does anything, while it
-        // silently opened a system file dialog. That is the ruling's own "visual treatment only, the
-        // click is untouched" broken on the affordance side, and it costs the recovery shortcut the
-        // ruling exists to preserve. Order now: disabled (no hover — genuinely inert) → active-and-
-        // not-dimmed (a dimmed chip must not read as the selected one) → hover → rest.
-        background: !root.enabled ? root.rest-fill
+        // v0.8.105 (W12): the dimmed chip KEEPS its hover step. OptionChip has no tooltip and sets
+        // no mouse-cursor, so a dimmed chip without a hover step, which renders exactly like the
+        // disabled treatment, would give a sighted user zero evidence that clicking it does anything
+        // (the ruling: "visual treatment only, the click is untouched"). The order: disabled (no
+        // hover — genuinely inert) → active-and-not-dimmed (a dimmed chip must not read as the
+        // selected one) → hover → rest.
+        property <brush> fill-now: !root.enabled ? root.rest-fill
                   : (root.active && !root.dimmed) ? (Theme.accent)
-                  : ta.has-hover ? (Theme.well-hover)
+                  : ta.has-hover ? (root.glass ? Theme.dark-glass-hover : Theme.well-hover)
                   : root.rest-fill;
         border-width: 1px; // M3 (v0.7.2): the hairline edge — a dark well reads as a control, not a hole
-        border-color: (root.active && root.enabled && !root.dimmed) ? Theme.accent : Theme.border-strong; // v0.8.18: restored the v0.8.10 constant border-strong (the v0.8.14 hover-null reverted with the lift family)
-        animate background { duration: Theme.anim; easing: ease; }
+        border-color: (root.active && root.enabled && !root.dimmed) ? Theme.accent : (root.glass ? Theme.dark-glass-rim : Theme.border-strong); // a CONSTANT rim: the same at rest and under the pointer
+        // The fade is on the component's own property, never on the inherited one itself: an `animate` on an inherited
+        // property of a component's top element makes the interface compiler copy the component into every use
+        // (`MenuItem`'s note in menu.slint).
+        animate fill-now { duration: Theme.anim; easing: ease; }
+        background: root.fill-now;
         HorizontalLayout {
             padding-left: Theme.space-3; padding-right: Theme.space-3; spacing: Theme.space-1;
             alignment: center;
             // optional leading cull glyph (Picks = flag, Rejects = archive) — same vectors as the EXIF/tile
             // cull buttons; replaces the old ✓/✕ text (the ✕ glyph is a tofu box in Inter).
             if root.icon == 1 : VerticalLayout { alignment: center; FlagGlyph {
-                tint: !root.enabled ? Theme.text-mute : root.active ? Theme.text : (Theme.text-dim);
+                tint: !root.enabled ? Theme.icon.with-alpha(0.35) : root.active ? Theme.text : Theme.icon; // CL3
                 width: 13px; height: 13px; } }
             if root.icon == 2 : VerticalLayout { alignment: center; ArchiveGlyph {
-                tint: !root.enabled ? Theme.text-mute : root.active ? Theme.text : (Theme.text-dim);
+                tint: !root.enabled ? Theme.icon.with-alpha(0.35) : root.active ? Theme.text : Theme.icon; // CL3
                 width: 13px; height: 13px; } }
             // v0.8.1: rotate glyph (the "Rotated" filter chip) — reuses the SelTile badge Path.
             if root.icon == 3 : VerticalLayout { alignment: center; RotateGlyph {
-                tint: !root.enabled ? Theme.text-mute : root.active ? Theme.text : (Theme.text-dim);
+                tint: !root.enabled ? Theme.icon.with-alpha(0.35) : root.active ? Theme.text : Theme.icon; // CL3
                 width: 13px; height: 13px; } }
             Text { text: root.label;
-                   color: (!root.enabled || root.dimmed) ? Theme.text-mute
+                   color: (!root.enabled || root.dimmed) ? Theme.text-dim.with-alpha(0.35) // CL3 (14 November 2026, "35 % everywhere"): switched off = 35 % of the usual ink (was the third grey)
                         : root.active ? Theme.text
                         : (Theme.text-dim);
                    // SemiBold when active (opaque active = solid accent fill → user rule: text on blue/purple = 600)
@@ -184,7 +247,7 @@ import { CopyPrefRow } from "structs.slint";
     // CATEGORY BUTTON. An OptionChip SIBLING (same 28px height, same radius-ctrl, same hairline
     // geometry, same font weights) wearing the SELECTION's chrome instead of the accent one: the
     // white rim + glow that every selected tile wears, its live count already composed into the
-    // label Rust-side ("Selected · 12" -- Slint has no int+string concat), and the CLEAR (×)
+    // label Rust-side ("Selected: 12" -- Slint has no int+string concat), and the CLEAR (×)
     // NESTED INSIDE it, which is the ★ Rated nested-pill precedent (the 0-5 digits nested inside the
     // Rated pill, v0.3.20) the owner named as the reference.
     //
@@ -212,7 +275,10 @@ import { CopyPrefRow } from "structs.slint";
         height: Theme.ctrl-h-sm;
         horizontal-stretch: 0;
         border-radius: Theme.radius-ctrl;
-        background: root.active ? Theme.accent : (root.hot ? Theme.well-hover : Theme.well);
+        // A7 batch 2, the sweep (16 November 2026): on the Review panel's glass (the host passes `BigGlass.sel`) dark
+        // glass 55 and the one hover on glass over it; the selection's white rim and glow and the active accent stay.
+        in property <bool> glass: false;
+        background: root.active ? Theme.accent : (root.hot ? (root.glass ? Theme.dark-glass-hover : Theme.well-hover) : (root.glass ? Theme.dark-glass : Theme.well));
         border-width: root.hot ? Theme.border-select-hi-w : Theme.border-select-w;
         border-color: Theme.border-select;
         drop-shadow-color: root.hot ? Theme.glow-select-hi : Theme.glow-select;
@@ -258,12 +324,12 @@ import { CopyPrefRow } from "structs.slint";
                 // reversal of the ruling that the chip stays lit while the pointer is anywhere on it.
                 selchipx := Rectangle {
                     width: 22px; height: 22px; border-radius: Theme.radius-sm;
-                    background: xta.has-hover ? (root.active ? Theme.hover : Theme.hover-flat) : transparent;
+                    background: xta.has-hover ? ((root.active || root.glass) ? Theme.hover : Theme.hover-flat) : transparent; // A7 sweep: the one hover on glass
                     border-width: xta.has-hover ? 1px : 0px;
-                    border-color: Theme.border-strong;
+                    border-color: root.glass ? Theme.dark-glass-rim : Theme.border-strong;
                     animate background { duration: Theme.anim; easing: ease; }
                     CloseGlyph {
-                        tint: xta.has-hover ? Theme.text : Theme.text-dim;
+                        tint: xta.has-hover ? Theme.icon-hot : Theme.icon;
                         width: 9px; height: 9px;
                         x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
                     }
@@ -279,17 +345,23 @@ import { CopyPrefRow } from "structs.slint";
         in property <string> label;
         in property <bool> on;
         in property <bool> active: false;
+        // A7 batch 2 (K2b, item 4): each row of the copy list is a block (`blk`; see `SettingsGroup`): on its panel's
+        // glass no fill of its own (the dragged row keeps its accent tint) and no lift shadow, its checkbox dark glass 55.
+        // A row hidden while it is dragged pushes no rectangle.
+        in property <int> blk: -1;
+        out property <bool> on-glass: BigGlass.on(root.blk);
+        BlockSlot { slot: root.blk; shown: root.visible; width: 100%; height: 100%; } // its rectangle into its slot (structs.slint)
         callback toggled;
         border-radius: Theme.radius-ctrl;
-        background: root.active ? Theme.accent-soft : Theme.block;
+        background: root.active ? Theme.accent-soft : (root.on-glass ? transparent : Theme.block);
         // flat design: no outline on the lifted (dragged) row either — the shadow is the lift cue
         border-width: 0px;
-        border-color: root.active ? Theme.accent : Theme.border;
+        border-color: root.active ? Theme.accent : Theme.no-line;
         // v0.8.185 (W2): the dragged row's lift IS the app's resting-elevation class (it always was
         // — D17 named it as the precedent), so its two live values come off the shared tokens; the
         // ternary shape and the 0px rest arm are unchanged.
         drop-shadow-blur: root.active ? Theme.shadow-blur : 0px;
-        drop-shadow-color: Theme.shadow-control;
+        drop-shadow-color: root.on-glass ? transparent : Theme.shadow-control;
         drop-shadow-offset-y: root.active ? Theme.shadow-dy : 0px;
         animate background, border-color { duration: Theme.anim; easing: ease; }
         HorizontalLayout {
@@ -300,9 +372,9 @@ import { CopyPrefRow } from "structs.slint";
                 Rectangle {
                     width: 22px; height: 22px; border-radius: Theme.radius-sm;
                     // dark well so the unticked box stays visible on the block row (audit fix)
-                    background: root.on ? Theme.accent : (Theme.well);
+                    background: root.on ? Theme.accent : (root.on-glass ? Theme.dark-glass : Theme.well);
                     border-width: 1px;
-                    border-color: root.on ? Theme.accent : (cbta.has-hover ? Theme.border-strong : Theme.border);
+                    border-color: root.on ? Theme.accent : (root.on-glass ? Theme.dark-glass-rim : (cbta.has-hover ? Theme.border-strong : Theme.no-line));
                     animate background, border-color { duration: Theme.anim; easing: ease; }
                     if root.on : Path {
                         width: 14px; height: 14px;
@@ -327,8 +399,7 @@ import { CopyPrefRow } from "structs.slint";
             // subpixel phases (.0 / .375 / .75), and each bar 2.25 device px tall. Bar 1 got a hard
             // top edge and faded downward, bar 3 was its mirror, and BAR 2 HAD NO HARD EDGE AT ALL:
             // it spread 2.25 px of ink across three device rows with no fully-covered boundary, so
-            // it read as a lighter, blurrier line between two darker ones. This is FilmFrameBlock's
-            // middle-square symptom (v0.8.138 X4) on a different control, and it is INVARIANT — the
+            // it read as a lighter, blurrier line between two darker ones. That symptom is INVARIANT — the
             // three phases are fixed relative to each other wherever the row lands on screen.
             //
             // Re-pitched to the all-even geometry its sibling glyphs use: bars at y 2 / 6 / 10,
@@ -339,11 +410,12 @@ import { CopyPrefRow } from "structs.slint";
             // edge on a sub-pixel bar costs.
             VerticalLayout {
                 alignment: center;
+                // CL11 B (the owner, 15 November 2026): the grip takes the icon grey (it is an icon on the solid card).
                 Rectangle {
                     width: 20px; height: 14px;
-                    Rectangle { y: 2px;  x: 2px; width: parent.width - 4px; height: 2px; background: Theme.text-mute; }
-                    Rectangle { y: 6px;  x: 2px; width: parent.width - 4px; height: 2px; background: Theme.text-mute; }
-                    Rectangle { y: 10px; x: 2px; width: parent.width - 4px; height: 2px; background: Theme.text-mute; }
+                    Rectangle { y: 2px;  x: 2px; width: parent.width - 4px; height: 2px; background: Theme.icon; }
+                    Rectangle { y: 6px;  x: 2px; width: parent.width - 4px; height: 2px; background: Theme.icon; }
+                    Rectangle { y: 10px; x: 2px; width: parent.width - 4px; height: 2px; background: Theme.icon; }
                 }
             }
         }
@@ -355,6 +427,9 @@ import { CopyPrefRow } from "structs.slint";
     // callbacks mutate the backing VecModel (the source of truth persisted by build_settings).
     export component CopyRankList inherits Rectangle {
         in property <[CopyPrefRow]> model;
+        // A7 batch 2 (K2b): its rows' first block slot (rows blk-base + i, the dragged row blk-base + 7; -1: none).
+        in property <int> blk-base: -1;
+        changed drag-idx => { if (root.drag-idx < 0 && root.blk-base >= 0) { BigGlass.push(root.blk-base + 7, { x: 0px, y: 0px, w: 0px, h: 0px }); } }
         callback toggled(int);     // toggle enabled for the pref with this mode
         callback moved(int, int);  // reorder: from index → to index
         property <length> rowh: 44px;    // slot height (row + gap)
@@ -408,6 +483,7 @@ import { CopyPrefRow } from "structs.slint";
         for pr[i] in root.model : RankRow {
             width: 100%; height: root.rowh - root.rowgap;
             visible: i != root.drag-idx;
+            blk: root.blk-base >= 0 && i < 7 ? root.blk-base + i : -1;
             label: pr.label; on: pr.enabled;
             y: (root.drag-idx < 0)
                 ? i * root.rowh
@@ -420,6 +496,7 @@ import { CopyPrefRow } from "structs.slint";
         // floating dragged row — follows the pointer, drawn last so it sits above its neighbours
         if root.drag-idx >= 0 : RankRow {
             width: 100%; height: root.rowh - root.rowgap;
+            blk: root.blk-base >= 0 ? root.blk-base + 7 : -1;
             active: true;
             label: root.model[root.di].label; on: root.model[root.di].enabled;
             y: root.drag-idx * root.rowh + root.drag-dy;

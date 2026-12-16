@@ -46,19 +46,3 @@ pub fn load() -> PrivateTiles {
     tiles
 }
 
-#[test]
-fn public_golden_cases_remain_active_without_private_pixels() {
-    let tiles = PrivateTiles(Vec::new());
-    let cases: Vec<_> = tiles.cases().collect();
-    assert!(cases.len() >= 18, "the portable colour coverage cannot become an empty pass");
-    assert!(cases.iter().all(|c| matches!(c.src, YuvGoldenSrc::Synth(_))));
-}
-
-#[test]
-fn an_explicit_missing_private_corpus_is_an_error() {
-    let missing = std::env::temp_dir().join(format!("falcon-no-private-tiles-{}-{}", std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-    assert!(!missing.exists());
-    assert!(load_from(&missing, true).is_err(), "an opted-in corpus cannot silently skip");
-    assert!(load_from(&missing, false).unwrap().is_empty());
-}

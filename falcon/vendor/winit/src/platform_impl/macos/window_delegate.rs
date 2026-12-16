@@ -613,6 +613,13 @@ fn new_window(
 
         if attrs.platform_specific.titlebar_transparent {
             window.setTitlebarAppearsTransparent(true);
+            // Falcon: a transparent title bar is Falcon's main window, whose own bar lies under it
+            // with its own soft edge. AppKit's separator style is "automatic" (macOS 11 and later),
+            // which can draw a thin line under the title bar (in full screen, for one): none.
+            #[cfg(feature = "falcon-macos-hosted-view")]
+            unsafe {
+                window.setTitlebarSeparatorStyle(objc2_app_kit::NSTitlebarSeparatorStyle::None)
+            };
         }
         if attrs.platform_specific.title_hidden {
             window.setTitleVisibility(NSWindowTitleVisibility::NSWindowTitleHidden);

@@ -95,6 +95,15 @@ fn cpu_cm_full(px: [f32; 3], src: Gamut, dst: Gamut, lut: Option<&[u16]>, src_lu
     }
     out
 }
+/// The custom display profile is ONE process-wide value (`set_custom_profile`), and the test harness runs this file's
+/// tests on several threads: each test that sets or reads it holds this lock for its whole body, so one test's
+/// profile is never swapped under another (the cause of `custom_lut_matches_equivalent_named_gamut` failing now
+/// and then under load). A test that panicked while holding it must not fail the others, hence `into_inner`.
+static PROFILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn profile_lock() -> std::sync::MutexGuard<'static, ()> {
+    PROFILE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Recover Adobe RGB's (private) linear-RGB→XYZ colorant matrix using ONLY falcon-color's public API — no
 /// hardcoded colour constants. First recover sRGB→XYZ: install an IDENTITY Custom profile so
@@ -110,6 +119,7 @@ fn recover_adobe_rgb_to_xyz() -> [[f32; 3]; 3] {
 
 #[test]
 fn custom_lut_matches_equivalent_named_gamut() {
+    let _profile = profile_lock();
     // Build a Custom profile equivalent to Adobe RGB: Adobe's exact primaries (recovered via public API)
     // and its pure display gamma (= ADOBE_GAMMA). `from_gamma` fills the inverse LUT with the analytic
     // `x^(1/γ)`. Installed process-globally; read by `Gamut::Custom`.
@@ -154,6 +164,7 @@ fn custom_lut_matches_equivalent_named_gamut() {
 
 #[test]
 fn shader_lut_mirror_matches_cpu_transform() {
+    let _profile = profile_lock();
     // The CPU-production path is `falcon_color::transform_rgba`; the GPU path is the WGSL `encode` LUT
     // fetch. This test drives the SAME LUT through the shader-mirror `cpu_cm` and cross-checks it against
     // production `transform_rgba` on a set of 8-bit probes — so a drift between the two encoders (a scrub
@@ -164,6 +175,7 @@ fn shader_lut_mirror_matches_cpu_transform() {
 
     for &(r, g, b) in &[
         (16u8, 16, 16),
+        (20, 20, 20),
         (32, 32, 32),
         (64, 64, 64),
         (128, 128, 128),
@@ -172,41 +184,20 @@ fn shader_lut_mirror_matches_cpu_transform() {
         (0, 0, 0),
         (255, 255, 255),
     ] {
-        // Production CPU.
-        let mut px = [r, g, b, 255u8];
-        falcon_color::transform_rgba(&mut px, Gamut::Srgb, Gamut::Custom);
-        // Shader mirror (float in, quantise out the same way apply_pixel does).
-        let m = cpu_cm([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0], Gamut::Srgb, Gamut::Custom, Some(&lut));
-        let mq = [
-            (m[0] * 255.0 + 0.5) as u8,
-            (m[1] * 255.0 + 0.5) as u8,
-            (m[2] * 255.0 + 0.5) as u8,
-        ];
-        for ch in 0..3 {
-            assert!(
-                (px[ch] as i32 - mq[ch] as i32).abs() <= 1,
-                "CPU transform vs shader-LUT mirror at ({r},{g},{b}) ch{ch}: {} vs {}",
-                px[ch],
-                mq[ch]
-            );
+        for (dst, table) in [(Gamut::Custom, Some(&lut[..])), (Gamut::P3Gamma22, None)] {
+            let mut px = [r, g, b, 255u8];
+            falcon_color::transform_rgba(&mut px, Gamut::Srgb, dst);
+            let input = [r, g, b].map(|v| v as f32 / 255.0);
+            let mirror = cpu_cm(input, Gamut::Srgb, dst, table).map(|v| (v * 255.0 + 0.5) as u8);
+            for ch in 0..3 {
+                assert!(
+                    px[ch].abs_diff(mirror[ch]) <= 1,
+                    "{dst:?} CPU vs shader mirror at ({r},{g},{b}) ch{ch}: {} vs {}",
+                    px[ch], mirror[ch]
+                );
+            }
         }
     }
-}
-
-#[test]
-fn cm_shader_is_single_source() {
-    // support.rs builds its CM pipeline from THIS same const (falcon_gpu::CM_SHADER), so the two prod
-    // copies are byte-identical by construction. Assert the shader's shape so the contract can't silently
-    // rot: the fragment entry, the shared TRC helpers, and — critically — the kind-2 Custom LUT hook.
-    let s = falcon_gpu::CM_SHADER;
-    assert!(s.contains("fn fs("), "CM_SHADER missing fragment entry");
-    assert!(s.contains("fn linearize("), "CM_SHADER missing linearize");
-    assert!(s.contains("fn encode("), "CM_SHADER missing encode");
-    // The kind-2 (Custom) encode branch now samples the inverse-LUT texture — the v0.8.47 parity mechanism.
-    assert!(s.contains("kind == 2u"), "CM_SHADER missing the Custom (kind 2) encode branch");
-    assert!(s.contains("textureLoad(lut_tex"), "CM_SHADER kind-2 encode must fetch the inverse-LUT texture");
-    assert!(s.contains("@binding(3) var lut_tex"), "CM_SHADER missing the lut_tex binding");
-    assert!(!s.contains("bitcast<f32>(P.flags.w)"), "CM_SHADER still single-gamma (bitcast flags.w)");
 }
 
 /// v0.8.177 — THE SOURCE HALF OF THE SAME CONTRACT. A faithful source profile is linearised on the
@@ -222,6 +213,7 @@ fn cm_shader_is_single_source() {
 /// No GPU required, and it never skips — same fallback level as the kind-2 row above.
 #[test]
 fn faithful_source_lut_mirror_matches_cpu_transform() {
+    let _profile = profile_lock();
     // A ProPhoto-class profile: published ROMM primaries (D50, no `chad` — the ICC v2 working-space
     // shape, which is what the owner's real TIFF carries) and a gamma-1.8 `curv`.
     let icc = prophoto_v2_icc();

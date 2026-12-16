@@ -361,9 +361,28 @@ pub(crate) fn assoc_repair_type_name() -> bool {
     if changed { shell_changed(); } changed
 }
 pub(crate) fn assoc_remove() { Registration::current_user().remove(); shell_changed(); }
+// A bare command can resolve beside Falcon.exe. Ask Windows for its own shell directory.
+fn command_shell() -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    // SAFETY: first query the required capacity including NUL, then supply that many units.
+    let size = unsafe { GetSystemDirectoryW(None) };
+    if size == 0 { return None; }
+    let mut buf = vec![0; size as usize];
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if len == 0 || len >= buf.len() { return None; }
+    let dir = std::ffi::OsString::from_wide(&buf[..len]);
+    Some(Path::new(&dir).join("cmd.exe"))
+}
+
 pub(crate) fn open_default_apps() {
     use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("cmd").args(["/c", "start", "", "ms-settings:defaultapps"])
+    let Some(shell) = command_shell() else {
+        crate::log_event("Default apps: Windows system directory unavailable");
+        return;
+    };
+    let _ = std::process::Command::new(shell).args(["/c", "start", "", "ms-settings:defaultapps"])
         .creation_flags(0x0800_0000).spawn();
 }
 
@@ -371,6 +390,16 @@ pub(crate) fn open_default_apps() {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn command_shell_is_the_system_executable() {
+        let shell = command_shell().unwrap();
+        assert!(shell.is_absolute() && shell.is_file());
+        let system = std::env::var_os("SystemRoot").unwrap();
+        let expected = Path::new(&system).join(r"System32\cmd.exe");
+        assert_eq!(shell.canonicalize().unwrap(), expected.canonicalize().unwrap());
+    }
+
     struct Scratch { path: String, dir: std::path::PathBuf }
     impl Scratch {
         fn exe(&self, other: bool) -> String {

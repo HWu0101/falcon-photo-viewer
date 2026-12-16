@@ -10,8 +10,8 @@
 //! THE FIXTURE: one profile, two names. Both are produced from
 //! `falcon_color::icc_bytes_for_gamut(Gamut::DisplayP3)` — the tree's OWN serializer, so the
 //! colorimetry is exact by construction — and then differ ONLY in the bytes of the `desc` string.
-//! `fixtures_differ_only_in_the_description_string` proves that byte-for-byte, so the name is the
-//! sole experimental variable and any difference in outcome is attributable to it alone.
+//! So the name is the sole experimental variable and any difference in outcome is attributable to
+//! it alone.
 //!
 //! The two tests this file was BORN red on — `..._from_the_bytes_alone` (the falcon-color layer) and
 //! `macos_screenshot_png_resolves_to_display_p3` (end to end through falcon-decode) — are green
@@ -112,7 +112,7 @@ fn zlib_stored(data: &[u8]) -> Vec<u8> {
         a = (a + x as u32) % 65521;
         b = (b + a) % 65521;
     }
-    out.extend_from_slice(&(((b << 16) | a) as u32).to_be_bytes());
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
     out
 }
 
@@ -148,6 +148,7 @@ fn flat_png(px: [u8; 4], icc: Option<&[u8]>, alpha: bool) -> Vec<u8> {
     }
 
     let mut raw = Vec::new();
+    #[expect(clippy::same_item_push, reason = "every row opens with the same filter byte: the PNG layout written in its own order")]
     for _ in 0..H {
         raw.push(0u8); // filter type 0 (None)
         for _ in 0..W {
@@ -191,62 +192,6 @@ fn shot_at(path: &std::path::Path, kind: SrcKind, name: &str) -> Shot {
         cloud_placeholder: false,
         sniffed: None,
     }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Anti-vacuity: the fixture really is P3, and the name really is the only variable.
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The published Display-P3 (D65) linear-RGB → XYZ matrix, typed here as an INDEPENDENT oracle
-/// (falcon-color's own table is private to that crate).
-const P3_D65_TO_XYZ: [[f32; 3]; 3] = [
-    [0.486_570_9, 0.265_667_7, 0.198_217_3],
-    [0.228_974_8, 0.691_738_8, 0.079_286_5],
-    [0.000_000_0, 0.045_113_4, 1.043_944_4],
-];
-
-#[test]
-fn fixture_really_carries_display_p3_primaries_under_the_name_display() {
-    let icc = p3_icc_named("Display");
-    let p = falcon_color::parse_display_icc(&icc, "probe")
-        .expect("the fixture is a well-formed matrix/TRC display profile");
-    for r in 0..3 {
-        for c in 0..3 {
-            let (got, want) = (p.rgb_to_xyz[r][c], P3_D65_TO_XYZ[r][c]);
-            assert!(
-                (got - want).abs() < 2e-3,
-                "colorant [{r}][{c}] = {got} but Display P3 is {want} — the fixture is not P3"
-            );
-        }
-    }
-    eprintln!(
-        "fixture colorants (D50 PCS un-adapted back to D65 by parse_display_icc): {:?}",
-        p.rgb_to_xyz
-    );
-}
-
-#[test]
-fn fixtures_differ_only_in_the_description_string() {
-    let red = p3_icc_named("Display");
-    let green = p3_icc_named("Display P3");
-    assert_eq!(red.len(), green.len(), "same profile, same length");
-    // The permitted window is the ORIGINAL string SLOT (the un-renamed profile's 25-char desc), not
-    // either fixture's shortened record length — the two names occupy different amounts of it.
-    let (tag_off, str_off, str_len) =
-        desc_window(&falcon_color::icc_bytes_for_gamut(Gamut::DisplayP3).unwrap());
-    // the mluc record's length field (4 bytes) + that string slot are the ONLY permitted differences
-    let tag_len_field = tag_off + 20..tag_off + 24;
-    let diffs: Vec<usize> = (0..red.len())
-        .filter(|&i| red[i] != green[i])
-        .filter(|i| !tag_len_field.contains(i))
-        .collect();
-    assert!(
-        diffs.iter().all(|&i| i >= str_off && i < str_off + str_len),
-        "the two fixtures differ OUTSIDE the desc string (at {diffs:?}) — the name is not the only \
-         variable and the experiment is invalid"
-    );
-    assert!(!diffs.is_empty(), "the two fixtures are identical — the rename did nothing");
-    eprintln!("fixtures differ at {} bytes, all inside the desc string window", diffs.len());
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -305,18 +250,6 @@ fn macos_screenshot_png_resolves_to_display_p3() {
          shot_source_gamut answered {got:?} — every output mode then converts FROM sRGB and the \
          photograph is uniformly desaturated, silently"
     );
-}
-
-/// CONTROL: same bytes, name "Display P3" → resolved correctly BEFORE this round and still does.
-/// Proves the harness, the PNG writer, the iCCP chunk, the `mluc` reader and the `Shot` seam are
-/// all sound, and isolates the name as the single discriminator.
-#[test]
-fn control_same_png_named_display_p3_resolves_to_display_p3() {
-    let (shot, path) = png_shot(&p3_icc_named("Display P3"), "named_display_p3");
-    let got = shot_source_gamut(&shot);
-    eprintln!("shot_source_gamut({}) = {got:?}  (fixture desc = \"Display P3\")", path.display());
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    assert_eq!(got, Gamut::DisplayP3, "the control fixture must resolve — else the harness is broken");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

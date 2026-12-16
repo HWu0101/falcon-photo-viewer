@@ -43,6 +43,14 @@
     "one": "⟦ · {n} already there (the original has changed since)⟧",
     "other": "⟦ · {n} already there (the original has changed since)⟧"
   },
+  " · {n} can only be restored from the {bin} by hand": {
+    "one": "⟦ · {n} can only be restored from the {bin} by hand⟧",
+    "other": "⟦ · {n} can only be restored from the {bin} by hand⟧"
+  },
+  " · {n} could not come back (see log)": {
+    "one": "⟦ · {n} could not come back (see log)⟧",
+    "other": "⟦ · {n} could not come back (see log)⟧"
+  },
   " · {n} developed from RAW": {
     "one": "⟦ · {n} developed from RAW⟧",
     "other": "⟦ · {n} developed from RAW⟧"
@@ -54,6 +62,10 @@
   " · {n} failed": {
     "one": "⟦ · {n} failed⟧",
     "other": "⟦ · {n} failed⟧"
+  },
+  " · {n} file in a format this Mac can't open": {
+    "one": "⟦ · {n} file in a format this Mac can't open⟧",
+    "other": "⟦ · {n} files in formats this Mac can't open⟧"
   },
   " · {n} file in a format this PC can't open": {
     "one": "⟦ · {n} file in a format this PC can't open⟧",
@@ -75,9 +87,21 @@
     "one": "⟦ · {n} had no image⟧",
     "other": "⟦ · {n} had no image⟧"
   },
+  " · {n} left where it was (see log)": {
+    "one": "⟦ · {n} left where it was (see log)⟧",
+    "other": "⟦ · {n} left where they were (see log)⟧"
+  },
   " · {n} need attention (see log)": {
     "one": "⟦ · {n} need attention (see log)⟧",
     "other": "⟦ · {n} need attention (see log)⟧"
+  },
+  " · {n} not reached (stopped)": {
+    "one": "⟦ · {n} not reached (stopped)⟧",
+    "other": "⟦ · {n} not reached (stopped)⟧"
+  },
+  " · {n} only in the cloud, not downloaded": {
+    "one": "⟦ · {n} only in the cloud, not downloaded⟧",
+    "other": "⟦ · {n} only in the cloud, not downloaded⟧"
   },
   " · {n} skipped": {
     "one": "⟦ · {n} skipped⟧",
@@ -91,6 +115,10 @@
     "one": "⟦ · {n} unsupported skipped⟧",
     "other": "⟦ · {n} unsupported skipped⟧"
   },
+  " · {n} {format} file this Mac can't open": {
+    "one": "⟦ · {n} {format} file this Mac can't open⟧",
+    "other": "⟦ · {n} {format} files this Mac can't open⟧"
+  },
   " · {n} {format} file this PC can't open": {
     "one": "⟦ · {n} {format} file this PC can't open⟧",
     "other": "⟦ · {n} {format} files this PC can't open⟧"
@@ -99,20 +127,70 @@
     "one": "⟦ · {n} {format} file this PC can't open — a Mac or phone can⟧",
     "other": "⟦ · {n} {format} files this PC can't open — a Mac or phone can⟧"
   },
+  "(not connected)": "⟦(not connected)⟧",
   "(simulated)": "⟦(simulated)⟧",
+  "(this folder)": "⟦(this folder)⟧",
+  "(this screen)": "⟦(this screen)⟧",
+  "+{n} folder": {
+    "one": "⟦+{n} folder⟧",
+    "other": "⟦+{n} folders⟧"
+  },
+  ", the export folder of {folder} could not be made: {error}": "⟦, the export folder of {folder} could not be made: {error}⟧",
+  ", the export folders of {n} folder could not be made: {error}": {
+    "one": "⟦, the export folders of {n} folder could not be made: {error}⟧",
+    "other": "⟦, the export folders of {n} folders could not be made: {error}⟧"
+  },
+  ", {n} RAW-only skipped": {
+    "one": "⟦, {n} RAW-only skipped⟧",
+    "other": "⟦, {n} RAW-only skipped⟧"
+  },
+  ", {n} already there": {
+    "one": "⟦, {n} already there⟧",
+    "other": "⟦, {n} already there⟧"
+  },
+  ", {n} failed": {
+    "one": "⟦, {n} failed⟧",
+    "other": "⟦, {n} failed⟧"
+  },
+  ", {n} only in the cloud, not downloaded": {
+    "one": "⟦, {n} only in the cloud, not downloaded⟧",
+    "other": "⟦, {n} only in the cloud, not downloaded⟧"
+  },
+  ", {n} skipped (your choice)": {
+    "one": "⟦, {n} skipped (your choice)⟧",
+    "other": "⟦, {n} skipped (your choice)⟧"
+  },
   "./Rejected is already empty.": "⟦./Rejected is already empty.⟧",
-  "1 · THE KEYS": "⟦1 · THE KEYS⟧",
+  "1 folder": {
+    "one": "⟦1 folder⟧",
+    "other": "⟦{n} folders⟧"
+  },
+  "1 photo": {
+    "one": "⟦1 photo⟧",
+    "other": "⟦{n} photos⟧"
+  },
+  "1 photo · 1 folder": {
+    "one": "⟦1 photo · 1 folder⟧",
+    "other": "⟦{n} photos · 1 folder⟧"
+  },
+  "1 photo · {m} folders": {
+    "one": "⟦1 photo · {m} folders⟧",
+    "other": "⟦{n} photos · {m} folders⟧"
+  },
+  "1. THE KEYS": "⟦1. THE KEYS⟧",
   "10 s": "⟦10 s⟧",
   "1:1 needs this photo's true size — this RAW has no finished file to measure, so only its embedded preview is on screen.": "⟦1:1 needs this photo's true size — this RAW has no finished file to measure, so only its embedded preview is on screen.⟧",
   "1:1 needs this photo's true size, which isn't known yet.": "⟦1:1 needs this photo's true size, which isn't known yet.⟧",
-  "2 · THE FEEL": "⟦2 · THE FEEL⟧",
+  "2. THE FEEL": "⟦2. THE FEEL⟧",
   "20 s": "⟦20 s⟧",
-  "3 · THE COLOUR": "⟦3 · THE COLOUR⟧",
+  "3. THE COLOUR": "⟦3. THE COLOUR⟧",
   "30 s": "⟦30 s⟧",
   "300 s": "⟦300 s⟧",
   "5 s": "⟦5 s⟧",
   "60 s": "⟦60 s⟧",
+  "A Picks folder in each folder": "⟦A Picks folder in each folder⟧",
   "A frame upload crashed and was skipped — the photo reloads automatically.": "⟦A frame upload crashed and was skipped — the photo reloads automatically.⟧",
+  "A launch default for folders you have not arranged; a folder you have already read in Simple or Full keeps its own. In the Simple view the pill in the photo's bottom-right corner stands in for the panel. The pill's three dots and the panel's header buttons change the view you are in now — only this row changes the default.": "⟦A launch default for folders you have not arranged; a folder you have already read in Simple or Full keeps its own. In the Simple view the pill in the photo's bottom-right corner stands in for the panel. The pill's three dots and the panel's header buttons change the view you are in now — only this row changes the default.⟧",
   "A launch default for folders you have not arranged; a folder you have already read in Simple or Full keeps its own. The panel's own header buttons change the view you are in now — only this row changes the default.": "⟦A launch default for folders you have not arranged; a folder you have already read in Simple or Full keeps its own. The panel's own header buttons change the view you are in now — only this row changes the default.⟧",
   "A preset name can't contain {characters} -- it becomes part of the filename": "⟦A preset name can't contain {characters} -- it becomes part of the filename⟧",
   "A preset name can't end in a dot -- it isn't allowed in portable file names": "⟦A preset name can't end in a dot -- it isn't allowed in portable file names⟧",
@@ -121,10 +199,12 @@
   "Add to Open With": "⟦Add to Open With⟧",
   "Adds Falcon to Windows' “Open with” menu for these formats. Windows doesn't let apps set themselves as default — after adding, pick Falcon once in the “Open with” dialog.": "⟦Adds Falcon to Windows' “Open with” menu for these formats. Windows doesn't let apps set themselves as default — after adding, pick Falcon once in the “Open with” dialog.⟧",
   "Advanced": "⟦Advanced⟧",
-  "Advanced · {0} changed": "⟦Advanced · {0} changed⟧",
+  "Advanced ({0} changed)": "⟦Advanced ({0} changed)⟧",
   "After a short rest": "⟦After a short rest⟧",
   "After that, each panel's own controls move it on its own.": "⟦After that, each panel's own controls move it on its own.⟧",
+  "After that, the pill's three dots open the info panel, and the panel's own buttons shrink it back to the pill.": "⟦After that, the pill's three dots open the info panel, and the panel's own buttons shrink it back to the pill.⟧",
   "Ahead": "⟦Ahead⟧",
+  "All copies go into one Picks folder in {folder}. The originals stay.": "⟦All copies go into one Picks folder in {folder}. The originals stay.⟧",
   "All files": "⟦All files⟧",
   "All photos": "⟦All photos⟧",
   "All shortcuts + change keys → Settings": "⟦All shortcuts + change keys → Settings⟧",
@@ -133,9 +213,16 @@
     "one": "⟦All {n} photo are already {target}★⟧",
     "other": "⟦All {n} photos are already {target}★⟧"
   },
+  "Already in library view": "⟦Already in library view⟧",
+  "Already in photo view": "⟦Already in photo view⟧",
   "Also while Windows' Battery saver is on.": "⟦Also while Windows' Battery saver is on.⟧",
   "Altitude": "⟦Altitude⟧",
   "Always sharp": "⟦Always sharp⟧",
+  "An export folder in each folder": "⟦An export folder in each folder⟧",
+  "Animated GIF, {n} frames": {
+    "one": "⟦Animated GIF, {n} frames⟧",
+    "other": "⟦Animated GIF, {n} frames⟧"
+  },
   "Aperture": "⟦Aperture⟧",
   "Appears": "⟦Appears⟧",
   "Append the preset name to filenames": "⟦Append the preset name to filenames⟧",
@@ -161,6 +248,7 @@
   "Auto-orient (EXIF)": "⟦Auto-orient (EXIF)⟧",
   "BASIC SHORTCUTS": "⟦BASIC SHORTCUTS⟧",
   "Back on mains — {mode}": "⟦Back on mains — {mode}⟧",
+  "Back to {0}": "⟦Back to {0}⟧",
   "Balanced": "⟦Balanced⟧",
   "Battery saver is off — {mode}": "⟦Battery saver is off — {mode}⟧",
   "Battery saver is on — {mode}": "⟦Battery saver is on — {mode}⟧",
@@ -173,27 +261,34 @@
   "Both floating panels start parked as small buttons in the photo's bottom corners — a magnifier bottom-left for image/RAW & zoom, an \"i\" bottom-right for shot info & EXIF. Click either to open that panel.": "⟦Both floating panels start parked as small buttons in the photo's bottom corners — a magnifier bottom-left for image/RAW & zoom, an \"i\" bottom-right for shot info & EXIF. Click either to open that panel.⟧",
   "Both halves are pinned — the wheel zooms": "⟦Both halves are pinned — the wheel zooms⟧",
   "Both halves are pinned — unpin one to move it.": "⟦Both halves are pinned — unpin one to move it.⟧",
+  "Both start open — the image/RAW & zoom pill in the photo's bottom-left corner, and the info panel in the bottom-right (in the Simple view, its pill).": "⟦Both start open — the image/RAW & zoom pill in the photo's bottom-left corner, and the info panel in the bottom-right (in the Simple view, its pill).⟧",
   "Brought back {photos}": "⟦Brought back {photos}⟧",
   "Browse": "⟦Browse⟧",
-  "Browse at maximum speed · Faster preview {res} px": "⟦Browse at maximum speed · Faster preview {res} px⟧",
-  "Browse at maximum speed · Sharper preview {res} px": "⟦Browse at maximum speed · Sharper preview {res} px⟧",
-  "Browse at {fps} photos/s · Faster preview {res} px": "⟦Browse at {fps} photos/s · Faster preview {res} px⟧",
-  "Browse at {fps} photos/s · Sharper preview {res} px": "⟦Browse at {fps} photos/s · Sharper preview {res} px⟧",
+  "Browse at maximum speed, faster preview {res} px": "⟦Browse at maximum speed, faster preview {res} px⟧",
+  "Browse at maximum speed, sharper preview {res} px": "⟦Browse at maximum speed, sharper preview {res} px⟧",
+  "Browse at {fps} photos/s, faster preview {res} px": "⟦Browse at {fps} photos/s, faster preview {res} px⟧",
+  "Browse at {fps} photos/s, sharper preview {res} px": "⟦Browse at {fps} photos/s, sharper preview {res} px⟧",
+  "Browse by": "⟦Browse by⟧",
   "Browse speed": "⟦Browse speed⟧",
   "Browse-priority detail scheduling": "⟦Browse-priority detail scheduling⟧",
+  "Browses on the small preview your camera stored in each JPEG. Faster, but softer in a large window. The photo sharpens when you stop.": "⟦Browses on the small preview your camera stored in each JPEG. Faster, but softer in a large window. The photo sharpens when you stop.⟧",
   "Browsing speed": "⟦Browsing speed⟧",
   "Browsing waits until the next photo has something to show — a thumbnail or a preview — instead of landing on an empty frame. Applies to the wheel and the arrow keys, in single view and in compare.": "⟦Browsing waits until the next photo has something to show — a thumbnail or a preview — instead of landing on an empty frame. Applies to the wheel and the arrow keys, in single view and in compare.⟧",
   "Busy with another file operation — delete cancelled": "⟦Busy with another file operation — delete cancelled⟧",
   "Busy with another file operation — try again in a moment": "⟦Busy with another file operation — try again in a moment⟧",
   "Busy with another file operation — undo cancelled": "⟦Busy with another file operation — undo cancelled⟧",
+  "By folder": "⟦By folder⟧",
   "CHOOSE A PRESET": "⟦CHOOSE A PRESET⟧",
   "COLOUR": "⟦COLOUR⟧",
   "CONTROLS": "⟦CONTROLS⟧",
   "COPY SHORTCUT": "⟦COPY SHORTCUT⟧",
-  "Cache · behind {behind_cached}/{behind_avail} · ahead {ahead_cached}/{ahead_avail}": "⟦Cache · behind {behind_cached}/{behind_avail} · ahead {ahead_cached}/{ahead_avail}⟧",
+  "COPY TO": "⟦COPY TO⟧",
+  "Cache: above {above_cached}/{above_avail}, below {below_cached}/{below_avail}": "⟦Cache: above {above_cached}/{above_avail}, below {below_cached}/{below_avail}⟧",
+  "Cache: behind {behind_cached}/{behind_avail}, ahead {ahead_cached}/{ahead_avail}": "⟦Cache: behind {behind_cached}/{behind_avail}, ahead {ahead_cached}/{ahead_avail}⟧",
   "Camera": "⟦Camera⟧",
   "Camera preview": "⟦Camera preview⟧",
   "Cancel": "⟦Cancel⟧",
+  "Cancel (Esc)": "⟦Cancel (Esc)⟧",
   "Center": "⟦Center⟧",
   "Check for updates": "⟦Check for updates⟧",
   "Check them in the Review panel and Apply to write them into your photos — or close without applying.": "⟦Check them in the Review panel and Apply to write them into your photos — or close without applying.⟧",
@@ -203,6 +298,7 @@
   "Choose a monitor / display colour profile": "⟦Choose a monitor / display colour profile⟧",
   "Choose a watermark PNG (transparent)": "⟦Choose a watermark PNG (transparent)⟧",
   "Choose how hard Falcon works. You can change it any time in Settings → Performance.": "⟦Choose how hard Falcon works. You can change it any time in Settings → Performance.⟧",
+  "Choosing one of these applies it right away and saves it as your default.": "⟦Choosing one of these applies it right away and saves it as your default.⟧",
   "Choosing one of these applies it to both panels right away and saves it as your default.": "⟦Choosing one of these applies it to both panels right away and saves it as your default.⟧",
   "Clear": "⟦Clear⟧",
   "Clear Rating": "⟦Clear Rating⟧",
@@ -265,20 +361,44 @@
   "Compare — send to B (right)": "⟦Compare — send to B (right)⟧",
   "Compare: pin active half": "⟦Compare: pin active half⟧",
   "Compare: swap active half": "⟦Compare: swap active half⟧",
-  "Compare: swap · pin": "⟦Compare: swap · pin⟧",
+  "Compare: swap, pin": "⟦Compare: swap, pin⟧",
   "Continuous browsing speed": "⟦Continuous browsing speed⟧",
   "Converting {source} → {output} for display (your chosen output gamut). Make sure it matches your monitor's mode.": "⟦Converting {source} → {output} for display (your chosen output gamut). Make sure it matches your monitor's mode.⟧",
   "Copied {n} RAW(s) → ./Picks": {
     "one": "⟦Copied {n} RAW(s) → ./Picks⟧",
     "other": "⟦Copied {n} RAW(s) → ./Picks⟧"
   },
+  "Copied {n} RAW(s) → a Picks folder in each of {folders} folders": {
+    "one": "⟦Copied {n} RAW(s) → a Picks folder in each of {folders} folders⟧",
+    "other": "⟦Copied {n} RAW(s) → a Picks folder in each of {folders} folders⟧"
+  },
+  "Copied {n} RAW(s) → one Picks folder in {folder}": {
+    "one": "⟦Copied {n} RAW(s) → one Picks folder in {folder}⟧",
+    "other": "⟦Copied {n} RAW(s) → one Picks folder in {folder}⟧"
+  },
   "Copied {n} file(s) → ./Picks": {
     "one": "⟦Copied {n} file(s) → ./Picks⟧",
     "other": "⟦Copied {n} file(s) → ./Picks⟧"
   },
+  "Copied {n} file(s) → a Picks folder in each of {folders} folders": {
+    "one": "⟦Copied {n} file(s) → a Picks folder in each of {folders} folders⟧",
+    "other": "⟦Copied {n} file(s) → a Picks folder in each of {folders} folders⟧"
+  },
+  "Copied {n} file(s) → one Picks folder in {folder}": {
+    "one": "⟦Copied {n} file(s) → one Picks folder in {folder}⟧",
+    "other": "⟦Copied {n} file(s) → one Picks folder in {folder}⟧"
+  },
   "Copied {n} image(s) → ./Picks": {
     "one": "⟦Copied {n} image(s) → ./Picks⟧",
     "other": "⟦Copied {n} image(s) → ./Picks⟧"
+  },
+  "Copied {n} image(s) → a Picks folder in each of {folders} folders": {
+    "one": "⟦Copied {n} image(s) → a Picks folder in each of {folders} folders⟧",
+    "other": "⟦Copied {n} image(s) → a Picks folder in each of {folders} folders⟧"
+  },
+  "Copied {n} image(s) → one Picks folder in {folder}": {
+    "one": "⟦Copied {n} image(s) → one Picks folder in {folder}⟧",
+    "other": "⟦Copied {n} image(s) → one Picks folder in {folder}⟧"
   },
   "Copy": "⟦Copy⟧",
   "Copy RAW": "⟦Copy RAW⟧",
@@ -352,7 +472,28 @@
     "other": "⟦Copy {n} selected photos to the Picks subfolder — the RAW + image of each. Existing files are skipped.⟧"
   },
   "Copying picks…": "⟦Copying picks…⟧",
+  "Copying {n} displayed photo": {
+    "one": "⟦Copying {n} displayed photo⟧",
+    "other": "⟦Copying {n} displayed photos⟧"
+  },
+  "Copying {n} pick": {
+    "one": "⟦Copying {n} pick⟧",
+    "other": "⟦Copying {n} picks⟧"
+  },
+  "Copying {n} rated photo": {
+    "one": "⟦Copying {n} rated photo⟧",
+    "other": "⟦Copying {n} rated photos⟧"
+  },
+  "Copying {n} reject": {
+    "one": "⟦Copying {n} reject⟧",
+    "other": "⟦Copying {n} rejects⟧"
+  },
+  "Copying {n} selected photo": {
+    "one": "⟦Copying {n} selected photo⟧",
+    "other": "⟦Copying {n} selected photos⟧"
+  },
   "Corner controls stay visible": "⟦Corner controls stay visible⟧",
+  "Couldn't change the Windows setting for Falcon.": "⟦Couldn't change the Windows setting for Falcon.⟧",
   "Couldn't check this GIF, so it wasn't rotated — an animated GIF can't be turned yet": "⟦Couldn't check this GIF, so it wasn't rotated — an animated GIF can't be turned yet⟧",
   "Couldn't check this GIF, so it wasn't rotated — an animated GIF can't be turned yet — {name}": "⟦Couldn't check this GIF, so it wasn't rotated — an animated GIF can't be turned yet — {name}⟧",
   "Couldn't copy the filename": "⟦Couldn't copy the filename⟧",
@@ -394,7 +535,7 @@
   "Date created": "⟦Date created⟧",
   "Date modified": "⟦Date modified⟧",
   "Date taken": "⟦Date taken⟧",
-  "Decode pool: 18 workers (restart)": "⟦Decode pool: 18 workers (restart)⟧",
+  "Decode pool: cores − 2 workers (restart)": "⟦Decode pool: cores − 2 workers (restart)⟧",
   "Default (system UI)": "⟦Default (system UI)⟧",
   "Default: system default": "⟦Default: system default⟧",
   "Default: {app}": "⟦Default: {app}⟧",
@@ -444,6 +585,10 @@
     "one": "⟦Deleted {n} file from ./Rejected for good.⟧",
     "other": "⟦Deleted {n} files from ./Rejected for good.⟧"
   },
+  "Deleted {n} file(s) for good": {
+    "one": "⟦Deleted {n} file(s) for good⟧",
+    "other": "⟦Deleted {n} file(s) for good⟧"
+  },
   "Deleted {n} from {provider}.": {
     "one": "⟦Deleted {n} from {provider}.⟧",
     "other": "⟦Deleted {n} from {provider}.⟧"
@@ -488,7 +633,25 @@
   "Distinct RAW-format icons": "⟦Distinct RAW-format icons⟧",
   "Done": "⟦Done⟧",
   "Download and export": "⟦Download and export⟧",
-  "Drag to position · scroll to resize": "⟦Drag to position · scroll to resize⟧",
+  "Drag to position, scroll to resize": "⟦Drag to position, scroll to resize⟧",
+  "EXPORT TO": "⟦EXPORT TO⟧",
+  "Each folder gets its own Picks folder with copies of its displayed photos (just the RAW of each). The originals stay. Shots with no RAW are skipped.": "⟦Each folder gets its own Picks folder with copies of its displayed photos (just the RAW of each). The originals stay. Shots with no RAW are skipped.⟧",
+  "Each folder gets its own Picks folder with copies of its displayed photos (just the image of each). The originals stay. Shots with no image file are skipped.": "⟦Each folder gets its own Picks folder with copies of its displayed photos (just the image of each). The originals stay. Shots with no image file are skipped.⟧",
+  "Each folder gets its own Picks folder with copies of its displayed photos (the RAW + image of each). The originals stay.": "⟦Each folder gets its own Picks folder with copies of its displayed photos (the RAW + image of each). The originals stay.⟧",
+  "Each folder gets its own Picks folder with copies of its picks (just the RAW of each). The originals stay. Shots with no RAW are skipped.": "⟦Each folder gets its own Picks folder with copies of its picks (just the RAW of each). The originals stay. Shots with no RAW are skipped.⟧",
+  "Each folder gets its own Picks folder with copies of its picks (just the image of each). The originals stay. Shots with no image file are skipped.": "⟦Each folder gets its own Picks folder with copies of its picks (just the image of each). The originals stay. Shots with no image file are skipped.⟧",
+  "Each folder gets its own Picks folder with copies of its picks (the RAW + image of each). The originals stay.": "⟦Each folder gets its own Picks folder with copies of its picks (the RAW + image of each). The originals stay.⟧",
+  "Each folder gets its own Picks folder with copies of its rated photos (just the RAW of each). The originals stay. Shots with no RAW are skipped.": "⟦Each folder gets its own Picks folder with copies of its rated photos (just the RAW of each). The originals stay. Shots with no RAW are skipped.⟧",
+  "Each folder gets its own Picks folder with copies of its rated photos (just the image of each). The originals stay. Shots with no image file are skipped.": "⟦Each folder gets its own Picks folder with copies of its rated photos (just the image of each). The originals stay. Shots with no image file are skipped.⟧",
+  "Each folder gets its own Picks folder with copies of its rated photos (the RAW + image of each). The originals stay.": "⟦Each folder gets its own Picks folder with copies of its rated photos (the RAW + image of each). The originals stay.⟧",
+  "Each folder gets its own Picks folder with copies of its rejects (just the RAW of each). The originals stay. Shots with no RAW are skipped.": "⟦Each folder gets its own Picks folder with copies of its rejects (just the RAW of each). The originals stay. Shots with no RAW are skipped.⟧",
+  "Each folder gets its own Picks folder with copies of its rejects (just the image of each). The originals stay. Shots with no image file are skipped.": "⟦Each folder gets its own Picks folder with copies of its rejects (just the image of each). The originals stay. Shots with no image file are skipped.⟧",
+  "Each folder gets its own Picks folder with copies of its rejects (the RAW + image of each). The originals stay.": "⟦Each folder gets its own Picks folder with copies of its rejects (the RAW + image of each). The originals stay.⟧",
+  "Each folder gets its own Picks folder with copies of its selected photos (just the RAW of each). The originals stay. Shots with no RAW are skipped.": "⟦Each folder gets its own Picks folder with copies of its selected photos (just the RAW of each). The originals stay. Shots with no RAW are skipped.⟧",
+  "Each folder gets its own Picks folder with copies of its selected photos (just the image of each). The originals stay. Shots with no image file are skipped.": "⟦Each folder gets its own Picks folder with copies of its selected photos (just the image of each). The originals stay. Shots with no image file are skipped.⟧",
+  "Each folder gets its own Picks folder with copies of its selected photos (the RAW + image of each). The originals stay.": "⟦Each folder gets its own Picks folder with copies of its selected photos (the RAW + image of each). The originals stay.⟧",
+  "Each photo's RAW + image are deleted for good; they can't be brought back.": "⟦Each photo's RAW + image are deleted for good; they can't be brought back.⟧",
+  "Each photo's RAW + image go to the {bin}; you can restore them from there.": "⟦Each photo's RAW + image go to the {bin}; you can restore them from there.⟧",
   "Eco": "⟦Eco⟧",
   "Eco is using Faster preview right now — your setting is kept.": "⟦Eco is using Faster preview right now — your setting is kept.⟧",
   "Eco on battery is turned off for this session by FALCON_EFFICIENCY=0.": "⟦Eco on battery is turned off for this session by FALCON_EFFICIENCY=0.⟧",
@@ -521,21 +684,81 @@
   "Export preset": "⟦Export preset⟧",
   "Export rated": "⟦Export rated⟧",
   "Export selected": "⟦Export selected⟧",
+  "Exported {n} displayed photo into one export folder in {folder}": {
+    "one": "⟦Exported {n} displayed photo into one export folder in {folder}⟧",
+    "other": "⟦Exported {n} displayed photos into one export folder in {folder}⟧"
+  },
+  "Exported {n} displayed photo into the export folder of {folder}": {
+    "one": "⟦Exported {n} displayed photo into the export folder of {folder}⟧",
+    "other": "⟦Exported {n} displayed photos into the export folder of {folder}⟧"
+  },
+  "Exported {n} displayed photo into the export folders of {folders} folders": {
+    "one": "⟦Exported {n} displayed photo into the export folders of {folders} folders⟧",
+    "other": "⟦Exported {n} displayed photos into the export folders of {folders} folders⟧"
+  },
   "Exported {n} displayed photo → ./export": {
     "one": "⟦Exported {n} displayed photo → ./export⟧",
     "other": "⟦Exported {n} displayed photos → ./export⟧"
+  },
+  "Exported {n} pick into one export folder in {folder}": {
+    "one": "⟦Exported {n} pick into one export folder in {folder}⟧",
+    "other": "⟦Exported {n} picks into one export folder in {folder}⟧"
+  },
+  "Exported {n} pick into the export folder of {folder}": {
+    "one": "⟦Exported {n} pick into the export folder of {folder}⟧",
+    "other": "⟦Exported {n} picks into the export folder of {folder}⟧"
+  },
+  "Exported {n} pick into the export folders of {folders} folders": {
+    "one": "⟦Exported {n} pick into the export folders of {folders} folders⟧",
+    "other": "⟦Exported {n} picks into the export folders of {folders} folders⟧"
   },
   "Exported {n} pick → ./export": {
     "one": "⟦Exported {n} pick → ./export⟧",
     "other": "⟦Exported {n} picks → ./export⟧"
   },
+  "Exported {n} rated photo into one export folder in {folder}": {
+    "one": "⟦Exported {n} rated photo into one export folder in {folder}⟧",
+    "other": "⟦Exported {n} rated photos into one export folder in {folder}⟧"
+  },
+  "Exported {n} rated photo into the export folder of {folder}": {
+    "one": "⟦Exported {n} rated photo into the export folder of {folder}⟧",
+    "other": "⟦Exported {n} rated photos into the export folder of {folder}⟧"
+  },
+  "Exported {n} rated photo into the export folders of {folders} folders": {
+    "one": "⟦Exported {n} rated photo into the export folders of {folders} folders⟧",
+    "other": "⟦Exported {n} rated photos into the export folders of {folders} folders⟧"
+  },
   "Exported {n} rated photo → ./export": {
     "one": "⟦Exported {n} rated photo → ./export⟧",
     "other": "⟦Exported {n} rated photos → ./export⟧"
   },
+  "Exported {n} reject into one export folder in {folder}": {
+    "one": "⟦Exported {n} reject into one export folder in {folder}⟧",
+    "other": "⟦Exported {n} rejects into one export folder in {folder}⟧"
+  },
+  "Exported {n} reject into the export folder of {folder}": {
+    "one": "⟦Exported {n} reject into the export folder of {folder}⟧",
+    "other": "⟦Exported {n} rejects into the export folder of {folder}⟧"
+  },
+  "Exported {n} reject into the export folders of {folders} folders": {
+    "one": "⟦Exported {n} reject into the export folders of {folders} folders⟧",
+    "other": "⟦Exported {n} rejects into the export folders of {folders} folders⟧"
+  },
   "Exported {n} reject → ./export": {
     "one": "⟦Exported {n} reject → ./export⟧",
     "other": "⟦Exported {n} rejects → ./export⟧"
+  },
+  "Exported {n} selected photo into one export folder in {folder}": {
+    "one": "⟦Exported {n} selected photo into one export folder in {folder}⟧",
+    "other": "⟦Exported {n} selected photos into one export folder in {folder}⟧"
+  },
+  "Exported {n} selected photo into the export folder of {folder}": {
+    "one": "⟦Exported {n} selected photo into the export folder of {folder}⟧",
+    "other": "⟦Exported {n} selected photos into the export folder of {folder}⟧"
+  },
+  "Exported {n} selected photo into the export folders of {folders} folders": {
+    "one": "⟦Exported {n} selected photo into the export folders of {folders} folders⟧",
+    "other": "⟦Exported {n} selected photos into the export folders of {folders} folders⟧"
   },
   "Exported {n} selected photo → ./export": {
     "one": "⟦Exported {n} selected photo → ./export⟧",
@@ -571,20 +794,23 @@
   "Falcon already outputs sRGB — nothing to change.": "⟦Falcon already outputs sRGB — nothing to change.⟧",
   "Falcon can be the default app for your photos. You can change this anytime in Settings.": "⟦Falcon can be the default app for your photos. You can change this anytime in Settings.⟧",
   "Falcon converts print-ready CMYK JPEGs itself: identical on every computer, and faster to browse. Turn this on if these files look heavier or more saturated here than in Photoshop.": "⟦Falcon converts print-ready CMYK JPEGs itself: identical on every computer, and faster to browse. Turn this on if these files look heavier or more saturated here than in Photoshop.⟧",
+  "Falcon couldn't find a profile for {display}, so it chose Windows' profile.": "⟦Falcon couldn't find a profile for {display}, so it chose Windows' profile.⟧",
   "Falcon couldn't read That display's connection — try Load profile… instead": "⟦Falcon couldn't read That display's connection — try Load profile… instead⟧",
   "Falcon couldn't read this folder because access was denied. Check the folder's permissions and System Settings → Privacy & Security → Files and Folders, then try again.": "⟦Falcon couldn't read this folder because access was denied. Check the folder's permissions and System Settings → Privacy & Security → Files and Folders, then try again.⟧",
   "Falcon couldn't read {name}'s connection — try Load profile… instead": "⟦Falcon couldn't read {name}'s connection — try Load profile… instead⟧",
+  "Falcon didn't export these folders — nothing to compare against": "⟦Falcon didn't export these folders — nothing to compare against⟧",
   "Falcon didn't export this folder — nothing to compare against": "⟦Falcon didn't export this folder — nothing to compare against⟧",
   "Falcon is compatible with JPEG, PNG, TIFF, HEIC/HEIF, WebP, GIF, BMP, JPEG XL and camera RAW.": "⟦Falcon is compatible with JPEG, PNG, TIFF, HEIC/HEIF, WebP, GIF, BMP, JPEG XL and camera RAW.⟧",
   "Falcon is in Finder's “Open With” menu for all supported formats. Make it the default app per format below — Reset restores the previous default. (Takes effect when running the installed Falcon.app.)": "⟦Falcon is in Finder's “Open With” menu for all supported formats. Make it the default app per format below — Reset restores the previous default. (Takes effect when running the installed Falcon.app.)⟧",
   "Falcon is in Windows' “Open with” menu for the formats below. To make it the default, right-click a photo → Open with → Always, or use the Windows Settings button. If you move Falcon.exe, press Update.": "⟦Falcon is in Windows' “Open with” menu for the formats below. To make it the default, right-click a photo → Open with → Always, or use the Windows Settings button. If you move Falcon.exe, press Update.⟧",
   "Falcon is running from inside the zip file. To update, extract it to a folder first, then open Falcon from that folder.": "⟦Falcon is running from inside the zip file. To update, extract it to a folder first, then open Falcon from that folder.⟧",
+  "Falcon now manages its own colour on {display}.": "⟦Falcon now manages its own colour on {display}.⟧",
   "Falcon v{0}": "⟦Falcon v{0}⟧",
   "Falcon — graphics device lost": "⟦Falcon — graphics device lost⟧",
   "Fast View": "⟦Fast View⟧",
-  "Faster preview": "⟦Faster preview⟧",
-  "Faster preview {sub_res}: {sub_fps} · Sharper preview {super_res}: {super_fps} · Full {full_res}: {full_fps} fps (browse-sustained)": "⟦Faster preview {sub_res}: {sub_fps} · Sharper preview {super_res}: {super_fps} · Full {full_res}: {full_fps} fps (browse-sustained)⟧",
-  "Faster preview {sub_res}: {sub_fps} · Sharper preview {super_res}: {super_fps} · Full {full_res}: {full_fps} fps (browse-sustained; decode {sub_decode}/{super_decode}, upload {sub_upload}/{super_upload})": "⟦Faster preview {sub_res}: {sub_fps} · Sharper preview {super_res}: {super_fps} · Full {full_res}: {full_fps} fps (browse-sustained; decode {sub_decode}/{super_decode}, upload {sub_upload}/{super_upload})⟧",
+  "Faster": "⟦Faster⟧",
+  "Faster preview {sub_res}: {sub_fps}, Sharper preview {super_res}: {super_fps}, Full {full_res}: {full_fps} fps (browse-sustained)": "⟦Faster preview {sub_res}: {sub_fps}, Sharper preview {super_res}: {super_fps}, Full {full_res}: {full_fps} fps (browse-sustained)⟧",
+  "Faster preview {sub_res}: {sub_fps}, Sharper preview {super_res}: {super_fps}, Full {full_res}: {full_fps} fps (browse-sustained; decode {sub_decode}/{super_decode}, upload {sub_upload}/{super_upload})": "⟦Faster preview {sub_res}: {sub_fps}, Sharper preview {super_res}: {super_fps}, Full {full_res}: {full_fps} fps (browse-sustained; decode {sub_decode}/{super_decode}, upload {sub_upload}/{super_upload})⟧",
   "Fastest browsing this Mac can sustain. Uses the most memory and processor.": "⟦Fastest browsing this Mac can sustain. Uses the most memory and processor.⟧",
   "Fastest browsing this PC can sustain. Uses the most memory and processor.": "⟦Fastest browsing this PC can sustain. Uses the most memory and processor.⟧",
   "File": "⟦File⟧",
@@ -601,6 +827,7 @@
   "Fit": "⟦Fit⟧",
   "Fixed keys — press Edit to rebind.": "⟦Fixed keys — press Edit to rebind.⟧",
   "Flag": "⟦Flag⟧",
+  "Flag / Reject / Unmark": "⟦Flag / Reject / Unmark⟧",
   "Flag / pick photo": "⟦Flag / pick photo⟧",
   "Flag a keeper while browsing (bind a key in Settings → Controls).": "⟦Flag a keeper while browsing (bind a key in Settings → Controls).⟧",
   "Flag re-applied on {applied} of {n} photos ({missing} no longer in this folder)": {
@@ -624,7 +851,6 @@
     "one": "⟦Flag {n} Photo⟧",
     "other": "⟦Flag {n} Photos⟧"
   },
-  "Flag · Reject · Unmark": "⟦Flag · Reject · Unmark⟧",
   "Flag, reject or rate a photo while browsing — bind the keys in Settings → Controls.": "⟦Flag, reject or rate a photo while browsing — bind the keys in Settings → Controls.⟧",
   "Flagged {n} photo": {
     "one": "⟦Flagged {n} photo⟧",
@@ -636,16 +862,25 @@
   "Focal (35mm)": "⟦Focal (35mm)⟧",
   "Focal length": "⟦Focal length⟧",
   "Focus 1:1": "⟦Focus 1:1⟧",
+  "Folder by folder": "⟦Folder by folder⟧",
   "Folder changed — delete cancelled": "⟦Folder changed — delete cancelled⟧",
   "Folder changed — nothing marked": "⟦Folder changed — nothing marked⟧",
+  "Folders": "⟦Folders⟧",
+  "Folders Panel": "⟦Folders Panel⟧",
+  "Folders ascending": "⟦Folders ascending⟧",
+  "Folders by earliest photo": "⟦Folders by earliest photo⟧",
+  "Folders by latest photo": "⟦Folders by latest photo⟧",
+  "Folders by name": "⟦Folders by name⟧",
+  "Folders descending": "⟦Folders descending⟧",
+  "Folders panel": "⟦Folders panel⟧",
   "Folders you have already arranged reopen the way you left them, which wins over this.": "⟦Folders you have already arranged reopen the way you left them, which wins over this.⟧",
-  "Folder…": "⟦Folder…⟧",
   "Following the current photo — click to pin": "⟦Following the current photo — click to pin⟧",
   "Font": "⟦Font⟧",
   "For checking translations. Off keeps the standard layout.": "⟦For checking translations. Off keeps the standard layout.⟧",
   "Forget display": "⟦Forget display⟧",
   "Forget this display?": "⟦Forget this display?⟧",
   "Format": "⟦Format⟧",
+  "Forward to {0}": "⟦Forward to {0}⟧",
   "Four EXIF panels are open — close one first.": "⟦Four EXIF panels are open — close one first.⟧",
   "Frees the decoder for the photo you are on: a HEIC you have already browsed past stops decoding instead of finishing. Photos you skipped re-decode if you come back to them.": "⟦Frees the decoder for the photo you are on: a HEIC you have already browsed past stops decoding instead of finishing. Photos you skipped re-decode if you come back to them.⟧",
   "Frost from thumbnails": "⟦Frost from thumbnails⟧",
@@ -653,19 +888,16 @@
   "Full resolution for the zoomed-in area, and the whole image too when there's enough GPU memory. Recommended.": "⟦Full resolution for the zoomed-in area, and the whole image too when there's enough GPU memory. Recommended.⟧",
   "Full size": "⟦Full size⟧",
   "Full {full} px: the upload stage was measured at {probe} px — this machine's own detail-upload ceiling, and the largest frame Falcon ever stages here.": "⟦Full {full} px: the upload stage was measured at {probe} px — this machine's own detail-upload ceiling, and the largest frame Falcon ever stages here.⟧",
-  "GIF · animated · {n} frames": {
-    "one": "⟦GIF · animated · {n} frames⟧",
-    "other": "⟦GIF · animated · {n} frames⟧"
-  },
-  "GIF · {n} frames (too large to animate)": {
-    "one": "⟦GIF · {n} frames (too large to animate)⟧",
-    "other": "⟦GIF · {n} frames (too large to animate)⟧"
+  "GIF, {n} frames (too large to animate)": {
+    "one": "⟦GIF, {n} frames (too large to animate)⟧",
+    "other": "⟦GIF, {n} frames (too large to animate)⟧"
   },
   "GPS": "⟦GPS⟧",
   "GPU JPEG decode (nvJPEG)": "⟦GPU JPEG decode (nvJPEG)⟧",
   "GPU YUV convert unavailable — full-res frames use the standard upload path (same quality, slightly slower).": "⟦GPU YUV convert unavailable — full-res frames use the standard upload path (same quality, slightly slower).⟧",
   "GPU backend": "⟦GPU backend⟧",
   "GPU memory usage limit": "⟦GPU memory usage limit⟧",
+  "Go to folder…": "⟦Go to folder…⟧",
   "Grid: row up / down": "⟦Grid: row up / down⟧",
   "HDR": "⟦HDR⟧",
   "HDR or Auto Colour Management": "⟦HDR or Auto Colour Management⟧",
@@ -690,7 +922,6 @@
   "Image only": "⟦Image only⟧",
   "Image only (non-RAW)": "⟦Image only (non-RAW)⟧",
   "Images": "⟦Images⟧",
-  "Image…": "⟦Image…⟧",
   "Immersive (fullscreen)": "⟦Immersive (fullscreen)⟧",
   "Immersive / fullscreen": "⟦Immersive / fullscreen⟧",
   "Immersive full screen": "⟦Immersive full screen⟧",
@@ -722,21 +953,24 @@
   "Last photo": "⟦Last photo⟧",
   "Left": "⟦Left⟧",
   "Legacy": "⟦Legacy⟧",
-  "Legacy · {0} changed": "⟦Legacy · {0} changed⟧",
+  "Legacy ({0} changed)": "⟦Legacy ({0} changed)⟧",
   "Lens": "⟦Lens⟧",
+  "Let Falcon manage its colour": "⟦Let Falcon manage its colour⟧",
+  "Library scroll bar at the window's edge": "⟦Library scroll bar at the window's edge⟧",
   "Lightest load. Browsing stays usable; good on battery.": "⟦Lightest load. Browsing stays usable; good on battery.⟧",
   "Load profile…": "⟦Load profile…⟧",
   "Loading…": "⟦Loading…⟧",
   "Loads the whole image up to the limit below — uses more GPU memory.": "⟦Loads the whole image up to the limit below — uses more GPU memory.⟧",
   "MB": "⟦MB⟧",
   "MP": "⟦MP⟧",
-  "Mac candidate · Diagnostics": "⟦Mac candidate · Diagnostics⟧",
+  "Mac candidate: Diagnostics": "⟦Mac candidate: Diagnostics⟧",
   "Make default": "⟦Make default⟧",
   "Mark as rejected": "⟦Mark as rejected⟧",
   "Max": "⟦Max⟧",
   "Max (up to 120 fps)": "⟦Max (up to 120 fps)⟧",
   "Measured: {0}": "⟦Measured: {0}⟧",
   "Medium": "⟦Medium⟧",
+  "Merged": "⟦Merged⟧",
   "Metering": "⟦Metering⟧",
   "Minimise / expand info panel": "⟦Minimise / expand info panel⟧",
   "Minimise info panel": "⟦Minimise info panel⟧",
@@ -753,6 +987,11 @@
     "one": "⟦Moved {n} file(s) → ./Rejected⟧",
     "other": "⟦Moved {n} file(s) → ./Rejected⟧"
   },
+  "Moved {n} file(s) → the Rejected folder of each photo's folder": {
+    "one": "⟦Moved {n} file(s) → the Rejected folder of each photo's folder⟧",
+    "other": "⟦Moved {n} file(s) → the Rejected folder of each photo's folder⟧"
+  },
+  "Moves the RAW + image of each into the Rejected folder of its own folder — reversible with Undo.": "⟦Moves the RAW + image of each into the Rejected folder of its own folder — reversible with Undo.⟧",
   "Moves the RAW + image out of the folder — reversible (they go to ./Rejected, not the bin).": "⟦Moves the RAW + image out of the folder — reversible (they go to ./Rejected, not the bin).⟧",
   "Moving rejects…": "⟦Moving rejects…⟧",
   "Name": "⟦Name⟧",
@@ -789,10 +1028,12 @@
     "one": "⟦No change — {n} photo already unmarked⟧",
     "other": "⟦No change — {n} photos already unmarked⟧"
   },
+  "No folder named “{name}”": "⟦No folder named “{name}”⟧",
   "No folder open": "⟦No folder open⟧",
   "No folder open — it benchmarks generated photos at this target size, then deletes them.": "⟦No folder open — it benchmarks generated photos at this target size, then deletes them.⟧",
   "No measured times yet — Auto tunes on the next normal launch.": "⟦No measured times yet — Auto tunes on the next normal launch.⟧",
   "No photo open — nothing to copy": "⟦No photo open — nothing to copy⟧",
+  "No photos": "⟦No photos⟧",
   "No photos in this folder": "⟦No photos in this folder⟧",
   "No picks yet.": "⟦No picks yet.⟧",
   "No recent events.": "⟦No recent events.⟧",
@@ -825,6 +1066,7 @@
   "Nothing to empty — no ./Rejected folder.": "⟦Nothing to empty — no ./Rejected folder.⟧",
   "Nothing to export": "⟦Nothing to export⟧",
   "Nothing to recover for {name}": "⟦Nothing to recover for {name}⟧",
+  "Nothing was changed: the photos' review data could not be saved first — try again": "⟦Nothing was changed: the photos' review data could not be saved first — try again⟧",
   "Notifications": "⟦Notifications⟧",
   "Now: sRGB (fallback).": "⟦Now: sRGB (fallback).⟧",
   "Now: sRGB — right for most laptops.": "⟦Now: sRGB — right for most laptops.⟧",
@@ -835,11 +1077,12 @@
   "On battery — {mode}": "⟦On battery — {mode}⟧",
   "On battery: {mode}.": "⟦On battery: {mode}.⟧",
   "On screen": "⟦On screen⟧",
+  "One Picks folder": "⟦One Picks folder⟧",
+  "One export folder": "⟦One export folder⟧",
   "Only star ratings sync to XMP — flags and rejects stay in Falcon.": "⟦Only star ratings sync to XMP — flags and rejects stay in Falcon.⟧",
   "Only the photos in use: everything else is released.": "⟦Only the photos in use: everything else is released.⟧",
   "Opacity": "⟦Opacity⟧",
-  "Open Folder…": "⟦Open Folder…⟧",
-  "Open Image…": "⟦Open Image…⟧",
+  "Open Folders panel": "⟦Open Folders panel⟧",
   "Open Recent": "⟦Open Recent⟧",
   "Open Review": "⟦Open Review⟧",
   "Open Settings": "⟦Open Settings⟧",
@@ -847,11 +1090,12 @@
   "Open a folder to start culling.": "⟦Open a folder to start culling.⟧",
   "Open a photo (or any photo in a folder)": "⟦Open a photo (or any photo in a folder)⟧",
   "Open a photo, or any photo in a folder, to start culling.\nYou can also drag a photo or folder onto the window.": "⟦Open a photo, or any photo in a folder, to start culling.\nYou can also drag a photo or folder onto the window.⟧",
-  "Open in viewer": "⟦Open in viewer⟧",
+  "Open folder…": "⟦Open folder…⟧",
+  "Open image…": "⟦Open image…⟧",
+  "Open in": "⟦Open in⟧",
   "Open photo or folder…": "⟦Open photo or folder…⟧",
   "Open photos with Falcon?": "⟦Open photos with Falcon?⟧",
   "Opens the diagnostic log's folder. When logging is on, it records bulk review, copy, move and export activity.": "⟦Opens the diagnostic log's folder. When logging is on, it records bulk review, copy, move and export activity.⟧",
-  "Open…": "⟦Open…⟧",
   "Operation failed — the worker crashed mid-run (see log)": "⟦Operation failed — the worker crashed mid-run (see log)⟧",
   "Or load it again below.": "⟦Or load it again below.⟧",
   "Or run Auto-detect again above.": "⟦Or run Auto-detect again above.⟧",
@@ -867,22 +1111,46 @@
   "Photo": "⟦Photo⟧",
   "Photo Grid": "⟦Photo Grid⟧",
   "Photos are converted to this gamut for display. Set it to match your display's gamut — macOS assigns each display's profile in System Settings → Displays (ColorSync). Interface colours follow this setting too, so the app matches colour-managed tools like Photoshop.": "⟦Photos are converted to this gamut for display. Set it to match your display's gamut — macOS assigns each display's profile in System Settings → Displays (ColorSync). Interface colours follow this setting too, so the app matches colour-managed tools like Photoshop.⟧",
-  "Photos are converted to this gamut for display. Set it to match your monitor's gamut mode — and on a wide-gamut monitor turn OFF Windows Auto Colour Management and HDR. Interface colours follow this setting too, so the app matches colour-managed tools like Photoshop.": "⟦Photos are converted to this gamut for display. Set it to match your monitor's gamut mode — and on a wide-gamut monitor turn OFF Windows Auto Colour Management and HDR. Interface colours follow this setting too, so the app matches colour-managed tools like Photoshop.⟧",
+  "Photos are converted to this gamut for display. Set it to match your monitor's gamut mode. On a wide-gamut monitor, either turn off Windows Auto Colour Management and HDR or enable “Use legacy display ICC color management” in Falcon.exe's Properties. The “Let Falcon manage its colour” button also enables this option when available. Restart Falcon after enabling it. Interface colours follow this setting too, so the app matches colour-managed tools like Photoshop.": "⟦Photos are converted to this gamut for display. Set it to match your monitor's gamut mode. On a wide-gamut monitor, either turn off Windows Auto Colour Management and HDR or enable “Use legacy display ICC color management” in Falcon.exe's Properties. The “Let Falcon manage its colour” button also enables this option when available. Restart Falcon after enabling it. Interface colours follow this setting too, so the app matches colour-managed tools like Photoshop.⟧",
   "Photos are judged in colour. Match Falcon to this display once — it applies to every photo and the interface itself.": "⟦Photos are judged in colour. Match Falcon to this display once — it applies to every photo and the interface itself.⟧",
   "Photos you double-click are still set to open in the old version of Falcon. Update to open them in this version.": "⟦Photos you double-click are still set to open in the old version of Falcon. Update to open them in this version.⟧",
+  "Pick a preset below — Export renders the displayed photo with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the displayed photo with it into one export folder in {folder}, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the displayed photo with it into the export folder of its own folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the displayed photo with it into the export folder of its own folder, converted to {format} and sRGB for web & social.⟧",
   "Pick a preset below — Export renders the displayed photo with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the displayed photo with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the displayed photos with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the displayed photos with it into one export folder in {folder}, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the displayed photos with it into the export folder of each photo's own folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the displayed photos with it into the export folder of each photo's own folder, converted to {format} and sRGB for web & social.⟧",
   "Pick a preset below — Export renders the displayed photos with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the displayed photos with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the pick with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the pick with it into one export folder in {folder}, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the pick with it into the export folder of its own folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the pick with it into the export folder of its own folder, converted to {format} and sRGB for web & social.⟧",
   "Pick a preset below — Export renders the pick with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the pick with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the picks with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the picks with it into one export folder in {folder}, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the picks with it into the export folder of each photo's own folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the picks with it into the export folder of each photo's own folder, converted to {format} and sRGB for web & social.⟧",
   "Pick a preset below — Export renders the picks with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the picks with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the rated photo with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the rated photo with it into one export folder in {folder}, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the rated photo with it into the export folder of its own folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the rated photo with it into the export folder of its own folder, converted to {format} and sRGB for web & social.⟧",
   "Pick a preset below — Export renders the rated photo with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the rated photo with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the rated photos with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the rated photos with it into one export folder in {folder}, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the rated photos with it into the export folder of each photo's own folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the rated photos with it into the export folder of each photo's own folder, converted to {format} and sRGB for web & social.⟧",
   "Pick a preset below — Export renders the rated photos with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the rated photos with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the reject with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the reject with it into one export folder in {folder}, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the reject with it into the export folder of its own folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the reject with it into the export folder of its own folder, converted to {format} and sRGB for web & social.⟧",
   "Pick a preset below — Export renders the reject with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the reject with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the rejects with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the rejects with it into one export folder in {folder}, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the rejects with it into the export folder of each photo's own folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the rejects with it into the export folder of each photo's own folder, converted to {format} and sRGB for web & social.⟧",
   "Pick a preset below — Export renders the rejects with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the rejects with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the selected photo with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the selected photo with it into one export folder in {folder}, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the selected photo with it into the export folder of its own folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the selected photo with it into the export folder of its own folder, converted to {format} and sRGB for web & social.⟧",
   "Pick a preset below — Export renders the selected photo with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the selected photo with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the selected photos with it into one export folder in {folder}, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the selected photos with it into one export folder in {folder}, converted to {format} and sRGB for web & social.⟧",
+  "Pick a preset below — Export renders the selected photos with it into the export folder of each photo's own folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the selected photos with it into the export folder of each photo's own folder, converted to {format} and sRGB for web & social.⟧",
   "Pick a preset below — Export renders the selected photos with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.": "⟦Pick a preset below — Export renders the selected photos with it into the shoot's ./export folder, converted to {format} and sRGB for web & social.⟧",
   "Picks": "⟦Picks⟧",
   "Picks — open Review": "⟦Picks — open Review⟧",
   "Pin": "⟦Pin⟧",
+  "Pin a folder": "⟦Pin a folder⟧",
+  "Pin this folder to start screen": "⟦Pin this folder to start screen⟧",
+  "Pin to start screen": "⟦Pin to start screen⟧",
+  "Pinned": "⟦Pinned⟧",
   "Pinned to this photo — click to follow the current photo": "⟦Pinned to this photo — click to follow the current photo⟧",
   "Position": "⟦Position⟧",
   "Position in folder — sorting": "⟦Position in folder — sorting⟧",
@@ -957,12 +1225,16 @@
     "other": "⟦Rating reverted on {n} photos⟧"
   },
   "Ratings saved.": "⟦Ratings saved.⟧",
-  "Reading capture dates · {done} of {total}": "⟦Reading capture dates · {done} of {total}⟧",
+  "Reading capture dates: {done} of {total}": "⟦Reading capture dates: {done} of {total}⟧",
   "Reading this photo's colour space…": "⟦Reading this photo's colour space…⟧",
   "Recommended": "⟦Recommended⟧",
   "Recover": "⟦Recover⟧",
   "Recovered": "⟦Recovered⟧",
   "Recovered {name}": "⟦Recovered {name}⟧",
+  "Recovered {n} file(s) from the {bin}": {
+    "one": "⟦Recovered {n} file(s) from the {bin}⟧",
+    "other": "⟦Recovered {n} file(s) from the {bin}⟧"
+  },
   "Recovered {recovered}/{n} file(s) for {name} — a file named {names} already exists": {
     "one": "⟦Recovered {recovered}/{n} file(s) for {name} — a file named {names} already exists⟧",
     "other": "⟦Recovered {recovered}/{n} file(s) for {name} — a file named {names} already exists⟧"
@@ -972,6 +1244,7 @@
     "other": "⟦Recovered {recovered}/{n} file(s) for {name} — see log⟧"
   },
   "Recovering {name}…": "⟦Recovering {name}…⟧",
+  "Recovering…": "⟦Recovering…⟧",
   "Recycle Bin": "⟦Recycle Bin⟧",
   "Redo": "⟦Redo⟧",
   "Redo last change": "⟦Redo last change⟧",
@@ -1013,7 +1286,9 @@
   "Remembers each folder's sorting, Info view, and whether the info and image/RAW panels reopen minimised. Set to 0 to turn these memories off.": "⟦Remembers each folder's sorting, Info view, and whether the info and image/RAW panels reopen minimised. Set to 0 to turn these memories off.⟧",
   "Remove": "⟦Remove⟧",
   "Removes its remembered colour setting and monitor profile from Falcon. Your photos and the profile file itself are untouched — plug the display in again to set it up.": "⟦Removes its remembered colour setting and monitor profile from Falcon. Your photos and the profile file itself are untouched — plug the display in again to set it up.⟧",
+  "Removes the manual rotations recorded for these photos — image files are untouched.": "⟦Removes the manual rotations recorded for these photos — image files are untouched.⟧",
   "Removes the manual rotations recorded for this folder — image files are untouched.": "⟦Removes the manual rotations recorded for this folder — image files are untouched.⟧",
+  "Removes the manual rotations recorded in these folders — image files are untouched.": "⟦Removes the manual rotations recorded in these folders — image files are untouched.⟧",
   "Removes the saved preset only — your photos and last-used export settings are untouched.": "⟦Removes the saved preset only — your photos and last-used export settings are untouched.⟧",
   "Reopen anytime: Settings → “Show welcome”": "⟦Reopen anytime: Settings → “Show welcome”⟧",
   "Requires the HEVC/HEIF Image Extensions from the Microsoft Store": "⟦Requires the HEVC/HEIF Image Extensions from the Microsoft Store⟧",
@@ -1022,6 +1297,7 @@
   "Reset zoom": "⟦Reset zoom⟧",
   "Resolution limit": "⟦Resolution limit⟧",
   "Rest the mouse on a Review thumbnail for a moment to see it larger beside the panel. A narrow window has no room for it.": "⟦Rest the mouse on a Review thumbnail for a moment to see it larger beside the panel. A narrow window has no room for it.⟧",
+  "Restart Falcon to let it manage its own colour.": "⟦Restart Falcon to let it manage its own colour.⟧",
   "Restart Falcon to use the new language.": "⟦Restart Falcon to use the new language.⟧",
   "Restore": "⟦Restore⟧",
   "Resume": "⟦Resume⟧",
@@ -1098,16 +1374,19 @@
   "Scanning folder…": "⟦Scanning folder…⟧",
   "Scanning {folder}…": "⟦Scanning {folder}…⟧",
   "Scroll to current": "⟦Scroll to current⟧",
+  "Search folders next to {name}": "⟦Search folders next to {name}⟧",
   "Select": "⟦Select⟧",
   "Select all": "⟦Select all⟧",
   "Select new / edited": "⟦Select new / edited⟧",
   "Select new / edited (no record)": "⟦Select new / edited (no record)⟧",
   "Select new / edited (unreadable)": "⟦Select new / edited (unreadable)⟧",
+  "Select new / edited was not applied: the Library shows other photos now.": "⟦Select new / edited was not applied: the Library shows other photos now.⟧",
+  "Select new / edited was not applied: you changed the selection.": "⟦Select new / edited was not applied: you changed the selection.⟧",
   "Selected": "⟦Selected⟧",
   "Selected {edited} edited (by size/date)": "⟦Selected {edited} edited (by size/date)⟧",
   "Selected {new} new": "⟦Selected {new} new⟧",
   "Selected {new} new + {edited} edited (by size/date)": "⟦Selected {new} new + {edited} edited (by size/date)⟧",
-  "Selected · {n}": "⟦Selected · {n}⟧",
+  "Selected: {n}": "⟦Selected: {n}⟧",
   "Selection cleared ({n})": "⟦Selection cleared ({n})⟧",
   "Selection restored ({applied} of {total} - the rest are no longer in this folder)": "⟦Selection restored ({applied} of {total} - the rest are no longer in this folder)⟧",
   "Selection restored ({applied})": "⟦Selection restored ({applied})⟧",
@@ -1118,6 +1397,10 @@
   "Sent {n} file(s) from ./Rejected to the {bin}.": {
     "one": "⟦Sent {n} file(s) from ./Rejected to the {bin}.⟧",
     "other": "⟦Sent {n} file(s) from ./Rejected to the {bin}.⟧"
+  },
+  "Sent {n} file(s) to the {bin}": {
+    "one": "⟦Sent {n} file(s) to the {bin}⟧",
+    "other": "⟦Sent {n} file(s) to the {bin}⟧"
   },
   "Sent {n} photo to the {bin}": {
     "one": "⟦Sent {n} photo to the {bin}⟧",
@@ -1147,12 +1430,16 @@
   "Settings…": "⟦Settings…⟧",
   "Sharp photos kept ready": "⟦Sharp photos kept ready⟧",
   "Sharp photos while zoomed": "⟦Sharp photos while zoomed⟧",
-  "Sharp · behind {behind_cached}/{behind_avail} · ahead {ahead_cached}/{ahead_avail}": "⟦Sharp · behind {behind_cached}/{behind_avail} · ahead {ahead_cached}/{ahead_avail}⟧",
-  "Sharper preview": "⟦Sharper preview⟧",
+  "Sharp: behind {behind_cached}/{behind_avail}, ahead {ahead_cached}/{ahead_avail}": "⟦Sharp: behind {behind_cached}/{behind_avail}, ahead {ahead_cached}/{ahead_avail}⟧",
+  "Sharper": "⟦Sharper⟧",
   "Shortcuts in Settings…": "⟦Shortcuts in Settings…⟧",
   "Show": "⟦Show⟧",
   "Show Welcome Guide": "⟦Show Welcome Guide⟧",
+  "Show all in library": "⟦Show all in library⟧",
+  "Show all in photo view": "⟦Show all in photo view⟧",
   "Show filmstrip": "⟦Show filmstrip⟧",
+  "Show folders next to {name}": "⟦Show folders next to {name}⟧",
+  "Show in library view": "⟦Show in library view⟧",
   "Show info panel": "⟦Show info panel⟧",
   "Show log file": "⟦Show log file⟧",
   "Show panels": "⟦Show panels⟧",
@@ -1162,6 +1449,7 @@
     "one": "⟦Show {n} more⟧",
     "other": "⟦Show {n} more⟧"
   },
+  "Shows each folder in {file_manager}, with its photos selected.": "⟦Shows each folder in {file_manager}, with its photos selected.⟧",
   "Shutter": "⟦Shutter⟧",
   "Simple": "⟦Simple⟧",
   "Simulate GPU memory (re-sizes the texture budget live)": "⟦Simulate GPU memory (re-sizes the texture budget live)⟧",
@@ -1178,9 +1466,10 @@
   "Space": "⟦Space⟧",
   "Speculative concurrency on a promoted (CHEAP) folder is UNCAPPED. The shipped default is 4 — on the 08-06 laptop pair, uncapped produced 30 five-second give-ups to WIC against 4 at cap 4, because one video engine time-slices the extra asks rather than serving them.": "⟦Speculative concurrency on a promoted (CHEAP) folder is UNCAPPED. The shipped default is 4 — on the 08-06 laptop pair, uncapped produced 30 five-second give-ups to WIC against 4 at cap 4, because one video engine time-slices the extra asks rather than serving them.⟧",
   "Speed": "⟦Speed⟧",
-  "Speed limits aren't measured for this folder yet — the last benchmark used generated test images. Run it again with this folder open (Settings → Fast View).": "⟦Speed limits aren't measured for this folder yet — the last benchmark used generated test images. Run it again with this folder open (Settings → Fast View).⟧",
   "Standard": "⟦Standard⟧",
   "Starting settings from generated test images": "⟦Starting settings from generated test images⟧",
+  "Step through panel photos": "⟦Step through panel photos⟧",
+  "Still finding folders. Falcon will ask about Sync ratings to XMP once they are found.": "⟦Still finding folders. Falcon will ask about Sync ratings to XMP once they are found.⟧",
   "Still loading — press again when the photo appears": "⟦Still loading — press again when the photo appears⟧",
   "Still loading — press again when this half appears": "⟦Still loading — press again when this half appears⟧",
   "Still loading — scroll again when the next photo appears": "⟦Still loading — scroll again when the next photo appears⟧",
@@ -1189,6 +1478,7 @@
   "Swap": "⟦Swap⟧",
   "Switch to {mode}": "⟦Switch to {mode}⟧",
   "Sync ratings to XMP": "⟦Sync ratings to XMP⟧",
+  "Sync ratings to XMP was not turned on: you left the view where you turned it on.": "⟦Sync ratings to XMP was not turned on: you left the view where you turned it on.⟧",
   "System ({language})": "⟦System ({language})⟧",
   "Tab": "⟦Tab⟧",
   "Takes effect at next launch — the backend is chosen once at startup.": "⟦Takes effect at next launch — the backend is chosen once at startup.⟧",
@@ -1207,16 +1497,19 @@
   "That photo is no longer in this folder.": "⟦That photo is no longer in this folder.⟧",
   "That profile isn't a supported display profile (needs a matrix/TRC ICC)": "⟦That profile isn't a supported display profile (needs a matrix/TRC ICC)⟧",
   "That selection belonged to another folder": "⟦That selection belonged to another folder⟧",
+  "The Library's list changed — nothing was changed, try again": "⟦The Library's list changed — nothing was changed, try again⟧",
   "The fast preview shown while browsing matches your window size. Pick its detail tier: one step below your window (faster) or one above, downsampled (sharper).": "⟦The fast preview shown while browsing matches your window size. Pick its detail tier: one step below your window (faster) or one above, downsampled (sharper).⟧",
   "The graphics device was lost (a GPU driver reset or update, or the GPU was disconnected).\n\nFalcon can't keep rendering and needs to be restarted. Your ratings and picks were saved.": "⟦The graphics device was lost (a GPU driver reset or update, or the GPU was disconnected).\n\nFalcon can't keep rendering and needs to be restarted. Your ratings and picks were saved.⟧",
+  "The info panel starts as a pill in the photo's bottom-right corner, with flag, reject and stars. Hover over it, or pin it, to see the file name and exposure values; click its three dots to open the panel. The image/RAW & zoom pill stays in the bottom-left corner.": "⟦The info panel starts as a pill in the photo's bottom-right corner, with flag, reject and stars. Hover over it, or pin it, to see the file name and exposure values; click its three dots to open the panel. The image/RAW & zoom pill stays in the bottom-left corner.⟧",
   "The most Falcon prepares; memory limits can lower these.": "⟦The most Falcon prepares; memory limits can lower these.⟧",
   "The other {n} goes to the {bin}.": {
     "one": "⟦The other {n} goes to the {bin}.⟧",
     "other": "⟦The other {n} go to the {bin}.⟧"
   },
   "The rate comes from a SIMULATED latency (a dev lever), not from this machine.": "⟦The rate comes from a SIMULATED latency (a dev lever), not from this machine.⟧",
-  "The taskbar's third of a second, or the instant the pointer lands — try both.": "⟦The taskbar's third of a second, or the instant the pointer lands — try both.⟧",
   "These are in another folder. Go back to it to bring them back.": "⟦These are in another folder. Go back to it to bring them back.⟧",
+  "These files are stored only in the cloud: photos, or the small files that go with them. Exporting downloads them to this computer first.": "⟦These files are stored only in the cloud: photos, or the small files that go with them. Exporting downloads them to this computer first.⟧",
+  "These photos are no longer where the Library listed them — nothing deleted": "⟦These photos are no longer where the Library listed them — nothing deleted⟧",
   "These photos are stored only in the cloud. Exporting them downloads them to this computer first.": "⟦These photos are stored only in the cloud. Exporting them downloads them to this computer first.⟧",
   "This animated GIF's rotation was reset — the viewer can't turn one": "⟦This animated GIF's rotation was reset — the viewer can't turn one⟧",
   "This display": "⟦This display⟧",
@@ -1229,6 +1522,7 @@
   "This folder's review data is too large to read (over 16 MB), which usually means it's damaged. It's left untouched, and changes made here won't be saved. To start fresh, move falcon_review_data.json out of the folder.": "⟦This folder's review data is too large to read (over 16 MB), which usually means it's damaged. It's left untouched, and changes made here won't be saved. To start fresh, move falcon_review_data.json out of the folder.⟧",
   "This folder's review data looks damaged, and Falcon couldn't set it aside — another program may have it open. It's left untouched, and changes made here won't be saved. Reopen the folder to try again.": "⟦This folder's review data looks damaged, and Falcon couldn't set it aside — another program may have it open. It's left untouched, and changes made here won't be saved. Reopen the folder to try again.⟧",
   "This format is currently unsupported": "⟦This format is currently unsupported⟧",
+  "This photo needs more memory than is free right now": "⟦This photo needs more memory than is free right now⟧",
   "This result is from a generated {mp} MP target-size test, not the current folder.": "⟦This result is from a generated {mp} MP target-size test, not the current folder.⟧",
   "This result is from the current folder's photos, not a generated target-size test.": "⟦This result is from the current folder's photos, not a generated target-size test.⟧",
   "Those photos are no longer in this folder": "⟦Those photos are no longer in this folder⟧",
@@ -1236,6 +1530,7 @@
   "Thumbnails": "⟦Thumbnails⟧",
   "Toggle Review panel": "⟦Toggle Review panel⟧",
   "Trash": "⟦Trash⟧",
+  "Try this if colours look wrong with the monitor's own profile.": "⟦Try this if colours look wrong with the monitor's own profile.⟧",
   "Turbo": "⟦Turbo⟧",
   "Turn HDR off to use a display profile.": "⟦Turn HDR off to use a display profile.⟧",
   "Turn HDR off to use the display's own profile: {profile}.": "⟦Turn HDR off to use the display's own profile: {profile}.⟧",
@@ -1245,6 +1540,7 @@
   "Turn it off (Settings → System → Display) to use the display's own profile: {profile}.": "⟦Turn it off (Settings → System → Display) to use the display's own profile: {profile}.⟧",
   "Type": "⟦Type⟧",
   "Type your watermark text in the sheet": "⟦Type your watermark text in the sheet⟧",
+  "Ultrafast": "⟦Ultrafast⟧",
   "Un-reject {n}": "⟦Un-reject {n}⟧",
   "Un-reject {n} Photo": {
     "one": "⟦Un-reject {n} Photo⟧",
@@ -1261,11 +1557,15 @@
     "other": "⟦Undid — restored {n} file(s) to the folder⟧"
   },
   "Undo": "⟦Undo⟧",
+  "Undo / Redo": "⟦Undo / Redo⟧",
   "Undo / redo the last change": "⟦Undo / redo the last change⟧",
   "Undo Delete": "⟦Undo Delete⟧",
   "Undo last change": "⟦Undo last change⟧",
   "Undo move": "⟦Undo move⟧",
-  "Undo · Redo": "⟦Undo · Redo⟧",
+  "Undo move: {n} file(s) back in their folders": {
+    "one": "⟦Undo move: {n} file(s) back in their folders⟧",
+    "other": "⟦Undo move: {n} file(s) back in their folders⟧"
+  },
   "Undoing move…": "⟦Undoing move…⟧",
   "Unflag {n}": "⟦Unflag {n}⟧",
   "Unflag {n} Photo": {
@@ -1288,6 +1588,8 @@
     "one": "⟦Unmarked {n} photo⟧",
     "other": "⟦Unmarked {n} photos⟧"
   },
+  "Unpin": "⟦Unpin⟧",
+  "Unpin this folder from start screen": "⟦Unpin this folder from start screen⟧",
   "Unpinned A to show the next unrated photo": "⟦Unpinned A to show the next unrated photo⟧",
   "Unpinned B to show the next unrated photo": "⟦Unpinned B to show the next unrated photo⟧",
   "Until the power source changes: {mode}.": "⟦Until the power source changes: {mode}.⟧",
@@ -1296,6 +1598,7 @@
   "Update": "⟦Update⟧",
   "Update to Falcon {0}": "⟦Update to Falcon {0}⟧",
   "Use Eco on battery power": "⟦Use Eco on battery power⟧",
+  "Use Windows' profile": "⟦Use Windows' profile⟧",
   "Use {mode} until the power source changes": "⟦Use {mode} until the power source changes⟧",
   "Uses Falcon’s RAW development; colours may differ from the camera preview.": "⟦Uses Falcon’s RAW development; colours may differ from the camera preview.⟧",
   "Uses each camera's built-in preview, not a developed RAW. Some cameras embed a small one, and it is never upscaled.": "⟦Uses each camera's built-in preview, not a developed RAW. Some cameras embed a small one, and it is never upscaled.⟧",
@@ -1309,12 +1612,12 @@
   "Web": "⟦Web⟧",
   "Welcome to Falcon": "⟦Welcome to Falcon⟧",
   "When zoomed": "⟦When zoomed⟧",
-  "While browsing: {flag} = flag · {rate} = rate.": "⟦While browsing: {flag} = flag · {rate} = rate.⟧",
-  "While browsing: {flag} = flag · {reject} = reject · {rate} = rate.": "⟦While browsing: {flag} = flag · {reject} = reject · {rate} = rate.⟧",
-  "While browsing: {flag} = flag · {reject} = reject.": "⟦While browsing: {flag} = flag · {reject} = reject.⟧",
+  "While browsing: {flag} = flag, {rate} = rate.": "⟦While browsing: {flag} = flag, {rate} = rate.⟧",
+  "While browsing: {flag} = flag, {reject} = reject, {rate} = rate.": "⟦While browsing: {flag} = flag, {reject} = reject, {rate} = rate.⟧",
+  "While browsing: {flag} = flag, {reject} = reject.": "⟦While browsing: {flag} = flag, {reject} = reject.⟧",
   "While browsing: {flag} = flag.": "⟦While browsing: {flag} = flag.⟧",
   "While browsing: {rate} = rate.": "⟦While browsing: {rate} = rate.⟧",
-  "While browsing: {reject} = reject · {rate} = rate.": "⟦While browsing: {reject} = reject · {rate} = rate.⟧",
+  "While browsing: {reject} = reject, {rate} = rate.": "⟦While browsing: {reject} = reject, {rate} = rate.⟧",
   "While browsing: {reject} = reject.": "⟦While browsing: {reject} = reject.⟧",
   "While comparing, bring them back from this control. Also on a filmstrip thumbnail's right-click menu, and on the View menu.": "⟦While comparing, bring them back from this control. Also on a filmstrip thumbnail's right-click menu, and on the View menu.⟧",
   "While comparing, bring them back from this control. Also on a filmstrip thumbnail's right-click menu.": "⟦While comparing, bring them back from this control. Also on a filmstrip thumbnail's right-click menu.⟧",
@@ -1326,6 +1629,7 @@
   "Window": "⟦Window⟧",
   "Windows Auto Colour Management": "⟦Windows Auto Colour Management⟧",
   "Windows Settings…": "⟦Windows Settings…⟧",
+  "Windows colour settings changed for {display}. Restart Falcon so it can read the profile Windows now gives it.": "⟦Windows colour settings changed for {display}. Restart Falcon so it can read the profile Windows now gives it.⟧",
   "Windows colour settings changed: {mode} is now OFF for this display.": "⟦Windows colour settings changed: {mode} is now OFF for this display.⟧",
   "Windows colour settings changed: {mode} is now OFF for {display}.": "⟦Windows colour settings changed: {mode} is now OFF for {display}.⟧",
   "Windows colour settings changed: {mode} is now ON for this display.": "⟦Windows colour settings changed: {mode} is now ON for this display.⟧",
@@ -1335,12 +1639,14 @@
   "Windows no longer assigns a colour profile to {display} — Falcon keeps its current output profile.": "⟦Windows no longer assigns a colour profile to {display} — Falcon keeps its current output profile.⟧",
   "Windows now assigns {profile} to this display. Run Auto-detect to pick it up.": "⟦Windows now assigns {profile} to this display. Run Auto-detect to pick it up.⟧",
   "Windows now assigns {profile} to {display}. Run Auto-detect to pick it up.": "⟦Windows now assigns {profile} to {display}. Run Auto-detect to pick it up.⟧",
+  "Windows still manages Falcon's colour on {display}, although the option is set. Nothing was changed.": "⟦Windows still manages Falcon's colour on {display}, although the option is set. Nothing was changed.⟧",
   "Write sidecars": "⟦Write sidecars⟧",
-  "Writes an .xmp sidecar beside each rated photo so Lightroom, Bridge and others can read the star rating. Existing sidecars are updated in place; unrated photos are skipped; the image files are never changed. Previously written ratings for now-unrated photos are cleared to 0. Turning sync off later leaves these sidecars untouched.": "⟦Writes an .xmp sidecar beside each rated photo so Lightroom, Bridge and others can read the star rating. Existing sidecars are updated in place; unrated photos are skipped; the image files are never changed. Previously written ratings for now-unrated photos are cleared to 0. Turning sync off later leaves these sidecars untouched.⟧",
+  "Writes an .xmp sidecar beside each rated photo so Lightroom, Bridge and others can read the star rating. Existing sidecars are updated in place; unrated photos are skipped; the image files are never changed. Turning sync off later leaves these sidecars untouched.": "⟦Writes an .xmp sidecar beside each rated photo so Lightroom, Bridge and others can read the star rating. Existing sidecars are updated in place; unrated photos are skipped; the image files are never changed. Turning sync off later leaves these sidecars untouched.⟧",
   "Writes the rotation into each photo's EXIF (JPGs) or an XMP sidecar (RAW) — pixels untouched, timestamps update.": "⟦Writes the rotation into each photo's EXIF (JPGs) or an XMP sidecar (RAW) — pixels untouched, timestamps update.⟧",
   "XL": "⟦XL⟧",
   "XMP sync": "⟦XMP sync⟧",
   "Yes": "⟦Yes⟧",
+  "You can run Auto-detect to choose a monitor profile.": "⟦You can run Auto-detect to choose a monitor profile.⟧",
   "You were at {photo} last time — resume?": "⟦You were at {photo} last time — resume?⟧",
   "Your auto-detected monitor profile for {display} isn't available — showing sRGB for now. Falcon will try it again next launch.": "⟦Your auto-detected monitor profile for {display} isn't available — showing sRGB for now. Falcon will try it again next launch.⟧",
   "Your auto-detected monitor profile for {display} isn't available. Falcon will try it again next launch.": "⟦Your auto-detected monitor profile for {display} isn't available. Falcon will try it again next launch.⟧",
@@ -1363,7 +1669,6 @@
   "Zoomed": "⟦Zoomed⟧",
   "Zoomed browsing keeps full speed; detail sharpens moments after each landing.": "⟦Zoomed browsing keeps full speed; detail sharpens moments after each landing.⟧",
   "Zoomed browsing shows only sharp full-res frames — no blur. It paces to your card's real decode+upload rate (benched ≈ {fps} fps on {engine} at this size), holding steady if a fast burst outruns it.": "⟦Zoomed browsing shows only sharp full-res frames — no blur. It paces to your card's real decode+upload rate (benched ≈ {fps} fps on {engine} at this size), holding steady if a fast burst outruns it.⟧",
-  "Zoomed browsing shows only sharp full-res frames — no blur. It paces to your card's real decode+upload rate, holding steady if a fast burst outruns it. The last benchmark used generated test images, so there is no measured figure for this folder yet.": "⟦Zoomed browsing shows only sharp full-res frames — no blur. It paces to your card's real decode+upload rate, holding steady if a fast burst outruns it. The last benchmark used generated test images, so there is no measured figure for this folder yet.⟧",
   "a photo for everything else": "⟦a photo for everything else⟧",
   "any image in, JPG out — smallest files": "⟦any image in, JPG out — smallest files⟧",
   "any image in, PNG out — no compression loss": "⟦any image in, PNG out — no compression loss⟧",
@@ -1386,10 +1691,29 @@
   "detecting…": "⟦detecting…⟧",
   "device not yet tested": "⟦device not yet tested⟧",
   "discreet corner mark": "⟦discreet corner mark⟧",
+  "displayed photo from {n} folder → one Picks folder": {
+    "one": "⟦displayed photo from {n} folder → one Picks folder⟧",
+    "other": "⟦displayed photo from {n} folders → one Picks folder⟧"
+  },
   "displayed photo → copy to ./Picks": "⟦displayed photo → copy to ./Picks⟧",
   "displayed photo → export copies → export folder": "⟦displayed photo → export copies → export folder⟧",
+  "displayed photo → export copies → one export folder in {folder}": "⟦displayed photo → export copies → one export folder in {folder}⟧",
+  "displayed photo → export copies → the export folder of its own folder": "⟦displayed photo → export copies → the export folder of its own folder⟧",
+  "displayed photos from {n} folder → a Picks folder in each": {
+    "one": "⟦displayed photos from {n} folder → a Picks folder in each⟧",
+    "other": "⟦displayed photos from {n} folders → a Picks folder in each⟧"
+  },
+  "displayed photos from {n} folder → one Picks folder": {
+    "one": "⟦displayed photos from {n} folder → one Picks folder⟧",
+    "other": "⟦displayed photos from {n} folders → one Picks folder⟧"
+  },
   "displayed photos → copy to ./Picks": "⟦displayed photos → copy to ./Picks⟧",
   "displayed photos → export copies → export folder": "⟦displayed photos → export copies → export folder⟧",
+  "displayed photos → export copies → one export folder in {folder}": "⟦displayed photos → export copies → one export folder in {folder}⟧",
+  "displayed photos → export copies → the export folder of each photo's own folder ({n} folder)": {
+    "one": "⟦displayed photos → export copies → the export folder of each photo's own folder ({n} folder)⟧",
+    "other": "⟦displayed photos → export copies → the export folder of each photo's own folder ({n} folders)⟧"
+  },
   "dominant, ~⅓ of the frame": "⟦dominant, ~⅓ of the frame⟧",
   "drag the logo to position": "⟦drag the logo to position⟧",
   "drop on left half": "⟦drop on left half⟧",
@@ -1400,8 +1724,20 @@
   "fast, social-first": "⟦fast, social-first⟧",
   "file in ./Rejected → gone for good": "⟦file in ./Rejected → gone for good⟧",
   "file in ./Rejected → {bin}": "⟦file in ./Rejected → {bin}⟧",
+  "file only in the cloud → download, then export": {
+    "one": "⟦file only in the cloud → download, then export⟧",
+    "other": "⟦files only in the cloud → download, then export⟧"
+  },
   "files in ./Rejected → gone for good": "⟦files in ./Rejected → gone for good⟧",
+  "files in ./Rejected → gone for good, in {n} folder": {
+    "one": "⟦files in ./Rejected → gone for good, in {n} folder⟧",
+    "other": "⟦files in ./Rejected → gone for good, in {n} folders⟧"
+  },
   "files in ./Rejected → {bin}": "⟦files in ./Rejected → {bin}⟧",
+  "files in ./Rejected → {bin}, in {n} folder": {
+    "one": "⟦files in ./Rejected → {bin}, in {n} folder⟧",
+    "other": "⟦files in ./Rejected → {bin}, in {n} folders⟧"
+  },
   "fully opaque logo": "⟦fully opaque logo⟧",
   "generating test images…": "⟦generating test images…⟧",
   "ghosted, barely there": "⟦ghosted, barely there⟧",
@@ -1420,6 +1756,10 @@
     "one": "⟦manual rotation → discard⟧",
     "other": "⟦manual rotations → discard⟧"
   },
+  "manual rotations in {n} folder → discard": {
+    "one": "⟦manual rotations in {n} folder → discard⟧",
+    "other": "⟦manual rotations in {n} folders → discard⟧"
+  },
   "missing logo file": "⟦missing logo file⟧",
   "mixed ({first} + {second})": "⟦mixed ({first} + {second})⟧",
   "near-lossless, largest files": "⟦near-lossless, largest files⟧",
@@ -1429,43 +1769,134 @@
   "no photos to benchmark": "⟦no photos to benchmark⟧",
   "no previous default to restore": "⟦no previous default to restore⟧",
   "no system font found": "⟦no system font found⟧",
+  "not connected": "⟦not connected⟧",
   "not used for PNG — larger files, no loss": "⟦not used for PNG — larger files, no loss⟧",
   "of {n} file this export would write already exist in ./export": {
     "one": "⟦of {n} file this export would write already exist in ./export⟧",
     "other": "⟦of {n} files this export would write already exist in ./export⟧"
   },
+  "of {n} file this export would write already exist in the export folder in {folder}": {
+    "one": "⟦of {n} file this export would write already exist in the export folder in {folder}⟧",
+    "other": "⟦of {n} files this export would write already exist in the export folder in {folder}⟧"
+  },
+  "of {n} file this export would write already exist in the export folders of the photos' own folders": {
+    "one": "⟦of {n} file this export would write already exist in the export folders of the photos' own folders⟧",
+    "other": "⟦of {n} files this export would write already exist in the export folders of the photos' own folders⟧"
+  },
   "of {n} file this export would write already exists in ./export": {
     "one": "⟦of {n} file this export would write already exists in ./export⟧",
     "other": "⟦of {n} files this export would write already exists in ./export⟧"
+  },
+  "of {n} file this export would write already exists in the export folder in {folder}": {
+    "one": "⟦of {n} file this export would write already exists in the export folder in {folder}⟧",
+    "other": "⟦of {n} files this export would write already exists in the export folder in {folder}⟧"
+  },
+  "of {n} file this export would write already exists in the export folders of the photos' own folders": {
+    "one": "⟦of {n} file this export would write already exists in the export folders of the photos' own folders⟧",
+    "other": "⟦of {n} files this export would write already exists in the export folders of the photos' own folders⟧"
   },
   "off — every folder opens sorted by name": "⟦off — every folder opens sorted by name⟧",
   "off — no resume prompt": "⟦off — no resume prompt⟧",
   "or pick the gamut yourself:": "⟦or pick the gamut yourself:⟧",
   "original resolution, no downscale": "⟦original resolution, no downscale⟧",
   "photo {0} of {1}": "⟦photo {0} of {1}⟧",
+  "photos in {n} folders → reveal in {file_manager}": "⟦photos in {n} folders → reveal in {file_manager}⟧",
   "photos {0}–{1} of {2}": "⟦photos {0}–{1} of {2}⟧",
+  "photos → gone for good, from {n} folder": {
+    "one": "⟦photos → gone for good, from {n} folder⟧",
+    "other": "⟦photos → gone for good, from {n} folders⟧"
+  },
+  "photos → {bin}, from {n} folder": {
+    "one": "⟦photos → {bin}, from {n} folder⟧",
+    "other": "⟦photos → {bin}, from {n} folders⟧"
+  },
+  "pick from {n} folder → one Picks folder": {
+    "one": "⟦pick from {n} folder → one Picks folder⟧",
+    "other": "⟦pick from {n} folders → one Picks folder⟧"
+  },
   "pick → copy to ./Picks": "⟦pick → copy to ./Picks⟧",
   "pick → export copies → export folder": "⟦pick → export copies → export folder⟧",
+  "pick → export copies → one export folder in {folder}": "⟦pick → export copies → one export folder in {folder}⟧",
+  "pick → export copies → the export folder of its own folder": "⟦pick → export copies → the export folder of its own folder⟧",
+  "picks from {n} folder → a Picks folder in each": {
+    "one": "⟦picks from {n} folder → a Picks folder in each⟧",
+    "other": "⟦picks from {n} folders → a Picks folder in each⟧"
+  },
+  "picks from {n} folder → one Picks folder": {
+    "one": "⟦picks from {n} folder → one Picks folder⟧",
+    "other": "⟦picks from {n} folders → one Picks folder⟧"
+  },
   "picks → copy to ./Picks": "⟦picks → copy to ./Picks⟧",
   "picks → export copies → export folder": "⟦picks → export copies → export folder⟧",
+  "picks → export copies → one export folder in {folder}": "⟦picks → export copies → one export folder in {folder}⟧",
+  "picks → export copies → the export folder of each photo's own folder ({n} folder)": {
+    "one": "⟦picks → export copies → the export folder of each photo's own folder ({n} folder)⟧",
+    "other": "⟦picks → export copies → the export folder of each photo's own folder ({n} folders)⟧"
+  },
   "prominent": "⟦prominent⟧",
   "px": "⟦px⟧",
   "q{quality}": "⟦q{quality}⟧",
+  "rated photo from {n} folder → one Picks folder": {
+    "one": "⟦rated photo from {n} folder → one Picks folder⟧",
+    "other": "⟦rated photo from {n} folders → one Picks folder⟧"
+  },
   "rated photo → copy to ./Picks": "⟦rated photo → copy to ./Picks⟧",
   "rated photo → export copies → export folder": "⟦rated photo → export copies → export folder⟧",
+  "rated photo → export copies → one export folder in {folder}": "⟦rated photo → export copies → one export folder in {folder}⟧",
+  "rated photo → export copies → the export folder of its own folder": "⟦rated photo → export copies → the export folder of its own folder⟧",
   "rated photo → write XMP sidecar": {
     "one": "⟦rated photo → write XMP sidecar⟧",
     "other": "⟦rated photos → write XMP sidecars⟧"
   },
+  "rated photos from {n} folder → a Picks folder in each": {
+    "one": "⟦rated photos from {n} folder → a Picks folder in each⟧",
+    "other": "⟦rated photos from {n} folders → a Picks folder in each⟧"
+  },
+  "rated photos from {n} folder → one Picks folder": {
+    "one": "⟦rated photos from {n} folder → one Picks folder⟧",
+    "other": "⟦rated photos from {n} folders → one Picks folder⟧"
+  },
+  "rated photos in {n} folder → write XMP sidecars": {
+    "one": "⟦rated photos in {n} folder → write XMP sidecars⟧",
+    "other": "⟦rated photos in {n} folders → write XMP sidecars⟧"
+  },
   "rated photos → copy to ./Picks": "⟦rated photos → copy to ./Picks⟧",
   "rated photos → export copies → export folder": "⟦rated photos → export copies → export folder⟧",
+  "rated photos → export copies → one export folder in {folder}": "⟦rated photos → export copies → one export folder in {folder}⟧",
+  "rated photos → export copies → the export folder of each photo's own folder ({n} folder)": {
+    "one": "⟦rated photos → export copies → the export folder of each photo's own folder ({n} folder)⟧",
+    "other": "⟦rated photos → export copies → the export folder of each photo's own folder ({n} folders)⟧"
+  },
+  "reject from {n} folder → one Picks folder": {
+    "one": "⟦reject from {n} folder → one Picks folder⟧",
+    "other": "⟦reject from {n} folders → one Picks folder⟧"
+  },
   "reject → copy to ./Picks": "⟦reject → copy to ./Picks⟧",
   "reject → export copies → export folder": "⟦reject → export copies → export folder⟧",
+  "reject → export copies → one export folder in {folder}": "⟦reject → export copies → one export folder in {folder}⟧",
+  "reject → export copies → the export folder of its own folder": "⟦reject → export copies → the export folder of its own folder⟧",
+  "rejects from {n} folder → a Picks folder in each": {
+    "one": "⟦rejects from {n} folder → a Picks folder in each⟧",
+    "other": "⟦rejects from {n} folders → a Picks folder in each⟧"
+  },
+  "rejects from {n} folder → one Picks folder": {
+    "one": "⟦rejects from {n} folder → one Picks folder⟧",
+    "other": "⟦rejects from {n} folders → one Picks folder⟧"
+  },
   "rejects → copy to ./Picks": "⟦rejects → copy to ./Picks⟧",
   "rejects → export copies → export folder": "⟦rejects → export copies → export folder⟧",
+  "rejects → export copies → one export folder in {folder}": "⟦rejects → export copies → one export folder in {folder}⟧",
+  "rejects → export copies → the export folder of each photo's own folder ({n} folder)": {
+    "one": "⟦rejects → export copies → the export folder of each photo's own folder ({n} folder)⟧",
+    "other": "⟦rejects → export copies → the export folder of each photo's own folder ({n} folders)⟧"
+  },
   "rejects → move to ./Rejected": {
     "one": "⟦rejects → move to ./Rejected⟧",
     "other": "⟦rejects → move to ./Rejected⟧"
+  },
+  "rejects → move to ./Rejected, in {n} folder": {
+    "one": "⟦rejects → move to ./Rejected, in {n} folder⟧",
+    "other": "⟦rejects → move to ./Rejected, in {n} folders⟧"
   },
   "right": "⟦right⟧",
   "rotation I/O failed: {error}": "⟦rotation I/O failed: {error}⟧",
@@ -1481,19 +1912,47 @@
     "one": "⟦rotation → write to photos⟧",
     "other": "⟦rotations → write to photos⟧"
   },
+  "rotations in {n} folder → write to photos": {
+    "one": "⟦rotations in {n} folder → write to photos⟧",
+    "other": "⟦rotations in {n} folders → write to photos⟧"
+  },
   "rotations not applied": {
     "one": "⟦rotations not applied⟧",
     "other": "⟦rotations not applied⟧"
   },
+  "rotations not applied in {n} folder": {
+    "one": "⟦rotations not applied in {n} folder⟧",
+    "other": "⟦rotations not applied in {n} folders⟧"
+  },
   "s": "⟦s⟧",
+  "selected photo from {n} folder → one Picks folder": {
+    "one": "⟦selected photo from {n} folder → one Picks folder⟧",
+    "other": "⟦selected photo from {n} folders → one Picks folder⟧"
+  },
   "selected photo → copy to ./Picks": "⟦selected photo → copy to ./Picks⟧",
   "selected photo → export copies → export folder": "⟦selected photo → export copies → export folder⟧",
+  "selected photo → export copies → one export folder in {folder}": "⟦selected photo → export copies → one export folder in {folder}⟧",
+  "selected photo → export copies → the export folder of its own folder": "⟦selected photo → export copies → the export folder of its own folder⟧",
+  "selected photos from {n} folder → a Picks folder in each": {
+    "one": "⟦selected photos from {n} folder → a Picks folder in each⟧",
+    "other": "⟦selected photos from {n} folders → a Picks folder in each⟧"
+  },
+  "selected photos from {n} folder → one Picks folder": {
+    "one": "⟦selected photos from {n} folder → one Picks folder⟧",
+    "other": "⟦selected photos from {n} folders → one Picks folder⟧"
+  },
   "selected photos → copy to ./Picks": "⟦selected photos → copy to ./Picks⟧",
   "selected photos → export copies → export folder": "⟦selected photos → export copies → export folder⟧",
+  "selected photos → export copies → one export folder in {folder}": "⟦selected photos → export copies → one export folder in {folder}⟧",
+  "selected photos → export copies → the export folder of each photo's own folder ({n} folder)": {
+    "one": "⟦selected photos → export copies → the export folder of each photo's own folder ({n} folder)⟧",
+    "other": "⟦selected photos → export copies → the export folder of each photo's own folder ({n} folders)⟧"
+  },
   "shown after the run": "⟦shown after the run⟧",
   "smallest files for web pages": "⟦smallest files for web pages⟧",
   "text mark": "⟦text mark⟧",
   "text render failed": "⟦text render failed⟧",
+  "this display": "⟦this display⟧",
   "top": "⟦top⟧",
   "top-left": "⟦top-left⟧",
   "top-right": "⟦top-right⟧",
@@ -1504,8 +1963,9 @@
   "{0} GB": "⟦{0} GB⟧",
   "{0} copies the highest-priority option available for the photo — or for every selected photo while a selection is active. Drag the ⠿ handle to reorder; tick which to include.": "⟦{0} copies the highest-priority option available for the photo — or for every selected photo while a selection is active. Drag the ⠿ handle to reorder; tick which to include.⟧",
   "{0} px": "⟦{0} px⟧",
-  "{0} · {1}": "⟦{0} · {1}⟧",
+  "{0} · {1} of {2}": "⟦{0} · {1} of {2}⟧",
   "{0} — {1}": "⟦{0} — {1}⟧",
+  "{0}, {1}": "⟦{0}, {1}⟧",
   "{0}° each side of straight up sends the thumb to A/B compare — flatter drags scrub the strip.": "⟦{0}° each side of straight up sends the thumb to A/B compare — flatter drags scrub the strip.⟧",
   "{body} (its XMP sidecar goes too)": {
     "one": "⟦{body} (its XMP sidecar goes too)⟧",
@@ -1514,6 +1974,8 @@
   "{chip} applied to this display — adjust in Settings if needed.": "⟦{chip} applied to this display — adjust in Settings if needed.⟧",
   "{chip} applied to {name} — adjust in Settings if needed.": "⟦{chip} applied to {name} — adjust in Settings if needed.⟧",
   "{copied} — {skipped_clause}": "⟦{copied} — {skipped_clause}⟧",
+  "{count} paths copied": "⟦{count} paths copied⟧",
+  "{count} · {folder}": "⟦{count} · {folder}⟧",
   "{first} {second}": "⟦{first} {second}⟧",
   "{format} is currently unsupported": "⟦{format} is currently unsupported⟧",
   "{fps} fps": "⟦{fps} fps⟧",
@@ -1528,6 +1990,7 @@
   "{label} ({n})": "⟦{label} ({n})⟧",
   "{leaf} · {readout}": "⟦{leaf} · {readout}⟧",
   "{list} and {key}": "⟦{list} and {key}⟧",
+  "{list} {place} / {count}": "⟦{list} {place} / {count}⟧",
   "{list}, {key}": "⟦{list}, {key}⟧",
   "{mode} is ON for this display — Windows manages colour itself, so Falcon now outputs sRGB.": "⟦{mode} is ON for this display — Windows manages colour itself, so Falcon now outputs sRGB.⟧",
   "{mode} is ON for this display — Windows manages colour itself, so Falcon will output sRGB on it.": "⟦{mode} is ON for this display — Windows manages colour itself, so Falcon will output sRGB on it.⟧",
@@ -1544,6 +2007,7 @@
   "{modifier}click": "⟦{modifier}click⟧",
   "{name} [RAW+{format}]": "⟦{name} [RAW+{format}]⟧",
   "{name} is connected again — set it back to sRGB to clear its saved colour setting": "⟦{name} is connected again — set it back to sRGB to clear its saved colour setting⟧",
+  "{name} is removed by another program": "⟦{name} is removed by another program⟧",
   "{name} is set to {chip} — adjust in Settings if needed.": "⟦{name} is set to {chip} — adjust in Settings if needed.⟧",
   "{name} isn't connected — plug it in to read its profile": "⟦{name} isn't connected — plug it in to read its profile⟧",
   "{name} — RAW + image pair, both files go to the {bin}": "⟦{name} — RAW + image pair, both files go to the {bin}⟧",
@@ -1564,9 +2028,17 @@
     "one": "⟦{n} cloud-only file will be downloaded by this operation.⟧",
     "other": "⟦{n} cloud-only files will be downloaded by this operation.⟧"
   },
+  "{n} file is on a drive with no {bin}: it is deleted for good and can't be brought back.": {
+    "one": "⟦{n} file is on a drive with no {bin}: it is deleted for good and can't be brought back.⟧",
+    "other": "⟦{n} files are on a drive with no {bin}: they are deleted for good and can't be brought back.⟧"
+  },
   "{n} folder remembered": {
     "one": "⟦{n} folder remembered⟧",
     "other": "⟦{n} folders remembered⟧"
+  },
+  "{n} folder's ratings could not be read and was not counted.": {
+    "one": "⟦{n} folder's ratings could not be read and was not counted.⟧",
+    "other": "⟦{n} folders' ratings could not be read and were not counted.⟧"
   },
   "{n} has no RAW": {
     "one": "⟦{n} has no RAW⟧",
@@ -1600,6 +2072,10 @@
     "one": "⟦{n} of {total} selected photos is only in {provider}. Deleting it removes it from {provider}, and Falcon can't bring it back. {provider} keeps it in its online recycle bin for a while.⟧",
     "other": "⟦{n} of {total} selected photos are only in {provider}. Deleting them removes them from {provider}, and Falcon can't bring them back. {provider} keeps them in its online recycle bin for a while.⟧"
   },
+  "{n} photo": {
+    "one": "⟦{n} photo⟧",
+    "other": "⟦{n} photos⟧"
+  },
   "{n} photo copied to clipboard ({files} file)": {
     "one": "⟦{n} photo copied to clipboard ({files} file)⟧",
     "other": "⟦{n} photos copied to clipboard ({files} file)⟧"
@@ -1615,6 +2091,10 @@
   "{n} photo is in another folder. Go back to it to bring it back.": {
     "one": "⟦{n} photo is in another folder. Go back to it to bring it back.⟧",
     "other": "⟦{n} photos are in another folder. Go back to it to bring them back.⟧"
+  },
+  "{n} photo is on a drive with no {bin}, or only in the cloud: it is deleted for good and can't be brought back.": {
+    "one": "⟦{n} photo is on a drive with no {bin}, or only in the cloud: it is deleted for good and can't be brought back.⟧",
+    "other": "⟦{n} photos are on a drive with no {bin}, or only in the cloud: they are deleted for good and can't be brought back.⟧"
   },
   "{n} photos": {
     "one": "⟦{n} photos⟧",
@@ -1680,8 +2160,6 @@
   "{title}…": "⟦{title}…⟧",
   "~30 s on your own photos. Finds this machine's honest speed limit and the sharpest preview it can hold.": "⟦~30 s on your own photos. Finds this machine's honest speed limit and the sharpest preview it can hold.⟧",
   "~30 s. Finds this machine's honest speed limit and the sharpest preview it can hold.": "⟦~30 s. Finds this machine's honest speed limit and the sharpest preview it can hold.⟧",
-  "· not connected": "⟦· not connected⟧",
-  "· this screen": "⟦· this screen⟧",
   "“{family}” isn't installed on this machine — the watermark exports in a substitute typeface.": "⟦“{family}” isn't installed on this machine — the watermark exports in a substitute typeface.⟧",
   "“{text}”": "⟦“{text}”⟧",
   "⚠ Full-res unavailable — tap to retry": "⟦⚠ Full-res unavailable — tap to retry⟧",

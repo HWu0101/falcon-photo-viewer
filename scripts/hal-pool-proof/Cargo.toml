@@ -1,0 +1,15 @@
+[package]
+name = "hal-pool-proof"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[features]
+census = []
+
+[dependencies]
+wgpu-hal = { version = "=29.0.3", features = ["vulkan"] }
+wgpu-types = "=29.0.3"
+ash = "0.38"

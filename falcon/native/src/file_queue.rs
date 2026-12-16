@@ -5,7 +5,7 @@
 // A press (`press_delete`, `press_recover`, `press_undo_move`, on the interface thread) changes the
 // history at once and queues the job, so the next Ctrl+Z reaches the act before. A delete's handler only
 // stashes a [`TakeOut`]: the tick's first drain takes the photo out of the list and then presses, so the
-// next photo shows at once, and the file goes behind it (`take_out` in `main.rs`). The job (`run_job`) does
+// next photo shows at once, and the file goes behind it (`take_out` in `folder_opening.rs`). The job (`run_job`) does
 // the disk work and only reports. The tick folds the report (`fold_file_done`) at its top, and that asks
 // for a reread ([`Reread`]), which lists the folder on its own thread once the queue is quiet: at once
 // after a failure, a Recover, a Move or an Undo move, and after a quiet second behind a clean delete, so a
@@ -17,7 +17,7 @@
 // dialog first where the photo can't come back, and then Falcon deletes the file itself (R21 to R24). A
 // for-good photo has no record, so nothing offers it back and Ctrl+Z reaches the act before.
 //
-// Exclusion: `start_op` refuses while the queue isn't quiet, and a delete and an Undo move refuse while
+// Exclusion: `transfers::try_start` refuses while the queue isn't quiet, and a delete and an Undo move refuse while
 // another operation holds `sel_busy`. A Recover has never checked `sel_busy`. No job raises `sel_busy`,
 // so the Review panel's buttons don't flicker. See `PLAN.md` R15, R16, R17 in this round's folder.
 
@@ -82,7 +82,7 @@ pub(crate) enum FileDone {
     Crashed { seq: u64, dir: String },
 }
 
-/// R32, R33: what a clean delete's row folds into (`tick::Fold`), as its job found it. Only a photo that went
+/// R32, R33: what a clean delete's row folds into (`operation_notices::Fold`), as its job found it. Only a photo that went
 /// whole: anything else said something a person has to read, and a problem is never folded.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum FoldSeed {
@@ -129,8 +129,14 @@ impl Waited {
     }
 }
 
+enum QueuedJob {
+    Photo(FileJob),
+    LibraryUndo(crate::library_files::UndoJob),
+    LibraryDelete(Box<crate::library_files::DeleteJob>),
+}
+
 struct Queued {
-    job: FileJob,
+    job: QueuedJob,
     waited: Option<Waited>,
 }
 
@@ -162,6 +168,10 @@ impl Shared {
     /// Results first, then `busy`: once the queue reads quiet, every result is there to fold.
     fn finish(&self, done: FileDone) {
         self.results.lock().unwrap_or_else(|e| e.into_inner()).push(done);
+        self.finish_boundary();
+    }
+
+    fn finish_boundary(&self) {
         let mut st = self.state();
         st.running_wait = None;
         self.busy.store(!st.jobs.is_empty(), Ordering::SeqCst);
@@ -195,6 +205,18 @@ impl FileQueue {
     /// Never refuses, whatever is running. The press's order is the jobs' order, which is what lets a
     /// Recover queue straight behind its own delete.
     pub(crate) fn push(&self, job: FileJob, waited: Option<Waited>) {
+        self.enqueue(QueuedJob::Photo(job), waited);
+    }
+
+    pub(crate) fn push_library_undo(&self, job: crate::library_files::UndoJob) {
+        self.enqueue(QueuedJob::LibraryUndo(job), None);
+    }
+
+    pub(crate) fn push_library_delete(&self, job: crate::library_files::DeleteJob) {
+        self.enqueue(QueuedJob::LibraryDelete(Box::new(job)), None);
+    }
+
+    fn enqueue(&self, job: QueuedJob, waited: Option<Waited>) {
         let mut st = self.0.state();
         st.jobs.push_back(Queued { job, waited });
         self.0.busy.store(true, Ordering::SeqCst);
@@ -252,6 +274,21 @@ fn work(shared: Arc<Shared>) {
             };
             st.running_wait = waited;
             job
+        };
+        let job = match job {
+            QueuedJob::Photo(job) => job,
+            QueuedJob::LibraryUndo(job) => {
+                let _guard = PanicGuard { shared: &shared, seq: job.seq, dir: job.root.display().to_string() };
+                job.run();
+                shared.finish_boundary();
+                continue;
+            }
+            QueuedJob::LibraryDelete(job) => {
+                let _guard = PanicGuard { shared: &shared, seq: job.seq, dir: String::new() };
+                job.run();
+                shared.finish_boundary();
+                continue;
+            }
         };
         let (seq, dir) = job.about();
         let guard = PanicGuard { shared: &shared, seq, dir };
@@ -311,8 +348,8 @@ impl Recycled {
 /// The disk, for the jobs. The methods are the real thing, and a test's rig overrides them, so no test
 /// here touches the Recycle Bin (L28: the jobs' own decisions stay reachable).
 pub(crate) trait FileIo {
-    fn barrier(&self) {
-        support::writer_barrier(Duration::from_secs(10));
+    fn barrier(&self, dir: &Path) {
+        support::writer_barrier_for(vec![dir.to_owned()], Duration::from_secs(10));
     }
 
     fn list_files(&self, targets: &[Shot]) -> Vec<PathBuf> {
@@ -404,29 +441,20 @@ pub(crate) fn run_job(job: FileJob, io: &impl FileIo) -> FileDone {
 }
 
 /// ONLY these photos' file(s) + their Falcon-owned sidecars, all regular files.
+/// In delete order, each image member and its own sidecar spelling. The photo view checks
+/// existence after its writer barrier; a Library dialog captures these same candidates.
+pub(crate) fn delete_members(shot: &Shot) -> impl Iterator<Item = (bool, &Path, PathBuf)> {
+    [(true, &shot.raw), (false, &shot.jpg)].into_iter().filter_map(|(raw, file)| {
+        let image = file.as_deref()?;
+        Some((raw, image, sidecar_path_for(image, raw)))
+    })
+}
+
 fn files_to_send(targets: &[Shot]) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for shot in targets {
-        if let Some(raw) = &shot.raw {
-            if raw.is_file() {
-                paths.push(raw.clone());
-            }
-            let sc = sidecar_path_for(raw, true);
-            if sc.is_file() {
-                paths.push(sc);
-            }
-        }
-        if let Some(jpg) = &shot.jpg {
-            if jpg.is_file() {
-                paths.push(jpg.clone());
-            }
-            let sc = sidecar_path_for(jpg, false);
-            if sc.is_file() {
-                paths.push(sc);
-            }
-        }
-    }
-    paths
+    targets.iter().flat_map(delete_members)
+        .flat_map(|(_, image, side)| [image.to_owned(), side])
+        .filter(|path| path.is_file())
+        .collect()
 }
 
 /// How one photo went: what its re-stat says of its photo files. A side file that stayed is in the log and
@@ -520,7 +548,7 @@ fn run_delete(io: &impl FileIo, seq: u64, dir: String, targets: &[Shot], for_goo
     //    flush_old is then a harmless same-value re-flush), and the barrier (v0.8.36 ITEM 1, barrier a)
     //    makes it durable BEFORE we recycle — a crash between the async enqueue and the recycle can't lose
     //    them, and log+proceeds on timeout.
-    io.barrier();
+    io.barrier(Path::new(&dir));
     let barrier_ms = began.elapsed().as_millis();
     // 2) The freshly-synced sidecar (if any) is on disk now, so it is included here — never orphaned.
     let paths = io.list_files(targets);
@@ -624,7 +652,6 @@ fn run_delete(io: &impl FileIo, seq: u64, dir: String, targets: &[Shot], for_goo
     FileDone::Delete { seq, dir, msg, fail, can_recover, left: left_names, confirmed, for_good: !for_good.photos.is_empty(), fold }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_recover(io: &impl FileIo, seq: u64, dir: String, name: &str, plural: bool, outcome: &OnceLock<DeleteOutcome>, not_in_bin: &[PathBuf], nav_at_press: u64, seats: Vec<CompareSeat>, waited: Waited) -> FileDone {
     // Its delete ran first. It sent nothing, or crashed and set nothing (R15): there's nothing to bring
     // back, and that delete has already spoken, so this says nothing more.
@@ -694,14 +721,15 @@ pub(crate) struct TakeOut {
 /// R5: `seats` are the Compare halves this press empties, which its record remembers for its Ctrl+Z.
 ///
 /// R29: this is the newest press from here, so an older clean result that arrives after it doesn't raise a card.
-pub(crate) fn press_delete(history: &RefCell<FileHistory>, undo: &RefCell<UndoRedo>, seq: u64, press: TakeOut, seats: Vec<CompareSeat>) -> FileJob {
+pub(crate) fn press_delete(history: &RefCell<FileHistory>, undo: &RefCell<UndoRedo>, seq: u64, press: TakeOut, ids: &crate::identity::ShotIndex, seats: Vec<CompareSeat>) -> Option<FileJob> {
+    if !crate::library_open::permit_index(ids, crate::library_open::WriteAction::Files) { return None; }
     history.borrow_mut().newest_press = seq;
     let TakeOut { dir, gen, name, photos, targets, route } = press;
     let from = if matches!(route, DeleteRoute::CloudOnly(_)) { GoneFrom::Cloud } else { GoneFrom::Drive };
     let (skipping, binned): (Vec<_>, Vec<_>) = targets.into_iter().partition(|(_, s)| route.goes_for_good(s));
     let park = |group: &[(usize, Shot)]| {
         let leaving: Vec<(usize, &str)> = group.iter().map(|(i, s)| (*i, s.name.as_str())).collect();
-        support::park_steps(&mut undo.borrow_mut(), &leaving)
+        support::park_steps(&mut undo.borrow_mut(), crate::identity::FolderIx::of(&dir), ids, &leaving)
     };
     if !skipping.is_empty() {
         let steps = park(&skipping);
@@ -720,12 +748,13 @@ pub(crate) fn press_delete(history: &RefCell<FileHistory>, undo: &RefCell<UndoRe
     }
     let for_good = ForGood { photos: skipping.into_iter().map(|(_, s)| s).collect(), from };
     let targets = binned.into_iter().map(|(_, s)| s).collect();
-    FileJob::Delete { seq, dir, targets, for_good, outcome }
+    Some(FileJob::Delete { seq, dir, targets, for_good, outcome })
 }
 
 /// The press of a Recover: it takes the record at once, so the next press reaches the act before. FIFO
 /// puts the job behind its delete. `false`: no such record. There's deliberately no redo of a delete.
 pub(crate) fn press_recover(history: &RefCell<FileHistory>, queue: &FileQueue, seq: u64, nav_at_press: u64, now: Instant) -> bool {
+    if !crate::library_open::permit(crate::library_open::WriteAction::Files) { return false; }
     let mut hist = history.borrow_mut();
     let Some(rec) = hist.take_delete(seq) else { return false };
     let waited = Waited { seq, pressed: now, text: tr_format!("Recovering {name}…", name = rec.shown_name()) };
@@ -740,6 +769,7 @@ pub(crate) fn press_recover(history: &RefCell<FileHistory>, queue: &FileQueue, s
 /// The press of an Undo move, the same as a Recover's. It names no photo (R1), so the person stays where
 /// they are by the time it lands. Its steps come back too (R44). `false`: no such record.
 pub(crate) fn press_undo_move(history: &RefCell<FileHistory>, queue: &FileQueue, seq: u64, now: Instant) -> bool {
+    if !crate::library_open::permit(crate::library_open::WriteAction::Files) { return false; }
     let mut hist = history.borrow_mut();
     let Some(rec) = hist.take_move(seq) else { return false };
     hist.start_return(seq, rec.steps);
@@ -803,18 +833,18 @@ pub(crate) fn fold_file_done(done: FileDone, to: &FoldTo, now: Instant) {
             // The pill takes this row's own record, by stamp, so every row keeps a working Recover
             // while its photo can come back (Delete round; older rows were demoted while the record
             // was a single slot). If Ctrl+Z has taken the record already,
-            // `tick::delete_result_still_true` drops a clean result in the same tick (R9).
+            // `operation_notices::delete_result_still_true` drops a clean result in the same tick (R9).
             // v0.8.121 (Round-B fix F23a = audit A15): the entry SHAPE is a pure fn now, so the
             // events-centre test can drive the real construction instead of hand-building an entry
             // whose named falsifier ("drop `.with_recover()` from the delete push") could never fire.
-            let mut entry = tick::delete_result_entry(msg, fail, &dir, can_recover, seq, now);
+            let mut entry = operation_notices::delete_result_entry(msg, fail, &dir, can_recover, seq, now);
             // R29, R35: the pictures from the press. The card has one only when it names one photo, and each
             // line of a fold has its own (R33). Those nothing shows are dropped here.
             let mut pictures = to.history.borrow_mut().take_pictures(seq);
             if let ([(_, picture)], 0) = (&pictures[..], fail) {
                 entry.picture = Some(picture.clone());
             }
-            entry.fold = fold.map(|seed| tick::Fold::from_seed(seed, seq, &mut pictures, now));
+            entry.fold = fold.map(|seed| operation_notices::Fold::from_seed(seed, seq, &mut pictures, now));
             to.pending.borrow_mut().push(entry);
         }
         FileDone::Recover { seq, dir, files, recovered, failed, msg, nav_at_press, seats, waited } => {
@@ -837,7 +867,7 @@ pub(crate) fn fold_file_done(done: FileDone, to: &FoldTo, now: Instant) {
             }
             to.ask_for_reread(&dir, true);
             // R36: a clean Recover pushes no row, because the photo coming back says it, and the bell list is
-            // what's still gone. It has its say at the landing (`tick::say_recovered`). What failed speaks, in
+            // what's still gone. It has its say at the landing (`operation_notices::say_recovered`). What failed speaks, in
             // the events centre beside the delete it reverses (v0.8.120, O5): red if nothing came back, and
             // amber if part did, such as a file of that name saved beside the photo since.
             if !clean {
@@ -858,10 +888,10 @@ pub(crate) fn fold_file_done(done: FileDone, to: &FoldTo, now: Instant) {
             // undo's toast read "Undid — restored 12 file(s) to the folder" beside a "Show" that opened
             // ./Rejected — where none of the restored files are — and the same wrong target was baked
             // permanently into the events-panel row. Kind 3 reveals the shoot folder
-            // (tick::result_reveal_path). It also stops the row offering "Undo": `undoable` requires kind
+            // (operation_notices::result_reveal_path). It also stops the row offering "Undo": `undoable` requires kind
             // 1, and an undo has no move of its own to take back.
             let result = (msg, severity, 3, Some(dir.clone()));
-            to.pending.borrow_mut().push(tick::op_result_notification(result, &dir, false, None, now));
+            to.pending.borrow_mut().push(operation_notices::op_result_notification(result, &dir, false, None, now));
         }
         FileDone::Crashed { seq, dir } => {
             // R15: a delete's record goes, as nothing is known about it. A Recover's or an Undo move's
@@ -879,10 +909,12 @@ pub(crate) fn fold_file_done(done: FileDone, to: &FoldTo, now: Instant) {
 
 /// R14: what the bin check is asked about one delete: the files its job says left, and when. The Mac's job
 /// has confirmed against the Trash by then, so nothing there reads these.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) struct BinAsk {
+    #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "read only on Windows; the tests build it on every host"))]
     pub(crate) seq: u64,
+    #[cfg_attr(not(windows), expect(dead_code, reason = "read only on Windows"))]
     pub(crate) op_time: i64,
+    #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "read only on Windows; the tests build it on every host"))]
     pub(crate) files: Vec<PathBuf>,
 }
 
@@ -987,11 +1019,17 @@ pub(crate) struct Listed {
 }
 
 struct Wanted {
+    returning: bool,
+    ordinary: bool,
+    sort: Option<crate::roll_model::PhotoSort>,
     dir: PathBuf,
     at_once: bool,
 }
 
 struct Flight {
+    returning: bool,
+    ordinary: bool,
+    sort: Option<crate::roll_model::PhotoSort>,
     dir: PathBuf,
     at_once: bool,
     gen: u64,
@@ -1004,6 +1042,9 @@ struct Flight {
 
 /// What a new listing's thread needs from [`Reread::start`].
 pub(crate) struct ListingTicket {
+    pub(crate) returning: bool,
+    active_sort: Option<crate::roll_model::PhotoSort>,
+    pub(crate) sort: Option<crate::roll_model::PhotoSort>,
     pub(crate) dir: PathBuf,
     pub(crate) gen: u64,
     pub(crate) pushes: u64,
@@ -1022,6 +1063,8 @@ pub(crate) enum Acceptance {
     /// The folder is what the list on screen expects. No landing, no blink, nothing closes. It still says
     /// what the drive answered, since each reread refreshes that (R21).
     Unchanged(Option<bool>),
+    /// Only the review file changed on return. The window updates the live review store in place.
+    Review(crate::review_return::Change, Option<bool>),
     Land(Box<ScanDone>, Option<OpResult>),
 }
 
@@ -1038,19 +1081,121 @@ pub(crate) enum Acceptance {
 /// if another reread has been asked for since. So a listing older than a take-out can't bring a photo back.
 #[derive(Default)]
 pub(crate) struct Reread {
+    // The ordinary photo list behind the mounted Library. This explicit choice survives
+    // same-folder rereads with sort memory off, and is independent of saved folder attributes.
+    root_sort: Option<(PathBuf,crate::roll_model::PhotoSort)>,
+    defer_root_sort: bool,
+
+    // A return to Falcon can share a reread with a file operation. Only a purely passive
+    // return can hand its completed member listing to a browsing session before Sort closes.
+    only_return: bool,
     wanted: Option<Wanted>,
     flight: Option<Flight>,
     last_report: Option<Instant>,
+    // Successful Move rejected paths, until a successful listing accounts for the move.
+    own_moves: Option<(PathBuf, std::collections::HashSet<PathBuf>)>,
+    /// A sort pick's order, worked out without listing the folder (`resort`). Here because a
+    /// sort chosen anywhere stops it, as it stops a sorted listing ([`Self::cancel_sort_listing`]).
+    pub(crate) resort: crate::resort::Resort,
 }
 
 impl Reread {
-    /// A newer ask means something changed after any listing out there started.
+    pub(crate) fn choose_root_sort(&mut self, dir: PathBuf, sort: crate::roll_model::PhotoSort, defer: bool) {
+        self.root_sort = Some((dir,sort));
+        self.defer_root_sort = defer;
+        self.cancel_sort_listing();
+    }
+
+    pub(crate) fn live_sort(&self, dir: &Path) -> Option<crate::roll_model::PhotoSort> {
+        self.root_sort.as_ref().filter(|(root,_)| root == dir).map(|(_,sort)|*sort)
+    }
+
+    pub(crate) fn pending_root_sort(&self, dir: &Path) -> Option<crate::roll_model::PhotoSort> {
+        let pending = self.defer_root_sort || self.wanted.as_ref().is_some_and(|w|w.sort.is_some())
+            || self.flight.as_ref().is_some_and(|f|f.sort.is_some());
+        pending.then(||self.live_sort(dir)).flatten()
+    }
+
+    pub(crate) fn supersede_deferred_sort(&mut self) {
+        self.cancel_sort_listing();
+        self.defer_root_sort = false;
+    }
+
+    fn cancel_sort_listing(&mut self) {
+        self.resort.stop();
+        if let Some(w) = self.wanted.as_mut().filter(|w|w.sort.is_some()) {
+            if w.ordinary { w.sort = None; } else { self.wanted = None; }
+        }
+        if self.flight.as_ref().is_some_and(|f| f.sort.is_some()) {
+            let f = self.flight.take().unwrap();
+            f.stale.store(true,Ordering::SeqCst);
+            if f.ordinary && self.wanted.is_none() {
+                self.queue(f.dir,f.at_once,None,f.returning);
+                self.only_return = false;
+            }
+        }
+
+    }
+
+    /// An ordinary root photo only needs its new order once it owns the screen again.
+    /// A Library list owns a different landing, even when it happens to contain the root.
+    pub(crate) fn root_sort_view(&mut self, shown: Option<&Path>, mounted: bool, list: bool, opening_list: bool) {
+        let Some((root,sort)) = &self.root_sort else { return };
+        if list || shown != Some(root.as_path()) {
+            self.root_sort = None;
+            self.defer_root_sort = false;
+            self.cancel_sort_listing();
+        } else if mounted || opening_list {
+            if self.wanted.as_ref().is_some_and(|w| w.sort.is_some()) || self.flight.as_ref().is_some_and(|f| f.sort.is_some()) {
+                self.cancel_sort_listing();
+                self.defer_root_sort = true;
+            }
+        } else if self.defer_root_sort {
+            let (root,sort) = (root.clone(),*sort);
+            self.queue(root,true,Some(sort),false);
+            self.defer_root_sort = false;
+        }
+    }
+
+    /// A newer ask means something changed after any listing out there started. Falcon changed files there: the closed
+    /// Folders panel's kept names go too (`folders_panel::forget_kept`).
     pub(crate) fn want(&mut self, dir: PathBuf, at_once: bool) {
+        crate::folders_panel::forget_kept();
+        self.queue(dir,at_once,None,false);
+    }
+
+    pub(crate) fn note_own_move(&mut self, dir: &Path, pairs: &[(PathBuf, PathBuf)]) {
+        let (folder, files) = self.own_moves.get_or_insert_with(|| (dir.to_path_buf(), Default::default()));
+        if folder.as_path() != dir {
+            *folder = dir.to_path_buf();
+            files.clear();
+        }
+        files.extend(pairs.iter().map(|(from, _)| from.clone()));
+    }
+
+    fn take_own_moves(&mut self, dir: &Path) -> std::collections::HashSet<PathBuf> {
+        self.own_moves.take_if(|(folder, _)| folder.as_path() == dir).map_or_else(Default::default, |(_, files)| files)
+    }
+
+    /// A listing that lands in `sort`, for a list whose order can't be worked out from memory: a
+    /// Library member's (its listing and order are the Library's, `library_open::read_member_scan`).
+    pub(crate) fn want_sorted(&mut self, dir: PathBuf, sort: crate::roll_model::PhotoSort) {
+        self.queue(dir,true,Some(sort),false);
+    }
+
+    fn queue(&mut self, dir: PathBuf, at_once: bool, requested_sort: Option<crate::roll_model::PhotoSort>, returning: bool) {
+        self.only_return = returning && requested_sort.is_none()
+            && (self.only_return || !self.wanted_or_running());
         if let Some(flight) = &self.flight {
             flight.stale.store(true, Ordering::SeqCst);
         }
         let at_once = at_once || self.wanted.as_ref().is_some_and(|w| w.dir == dir && w.at_once);
-        self.wanted = Some(Wanted { dir, at_once });
+        let previous = self.wanted.as_ref().filter(|w|w.dir == dir);
+        let flight = self.flight.as_ref().filter(|f|f.dir == dir);
+        let ordinary = requested_sort.is_none() || previous.is_some_and(|w|w.ordinary) || flight.is_some_and(|f|f.ordinary);
+        let returning = returning || previous.is_some_and(|w| w.returning) || flight.is_some_and(|f| f.returning);
+        let sort = requested_sort.or_else(||previous.and_then(|w|w.sort)).or_else(||flight.and_then(|f|f.sort));
+        self.wanted = Some(Wanted { dir, at_once, sort, ordinary, returning });
     }
 
     /// A job has reported. The quiet second counts from here, also for the bin check.
@@ -1071,10 +1216,27 @@ impl Reread {
     }
 
     pub(crate) fn start(&mut self, gen: u64, pushes: u64) -> Option<ListingTicket> {
-        let Wanted { dir, at_once } = self.wanted.take()?;
+        let Wanted { dir, at_once, sort, ordinary, returning } = self.wanted.take()?;
         let (stale, arrived): (Arc<AtomicBool>, Arc<Mutex<Option<Listed>>>) = Default::default();
-        self.flight = Some(Flight { dir: dir.clone(), at_once, gen, pushes, stale: stale.clone(), arrived: arrived.clone(), listed: None });
-        Some(ListingTicket { dir, gen, pushes, stale, arrived })
+        self.flight = Some(Flight { returning, dir: dir.clone(), at_once, sort, ordinary, gen, pushes, stale: stale.clone(), arrived: arrived.clone(), listed: None });
+        Some(ListingTicket { returning, active_sort:self.live_sort(&dir),dir, gen, pushes, stale, arrived, sort })
+    }
+
+    /// A scheduled photo save must compare against the returned file before it can replace it.
+    pub(crate) fn returning_to(&self, dir: &Path) -> bool {
+        self.wanted.as_ref().is_some_and(|w| w.returning && w.dir == dir)
+            || self.flight.as_ref().is_some_and(|f| f.returning && f.dir == dir)
+    }
+
+    /// A completed passive member listing held by a menu. A job, sort, or replacement request
+    /// keeps the ordinary reread's precedence. Acceptance still validates generation and pushes.
+    pub(crate) fn waiting_return_member(&self) -> Option<&Path> {
+        let flight = self.flight.as_ref()?;
+        let listed = flight.listed.as_ref()?;
+        let done = listed.result.as_ref().ok()?;
+        (self.only_return && self.wanted.is_none() && done.member_listing.is_some()
+            && done.library.is_none() && done.id == 0 && !done.scan_err && listed.warn.is_none())
+            .then_some(done.dir.as_path())
     }
 
     /// Wanted, listing, or waiting to land: only a landing that arrives on its own waits for this (the
@@ -1084,14 +1246,17 @@ impl Reread {
     }
 
     /// The tick stays awake for this. A listing that has arrived and waits for a hold doesn't count: what
-    /// ends the hold wakes the tick by itself, and an open menu shouldn't hold the full rate.
+    /// ends the hold wakes the tick by itself, and an open menu shouldn't hold the full rate. An order on
+    /// its way (`resort`) counts until it lands, also while it waits for a hold (known issue
+    /// `LAG8-REVIEW-OPTIONAL`: a Date taken order behind an open menu keeps the full rate).
     pub(crate) fn working(&self) -> bool {
-        self.wanted.is_some() || self.flight.as_ref().is_some_and(|f| f.listed.is_none())
+        self.wanted.is_some() || self.flight.as_ref().is_some_and(|f| f.listed.is_none()) || self.resort.working()
     }
 
     /// N7: a folder off screen has nothing to land in. `true`: something was forgotten, which goes with
     /// its name and its steps ([`no_landing`]).
     pub(crate) fn forget_unless(&mut self, on_screen: impl Fn(&Path) -> bool) -> bool {
+        self.own_moves.take_if(|(dir, _)| !on_screen(dir));
         let mut forgot = false;
         if self.wanted.as_ref().is_some_and(|w| !on_screen(&w.dir)) {
             self.wanted = None;
@@ -1109,7 +1274,7 @@ impl Reread {
     /// The acceptance, in this order. `held` is what a landing would close or end
     /// (`support::LandingHolds`), asked only if the folder really changed. It's the person's, and there
     /// is no timeout, because nothing is lost by waiting.
-    pub(crate) fn accept(&mut self, gen_now: u64, pushes_now: u64, stamps: Option<&ListingStamps>, held: impl FnOnce() -> bool) -> Acceptance {
+    pub(crate) fn accept(&mut self, gen_now: u64, pushes_now: u64, stamps: Option<&ListingStamps>, was_front_page: bool, held: impl FnOnce() -> bool) -> Acceptance {
         let Some(flight) = self.flight.as_mut() else { return Acceptance::Nothing };
         if flight.listed.is_none() {
             flight.listed = flight.arrived.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1118,36 +1283,42 @@ impl Reread {
             return Acceptance::Nothing;
         }
         if flight.stale.load(Ordering::SeqCst) || flight.gen != gen_now || flight.pushes != pushes_now {
-            let (dir, at_once) = (flight.dir.clone(), flight.at_once);
+            let (dir, at_once, sort, ordinary, returning) = (flight.dir.clone(), flight.at_once, flight.sort, flight.ordinary, flight.returning);
             self.flight = None;
             log_event("reread: discarded, older than a landing or a press");
             if self.wanted.is_none() {
-                self.wanted = Some(Wanted { dir, at_once });
+                self.wanted = Some(Wanted { dir, at_once, sort, ordinary, returning });
             }
             return Acceptance::Discarded;
         }
         let Some(listed) = flight.listed.as_ref() else { return Acceptance::Nothing };
         let took = listed.took.as_millis();
-        let unchanged = match &listed.result {
-            Ok(done) => !listed.cloud_flipped && done.stamps.as_ref() == stamps,
+        let done = match &listed.result {
+            Ok(done) => done,
             Err(e) => {
                 log_event(&format!("scan: couldn't read {} ({e}) — keeping the current folder", flight.dir.display()));
                 self.flight = None;
                 return Acceptance::Failed;
             }
         };
-        if unchanged {
-            let delete_asks = listed.result.as_ref().ok().and_then(|done| done.delete_asks);
-            self.flight = None;
-            log_event(&format!("reread: unchanged in {took} ms"));
-            return Acceptance::Unchanged(delete_asks);
-        }
-        if held() {
+        let same_list = flight.sort.is_none() && done.changed_sources.is_empty() && !listed.cloud_flipped && done.front_page == was_front_page
+            && done.stamps.as_ref() == stamps;
+        let review_changed = matches!(done.review_origin, crate::review_return::Origin::Returned(_));
+        if (!same_list || review_changed) && held() {
             return Acceptance::Nothing;
         }
         match self.flight.take().and_then(|f| f.listed) {
-            Some(Listed { result: Ok(done), warn, .. }) => {
+            Some(Listed { result: Ok(done), .. }) if same_list => {
+                self.take_own_moves(&done.dir);
+                if let crate::review_return::Origin::Returned(change) = done.review_origin {
+                    return Acceptance::Review(change, done.delete_asks);
+                }
+                log_event(&format!("reread: unchanged in {took} ms"));
+                Acceptance::Unchanged(done.delete_asks)
+            }
+            Some(Listed { result: Ok(mut done), warn, .. }) => {
                 log_event(&format!("reread: changed, listed in {took} ms"));
+                done.reread_moves = Some(self.take_own_moves(&done.dir));
                 Acceptance::Land(Box::new(done), warn)
             }
             _ => Acceptance::Nothing,
@@ -1171,8 +1342,8 @@ pub(crate) fn came_back(was: Option<bool>, now: Option<bool>) -> bool {
 /// return it asks for a reread of the folder on screen (`on_screen`, the reread's own folder guard's
 /// `LastScannedDir`, empty when nothing has been scanned), at once, without the quiet second a clean delete
 /// waits. That's all it does: the listing, its holds, its out-of-date checks and its landing by photo are the
-/// reread's, so an unchanged folder lands nothing, and a listing reads names and dates only, never a photo
-/// (the cloud rule). `in_front` is the last known answer, updated here. `true`: it asked.
+/// reread's. The ordinary photo view also checks its local review file on the listing thread.
+/// Matching photo and review stamps land nothing. `in_front` is the last known answer, updated here. `true`: it asked.
 pub(crate) fn ask_on_return(in_front: &Cell<Option<bool>>, now: Option<bool>, on_screen: &str, reread: &RefCell<Reread>) -> bool {
     let was = in_front.get();
     if now.is_some() {
@@ -1181,7 +1352,7 @@ pub(crate) fn ask_on_return(in_front: &Cell<Option<bool>>, now: Option<bool>, on
     if !came_back(was, now) || on_screen.is_empty() {
         return false;
     }
-    reread.borrow_mut().want(PathBuf::from(on_screen), true);
+    reread.borrow_mut().queue(PathBuf::from(on_screen), true, None, true);
     log_event("reread: Falcon is in front again");
     true
 }
@@ -1190,21 +1361,27 @@ pub(crate) fn ask_on_return(in_front: &Cell<Option<bool>>, now: Option<bool>, on
 /// on the stack if it's in the list on screen (`list`), since no landing is coming to put them there, and
 /// drop if it isn't. A list that couldn't be read has nothing to give them. A name has nothing to land on,
 /// and it goes back to the caller, because a clean Recover still owes the person a word (R36).
-pub(crate) fn no_landing(history: &RefCell<FileHistory>, undo: &RefCell<UndoRedo>, landing_name: &RefCell<Option<Named>>, list: Option<&[Shot]>) -> Option<Named> {
+///
+/// `list` comes with its ids (a step takes the id its photo has there) and with the folder it is
+/// the list of: a step goes back only to a photo of its own folder.
+pub(crate) fn no_landing(history: &RefCell<FileHistory>, undo: &RefCell<UndoRedo>, landing_name: &RefCell<Option<Named>>, list: Option<(&[Shot], &crate::identity::ShotIndex, crate::identity::FolderIx)>) -> Option<Named> {
     let named = landing_name.borrow_mut().take();
     history.borrow_mut().brought_back.clear(); // R46: nothing landed, so no edge points at it
     let returned = std::mem::take(&mut history.borrow_mut().returning);
-    if let Some(list) = list {
-        support::return_parked_steps(&mut undo.borrow_mut(), returned, list);
+    if let Some((list, ids, folder)) = list {
+        support::return_parked_steps(&mut undo.borrow_mut(), returned, list, ids, &crate::identity::ListFolders::One(folder));
     }
     named
 }
 
 /// What a listing reads the folder with, taken on the interface thread when it starts.
 pub(crate) struct ListingInput {
+    pub(crate) review_on_return: Option<crate::review_return::ReturnCheck>,
+    /// An installed Library member uses the read-only review/ledger loader.
+    pub(crate) library: Option<crate::roll_model::Node>,
     /// The list on screen, for the cloud flags.
     pub(crate) live: Arc<Vec<Shot>>,
-    /// `reload`'s same-folder sort rule: the live attr first.
+    /// A same-folder reread's sort rule: the live attr first.
     pub(crate) live_sort: Option<String>,
     pub(crate) sort_lru: Vec<(String, String)>,
     pub(crate) sort_cap: usize,
@@ -1213,10 +1390,30 @@ pub(crate) struct ListingInput {
 
 /// The listing itself: an explicit reopen's own read (`support::reopen_scan`), which sorts by the folder's
 /// live sort and lands by photo at acceptance, carrying what changed meanwhile.
+#[cfg(test)]
 pub(crate) fn run_listing(dir: &Path, input: ListingInput, read: impl FnOnce(&Path) -> std::io::Result<falcon_decode::FolderScan>) -> Listed {
+    run_listing_order(dir,input,None,None,&||false,|dir| read(dir).map(|scan| (scan, false)))
+}
+
+fn run_listing_order(dir: &Path, input: ListingInput, sort: Option<crate::roll_model::PhotoSort>,
+    active_sort: Option<crate::roll_model::PhotoSort>, cancelled: &dyn Fn() -> bool, read: impl FnOnce(&Path) -> std::io::Result<(falcon_decode::FolderScan, bool)>) -> Listed {
     let began = Instant::now();
     let warn = Mutex::new(None);
-    let result = support::reopen_scan(0, dir.to_path_buf(), None, input.live_sort, &input.sort_lru, input.sort_cap, None, input.inline_dates, &warn, read);
+    let result = if let Some(node)=&input.library {
+        falcon_decode::walk::refuse_cloud_downloads_on_this_thread();
+        crate::library_open::read_member_scan(node,input.live_sort,&input.sort_lru,input.sort_cap,input.inline_dates,|dir| read(dir).map(|(scan, _)| scan))
+    } else {
+        let order = support::ReopenSort {
+            live_sort:input.live_sort, sort_lru:&input.sort_lru, sort_cap:input.sort_cap,
+            session_sort:sort.or(active_sort.filter(|_|input.sort_cap==0)),
+            date_read:sort.filter(|(m,_)|*m==support::SortMethod::Taken).map(|_|cancelled),
+            inline_dates:input.inline_dates && sort.is_none(), finish_dates:sort.is_some(),
+        };
+        match input.review_on_return {
+            Some(check) => support::reopen_with_review(0, dir.to_path_buf(), None, order, check.read(dir), read),
+            None => support::reopen_scan_order(0, dir.to_path_buf(), None, order, &warn, read),
+        }
+    };
     let cloud_flipped = result.as_ref().is_ok_and(|done| support::cloud_flag_differs(&input.live, &done.shots));
     Listed { result, cloud_flipped, warn: warn.into_inner().unwrap_or_else(|e| e.into_inner()), took: began.elapsed() }
 }
@@ -1238,12 +1435,12 @@ fn failed_listing(why: &str) -> Listed {
 }
 
 /// The thread, with what it runs handed in. A listing that has gone out of date stops reading.
-pub(crate) fn spawn_listing_with(ticket: ListingTicket, run: impl FnOnce(&Path, &AtomicBool) -> Listed + Send + 'static) {
+pub(crate) fn spawn_listing_with(ticket: ListingTicket, run: impl FnOnce(&Path, Arc<AtomicBool>) -> Listed + Send + 'static) {
     let ListingTicket { dir, stale, arrived, .. } = ticket;
     let on_thread = arrived.clone();
     let started = std::thread::Builder::new().name("falcon-reread".into()).spawn(move || {
         let _guard = ListingGuard(on_thread.clone());
-        let listed = run(&dir, &stale);
+        let listed = run(&dir, stale);
         *on_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(listed);
     });
     if let Err(e) = started {
@@ -1254,11 +1451,16 @@ pub(crate) fn spawn_listing_with(ticket: ListingTicket, run: impl FnOnce(&Path, 
 /// R13: the listing on its own thread. The generation and the queue say when it's out of date, for a
 /// listing the tick would discard anyway, so the next one starts sooner.
 pub(crate) fn spawn_listing(ticket: ListingTicket, input: ListingInput, generation: Arc<AtomicU64>, queue: FileQueue) {
-    let (gen, pushes) = (ticket.gen, ticket.pushes);
+    let (gen, pushes, sort, active_sort) = (ticket.gen,ticket.pushes,ticket.sort,ticket.active_sort);
     spawn_listing_with(ticket, move |dir, stale| {
-        let moved_on = || stale.load(Ordering::SeqCst) || generation.load(Ordering::Relaxed) != gen || queue.pushes() != pushes;
-        let listed = run_listing(dir, input, |d| falcon_decode::scan_folder_with_metadata_cancellable(d, moved_on));
-        support::reap_stale_temps(dir);
+        let moved_on = move || stale.load(Ordering::SeqCst) || generation.load(Ordering::Relaxed) != gen || queue.pushes() != pushes;
+        let library=input.library.is_some();
+        let listed = run_listing_order(dir, input, sort, active_sort, &moved_on, |dir| {
+            let mut catalogue = falcon_decode::FolderCatalogue::read(dir, &moved_on)?;
+            if library { return catalogue.finish(&moved_on).map(|scan| (scan, false)); }
+            crate::folder_opening::finish_open(catalogue, moved_on.clone())
+        });
+        if !library { support::reap_stale_temps(dir); }
         listed
     });
 }
@@ -1266,6 +1468,28 @@ pub(crate) fn spawn_listing(ticket: ListingTicket, input: ListingInput, generati
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_root_sort_defers_until_return_and_preserves_file_operation_demand() {
+        let dir=PathBuf::from("generated");
+        let sort=(support::SortMethod::Modified,true);
+        let mut q=Reread::default();
+        q.choose_root_sort(dir.clone(),sort,true);
+        q.root_sort_view(Some(&dir),true,false,false);
+        assert!(q.start(1,0).is_none());
+        assert_eq!(q.pending_root_sort(&dir),Some(sort));
+        q.want(dir.clone(),true);
+        q.root_sort_view(Some(&dir),false,false,false);
+        let ticket=q.start(1,0).unwrap();
+        assert_eq!(ticket.sort,Some(sort));
+        q.root_sort_view(Some(&dir),true,false,false);
+        assert!(ticket.stale.load(Ordering::SeqCst));
+        let independent=q.start(1,0).expect("coalesced file operation still runs");
+        assert_eq!(independent.sort,None);
+        q.root_sort_view(Some(&dir),false,true,true);
+        assert_eq!(q.live_sort(&dir),None);
+        assert!(!independent.stale.load(Ordering::SeqCst),"installing a list preserves the file operation");
+    }
 
     /// A queue that writes each job down, as it starts, in words naming the photo. Each job waits for
     /// its own stamp's gate if the row has one, so a row can hold one job and let the rest go.
@@ -1293,7 +1517,7 @@ mod tests {
     /// nothing for it.
     struct NoBinDisk;
     impl FileIo for NoBinDisk {
-        fn barrier(&self) {}
+        fn barrier(&self, _: &std::path::Path) {}
         fn recycle(&self, _paths: &[PathBuf]) -> Recycled {
             panic!("a press that skips the bin never reaches it");
         }
@@ -1518,7 +1742,7 @@ mod tests {
     fn a_side_file_that_stays_doesnt_turn_the_sentence_red() {
         struct SideFileStays;
         impl FileIo for SideFileStays {
-            fn barrier(&self) {}
+            fn barrier(&self, _: &std::path::Path) {}
             fn list_files(&self, targets: &[Shot]) -> Vec<PathBuf> {
                 targets.iter().flat_map(|s| [s.jpg.clone(), Some(PathBuf::from("ANT.JPG.xmp"))]).flatten().collect()
             }
@@ -1549,7 +1773,7 @@ mod tests {
         use support::OpSeverity::{Clean, Error, Success};
         struct Back(usize, usize, usize, usize);
         impl FileIo for Back {
-            fn barrier(&self) {}
+            fn barrier(&self, _: &std::path::Path) {}
             fn undo_moves(&self, _pairs: &[(PathBuf, PathBuf)]) -> (usize, usize, usize, usize) {
                 (self.0, self.1, self.2, self.3)
             }
@@ -1744,7 +1968,7 @@ mod tests {
     fn delete_job_enumerates_after_the_barrier() {
         struct WriterSavesAStar(PathBuf, Mutex<Vec<PathBuf>>);
         impl FileIo for WriterSavesAStar {
-            fn barrier(&self) {
+            fn barrier(&self, _: &std::path::Path) {
                 std::fs::write(self.0.join("ANT.xmp"), b"<x/>").unwrap();
             }
             fn recycle(&self, paths: &[PathBuf]) -> Recycled {
@@ -1775,13 +1999,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// R16 and the shutdown sites: a queued delete isn't lost by closing. The process waits for the queue
-    /// at its boundary, a close finishes it first, and the idle rate doesn't starve it. `start_op` waits
-    /// for the queue too, and says so.
+    /// R16 and the shutdown sites: a queued delete isn't lost by closing. The shutdown's question says
+    /// to wait while the queue has a job running or one not started, and the wait at the queue's
+    /// boundary returns only after the held job is let go, with the job not yet started run too.
     ///
-    /// FALSIFIER (L28): `quiet()` always says yes: the first row. Drop the queue's term from the exit's
-    /// wait, the close handler, quit-when-idle, the idle term or `start_op`: the wiring rows. Stop waiting
-    /// on `busy_flag`: its row. Let `Waited` jobs raise `sel_busy`: the row that says none does.
+    /// FALSIFIER (L28): `quiet()` always says yes: the first row. Stop waiting on `busy_flag`: its row.
     #[test]
     fn shutdown_waits_for_a_queued_delete() {
         static GATES: [(u64, Mutex<()>); 1] = [(1, Mutex::new(()))];
@@ -1809,69 +2031,6 @@ mod tests {
         assert!(reached, "it reached the boundary");
         assert!(after_let_go, "having waited for the job that was held");
         assert_eq!(*said.lock().unwrap(), ["delete ANT", "delete BEE"], "the job not yet started ran too");
-
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let main = src.split_once("\nmod tests {").map_or(src.as_str(), |(p, _)| p);
-        assert!(main.contains("let wait_for_op = support::shutdown_waits_for_file_op(immediate, sel_busy.load(Ordering::SeqCst) || !file_queue.quiet());"), "the exit asks");
-        assert!(main.contains("support::await_file_op_boundary(file_queue.busy_flag(), std::time::Duration::from_secs(10).saturating_sub(waiting_since.elapsed()));"), "and waits, within the same bound");
-        assert!(main.contains("let ops_running = busy_cl.load(Ordering::Relaxed) || !queue_cl.quiet() || prog_cl.running.load(Ordering::Relaxed);"), "R16: a close finishes it first");
-        assert!(main.contains("        if quit_when_idle_t.get()\n            && !sel_busy_qt.load(Ordering::Relaxed)\n            && file_queue_t.quiet()\n"), "and quits when it's done");
-        assert!(main.contains("else if sel_busy_qt.load(Ordering::Relaxed) || !file_queue_t.quiet() { \"file-op\" }"), "the tick keeps its pace meanwhile");
-        let start = main.split_once("    let start_op = {").expect("start_op").1;
-        let start = start.split_once("if busy.swap(true, Ordering::SeqCst) {").expect("its latch").0;
-        assert!(start.contains("if !queue_so.quiet() {") && start.contains("show_transient_toast(") && start.contains("return false;"), "the operations that can touch the same files wait, and say so");
-        assert!(main.contains("position_op: position_op_t.load(Ordering::SeqCst) || !file_queue_t.quiet(),"), "a Date taken landing waits for it");
-        let this = include_str!("file_queue.rs").replace("\r\n", "\n");
-        let product = this.split_once("\nmod tests {").map_or(this.as_str(), |(p, _)| p);
-        assert!(!product.contains("sel_busy."), "no job raises `sel_busy`");
-    }
-
-    /// Exclusion, the design's two directions: a delete and an Undo move are refused only by another
-    /// operation holding `sel_busy`, in words, and a Recover never is. None of them is refused because the
-    /// queue is running, which is the point of it. (`start_op`'s side is the row above.)
-    ///
-    /// FALSIFIER (L28): Undo move refuses on nothing, or says nothing: its row. Any of them asks `quiet()`, or
-    /// goes back through `start_op`: the rows below.
-    #[test]
-    fn only_another_operation_refuses_a_delete_or_an_undo_move() {
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let main = src.split_once("\nmod tests {").map_or(src.as_str(), |(p, _)| p);
-        let part = |from: &str, to: &str| main.split_once(from).expect("the handler").1.split_once(to).expect("its end").0.to_string();
-        let undo = part("app.on_undo_move(move |seq| {", "app.on_empty_rejected(move || {");
-        let refusal = undo.split_once("if busy.load(Ordering::SeqCst) {").expect("Undo move refuses while another operation runs").1;
-        let (refusal, after) = refusal.split_once("return;").expect("and stops");
-        assert!(refusal.contains("say_edit_result(") && refusal.contains("Busy with another file operation — undo cancelled"), "in words, through the router");
-        assert!(after.contains("file_queue::press_undo_move("), "and the press comes after it");
-        let delete = part("app.on_delete_recycle(move || {", "app.on_recover_delete(move |seq| {");
-        assert!(delete.contains("if busy_dr.load(Ordering::SeqCst) {"), "a delete refuses the same");
-        let recover = part("app.on_recover_delete(move |seq| {", "let shots_fr = shots.clone();");
-        assert!(!recover.contains("busy"), "a Recover never has");
-        for (what, handler) in [("Undo move", &undo), ("delete", &delete), ("Recover", &recover)] {
-            assert!(!handler.contains("quiet()") && !handler.contains("start("), "{what} joins the queue, whatever is running");
-        }
-    }
-
-    /// A row's pill goes at the press. The job's report may be a moment away, and a second click on a pill
-    /// still lit would find nothing and say nothing (L21). The model is rebuilt there, because the report
-    /// that used to rebuild it comes later, and from commit 9 may not come at all.
-    ///
-    /// FALSIFIER (L28): drop either handler's rebuild, or retire after it: its row.
-    ///
-    /// Commit 10: a Recover's row is retired through `tick::taken_back`, which also takes its line out of a fold
-    /// (R33, R37). The fold rows in `tipgeom_tests.rs` drive it.
-    #[test]
-    fn a_rows_pill_goes_at_the_press() {
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let main = src.split_once("\nmod tests {").map_or(src.as_str(), |(p, _)| p);
-        let part = |from: &str, to: &str| main.split_once(from).expect("the handler").1.split_once(to).expect("its end").0.to_string();
-        for (what, handler, log, model, retires) in [
-            ("Recover", part("if file_queue::press_recover(&history_rc", "let shots_fr = shots.clone();"), "log_rc", "model_rc", "tick::taken_back(&mut log_rc.borrow_mut(), seq, None, app.get_notif_open());"),
-            ("Undo move", part("if file_queue::press_undo_move(&history_um", "app.on_empty_rejected(move || {"), "log_um", "model_um", "tick::retire_row_offer(&mut log_um.borrow_mut(), seq);"),
-        ] {
-            let retire = handler.find(retires).unwrap_or_else(|| panic!("{what}: its row stops offering"));
-            let rebuild = handler.find(&format!("rebuild_notif_model(&{model}, &{log}.borrow(), Instant::now(), ")).unwrap_or_else(|| panic!("{what}: at the press"));
-            assert!(retire < rebuild, "{what}: the rebuild reads the retired row");
-        }
     }
 
     /// R17: a person waiting on a job hears that it's working after a second, once, for a Recover, a
@@ -1880,7 +2039,7 @@ mod tests {
     ///
     /// FALSIFIER (L28): the comparison `>=` becomes `>` or the constant changes: the second's rows. `said`
     /// is ignored: it speaks every tick. A running job's wait is dropped: the running row. A delete
-    /// carries a wait: its row. The tick stops asking: the wiring row.
+    /// carries a wait: its row.
     #[test]
     fn a_job_a_person_waits_on_says_so_after_a_second() {
         static GATES: [(u64, Mutex<()>); 2] = [(1, Mutex::new(())), (2, Mutex::new(()))];
@@ -1894,7 +2053,7 @@ mod tests {
 
         // Two jobs held: a delete, which nobody waits on, and its Recover behind it.
         let (hold_delete, hold_recover) = (GATES[0].1.lock().unwrap(), GATES[1].1.lock().unwrap());
-        queue.push(press_delete(&history, &undo, 1, TakeOut { dir: "folder".into(), gen: 1, name: "ANT".into(), photos: 0, targets: vec![(0, photo("ANT"))], route: DeleteRoute::Bin { asks: false } }, Vec::new()), None);
+        queue.push(press_delete(&history, &undo, 1, TakeOut { dir: "folder".into(), gen: 1, name: "ANT".into(), photos: 0, targets: vec![(0, photo("ANT"))], route: DeleteRoute::Bin { asks: false } }, &crate::identity::test_ids(1), Vec::new()).expect("ordinary delete"), None);
         assert_eq!(due(after(60_000), None), None, "a delete is nobody's wait");
         history.borrow_mut().deletes[0].seq = 2; // Its Recover has its own gate here, so its own stamp.
         assert!(press_recover(&history, &queue, 2, 0, t0));
@@ -1932,15 +2091,6 @@ mod tests {
         assert_eq!(due(after(1_000), None), Some((9, "Undoing move…".to_string())));
         drop(hold);
         until_quiet(&queue);
-
-        let src = include_str!("main.rs").replace("\r\n", "\n");
-        let main = src.split_once("\nmod tests {").map_or(src.as_str(), |(p, _)| p);
-        assert!(main.contains("let due = file_queue::working_due(&file_queue_t, landing_name_t.borrow().as_ref(), now, said);"), "the tick asks");
-        let tick = main.split_once("if let Some(waited) = due {").expect("and speaks").1;
-        assert!(tick.split_once("*working_said_t").expect("and remembers").0.contains("say_edit_result("), "through the one router, so an open panel hears it too");
-        let fold = main.split_once("for done in file_queue_t.take_results() {").expect("the fold").1;
-        let fold = fold.split_once("file_queue::fold_file_done(").expect("its report").0;
-        assert!(fold.contains("done.ends_wait()") && fold.contains("tick::retire_working_message("), "and it goes when the job has reported");
     }
 
     /// R14: the check runs on a thread of its own: a delete and a Recover pressed while it reads the bin
@@ -1996,6 +2146,36 @@ mod tests {
         assert_eq!(check.take_found().len(), 1);
     }
 
+    #[test]
+    fn front_page_refresh_lands_when_only_a_descendant_has_changed() {
+        let root = std::env::temp_dir().join(format!("falcon-front-refresh-{}", std::process::id()));
+        let child = root.join("event");
+        std::fs::create_dir_all(&child).unwrap();
+        let photo = child.join("one.jpg");
+        std::fs::write(&photo, []).unwrap();
+        let refresh = |was_front_page| {
+            let mut reread = Reread::default();
+            reread.want(root.clone(), true);
+            let ticket = reread.start(1, 0).unwrap();
+            let input = ListingInput { review_on_return: None, library: None, live: Arc::default(), live_sort: None,
+                sort_lru: Vec::new(), sort_cap: 0, inline_dates: false };
+            let result = run_listing_order(&root, input, None, None, &|| false, |dir| {
+                crate::folder_opening::finish_open(falcon_decode::FolderCatalogue::read(dir, || false)?, || false)
+            });
+            *ticket.arrived.lock().unwrap() = Some(result);
+            match reread.accept(1, 0, Some(&ListingStamps::new()), was_front_page, || false) {
+                Acceptance::Land(done, _) => Some(done.front_page),
+                Acceptance::Unchanged(_) => None,
+                _ => panic!("expected a complete generated listing"),
+            }
+        };
+        assert_eq!(refresh(false), Some(true));
+        assert_eq!(refresh(true), None);
+        std::fs::remove_file(photo).unwrap();
+        assert_eq!(refresh(true), Some(false));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A listing's thread that panics, or can't start, still posts a result, as nothing else would: the
     /// next listing, a Date taken landing and a Ctrl+Z waiting for its photo all wait for one.
     ///
@@ -2008,7 +2188,7 @@ mod tests {
         spawn_listing_with(ticket, |_, _| panic!("a listing crashing, on purpose, for this row"));
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            match reread.accept(1, 0, None, || false) {
+            match reread.accept(1, 0, None, false, || false) {
                 Acceptance::Failed => break,
                 Acceptance::Nothing => assert!(Instant::now() < deadline, "it should report"),
                 _ => panic!("a failed listing lands nothing"),

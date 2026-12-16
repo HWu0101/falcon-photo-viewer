@@ -9,7 +9,7 @@
 //! codec-dependent test opens with [`heic_shots_or_skip`], which prints exactly why it skipped.
 //!
 //! The corollary: a green run on a codec-less box proves NOTHING about S1/S2. The pure-arithmetic
-//! rows below (`scaled_dims_matches_resize_to_long`, `classic_switch_reads_only_the_exact_flag`)
+//! rows below (such as `scaled_dims_matches_resize_to_long`)
 //! are the part that runs everywhere, and they are written to carry the invariants that CAN be
 //! stated without pixels.
 
@@ -1352,20 +1352,6 @@ fn resize_rgb_to_long_for_test(rgb: Vec<u8>, w: u32, h: u32, long: u32) -> (Vec<
     downscale_rgb(rgb, w, h, long)
 }
 
-/// The one-switch revert's PARSE, tested without touching the process environment (the live reader
-/// is a `OnceLock`, so a test that set the variable would poison every later test in the binary).
-///
-/// FALSIFIER (L28): accept any non-empty value (`"0"`, `"false"`, `"no"`) and the negative rows
-/// fail — a user who wrote `FALCON_CLASSIC_HEIC=0` meaning "off" would silently get the old slow
-/// paths and conclude the round did nothing.
-#[test]
-fn classic_switch_reads_only_the_exact_flag() {
-    assert!(classic_heic_from_env(Some("1")), "the documented ON value");
-    for off in [None, Some(""), Some("0"), Some("true"), Some("yes"), Some("2"), Some(" 1")] {
-        assert!(!classic_heic_from_env(off), "{off:?} must not arm the revert");
-    }
-}
-
 // ─────────────────────────── v0.8.148 (E5): THE HARDWARE-LANE ROUTER ───────────────────────────
 //
 // These rows are about the ROUTER, not the decoder. The decoder is E3's and is gated by
@@ -1517,14 +1503,3 @@ fn a_declined_file_still_decodes_through_wic_and_says_so() {
     }
 }
 
-/// v0.8.148 (E5): the tier predicate itself, stated once where it lives. The rows above prove the
-/// ladder honours it; this proves it says what the plan's E5 charter requires.
-#[test]
-fn the_thumb_tier_is_not_a_hardware_lane_tier() {
-    assert!(hw_heic_lane_applies(Lane::Fast));
-    assert!(hw_heic_lane_applies(Lane::Native));
-    assert!(
-        !hw_heic_lane_applies(Lane::Thumb),
-        "thumbs keep the S1 embedded-preview door — 58 ms of hardware decode is not a thumb budget"
-    );
-}

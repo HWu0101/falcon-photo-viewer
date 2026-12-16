@@ -1,0 +1,46 @@
+// Test-only probe (glass trial, branch claude/glass-trial, step 3): the production cull row and a bare
+// focus badge, with what they paint exposed, so the rig can pin the opened panel's lit armed row (rest
+// faces, deeper inks, no halos, no star pill) and the left pill's zoom ink against today's.
+import { CullActionRow } from "../../ui/hud.slint";
+import { FocusBadge } from "../../ui/controls.slint";
+
+export component GlassRowProbe inherits Window {
+    width: 420px; height: 120px;
+    in property <bool> bulk-armed: false;
+    in property <bool> lit: false;
+    in property <bool> clean: false;
+    in property <bool> flagged: false;
+    in property <bool> bare: false;
+    in property <bool> compact: false;
+    in property <bool> host-ink: false;
+    in property <brush> bare-ink;
+    in property <int> pct: 23;
+    in property <float> zoom: 1.0;
+    in property <bool> detail-live: true;
+    out property <brush> flag-face: r.flag-face;
+    out property <color> flag-ink: r.flag-ink;
+    out property <color> flag-halo: r.flag-halo;
+    out property <brush> rej-face: r.rej-face;
+    out property <color> rej-ink: r.rej-ink;
+    out property <color> rej-halo: r.rej-halo;
+    out property <bool> stars-pill: r.stars-pill;
+    out property <color> flag-rim: r.flag-rim;
+    out property <color> rej-rim: r.rej-rim;
+    // Where Reject starts in the row (Flag's hug and the gap), so a row can put the pointer on it in both states.
+    out property <length> rej-x: r.flag-w + r.gap-w;
+    out property <brush> word-ink: b.word-ink;
+    out property <brush> num-ink: b.num-ink;
+    out property <brush> badge-face: b.face;
+    out property <bool> badge-solid: b.face-solid;
+    r := CullActionRow {
+        x: 0px; y: 0px; width: 400px;
+        bulk-armed: root.bulk-armed; lit: root.lit; clean: root.clean; flagged: root.flagged;
+        bulk-flag-label: "Flag 12"; bulk-reject-label: "Reject 12";
+    }
+    b := FocusBadge {
+        x: 0px; y: 70px;
+        bare: root.bare; bare-ink: root.bare-ink; compact: root.compact; host-ink: root.host-ink;
+        width: self.fit-width;
+        pct: root.pct; zoom: root.zoom; detail-live: root.detail-live;
+    }
+}

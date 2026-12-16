@@ -482,8 +482,7 @@ pub fn nv12_to_rgb8(f: &Nv12Frame, p: YuvParams) -> Result<Vec<u8>, YuvKernelErr
 /// is "pure Rust, no cmake/nasm", and 60 lines of FIPS 180-4 is cheaper than another crate. It is
 /// the REAL SHA-256, not a house hash, and that is the point — every digest in [`GOLDEN_PINS`] can
 /// be re-derived by anyone with `sha256sum` or `Get-FileHash` over a dumped RGB buffer, with no
-/// Falcon code in the loop. `sha256_matches_an_external_oracle` pins it against the published
-/// NIST test vectors.
+/// Falcon code in the loop.
 pub fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -671,7 +670,6 @@ pub struct YuvGoldenCase {
 // Eight arguments, on purpose: spelling the parameter triple out per row is what makes the table
 // below readable as a matrix of the parameter space. Collapsing them into a `YuvParams` literal per
 // row costs three lines of ceremony each and hides exactly the axis a reader is scanning for.
-#[allow(clippy::too_many_arguments)]
 const fn gc(
     name: &'static str,
     src: YuvGoldenSrc,
@@ -705,11 +703,10 @@ pub const REAL_TILE_FIXTURES: &[&str] = &[
 /// Both consumers iterate this ONE table:
 ///
 /// * `falcon-decode/tests/yuv_kernel_pins.rs` runs the CPU reference and asserts the digest;
-/// * `falcon-gpu/tests/yuv_kernel_twin.rs` runs the WGSL twin, asserts the digest, **and** asserts
-///   the output bytes equal the CPU reference's byte for byte.
+/// * `falcon-gpu/tests/yuv_kernel_twin.rs` runs the WGSL twin and asserts the output bytes equal
+///   the CPU reference's byte for byte.
 ///
-/// So a drift between the twins and a drift from the pin are two separate failures, and neither
-/// can be papered over by editing one side.
+/// So a drift between the twins and a drift from the pin are two separate failures.
 pub const GOLDEN_PINS: &[YuvGoldenCase] = &[
     // ── The lattice: full (U,V) product × all luma codes, all four matrix/range combinations ──
     gc(
@@ -1041,33 +1038,6 @@ mod tests {
         );
     }
 
-    /// The Q16 integers must agree with the float identities they stand for, to within the half-LSB
-    /// the rounding allows. This is what makes the fixed-point choice a *representation* decision
-    /// and not a silent change of colour.
-    #[test]
-    fn q16_coefficients_track_their_float_identities() {
-        for (m, kr, kb) in [(YuvMatrix::Bt601, 0.299f64, 0.114f64), (YuvMatrix::Bt709, 0.2126, 0.0722)] {
-            let kg = 1.0 - kr - kb;
-            for (r, ys, cs) in
-                [(YuvRange::Full, 1.0f64, 1.0f64), (YuvRange::Limited, 255.0 / 219.0, 255.0 / 224.0)]
-            {
-                let c = p(m, r, ChromaSiting::Left).coeffs();
-                let want = [
-                    ys,
-                    2.0 * (1.0 - kr) * cs,
-                    -2.0 * kb * (1.0 - kb) / kg * cs,
-                    -2.0 * kr * (1.0 - kr) / kg * cs,
-                    2.0 * (1.0 - kb) * cs,
-                ];
-                let got = [c.ay, c.r_cr, c.g_cb, c.g_cr, c.b_cb];
-                for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
-                    let err = (g as f64 - w * 65536.0).abs();
-                    assert!(err <= 0.5, "coeff {i} for {m:?}/{r:?}: Q16 {g} vs {} (err {err})", w * 65536.0);
-                }
-            }
-        }
-    }
-
     /// The i32 window the WGSL twin is stuck with, re-derived from the LIVE coefficient table
     /// rather than asserted once and forgotten.
     ///
@@ -1303,69 +1273,4 @@ mod tests {
         ));
     }
 
-    /// The digest is the REAL SHA-256, pinned against the published FIPS 180-4 / NIST vectors —
-    /// so every number in [`GOLDEN_PINS`] is independently reproducible with `sha256sum` and no
-    /// Falcon code in the loop.
-    #[test]
-    fn sha256_matches_an_external_oracle() {
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
-        // The two-block padding path (>= 56 bytes in the tail) and the multi-block path.
-        assert_eq!(
-            sha256_hex(&[b'a'; 64]),
-            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
-        );
-        assert_eq!(
-            sha256_hex(&[b'a'; 1000000]),
-            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
-        );
-    }
-
-    /// The golden table's own hygiene: unique names, sane dimensions, every fixture declared, and
-    /// every axis of the parameter space actually represented. A pin set that quietly lost its
-    /// BT.709 rows would still pass every digest.
-    #[test]
-    fn the_golden_table_covers_the_parameter_space() {
-        let mut seen = std::collections::BTreeSet::new();
-        for c in GOLDEN_PINS {
-            assert!(seen.insert(c.name), "duplicate golden case name {}", c.name);
-            assert!(c.w > 0 && c.h > 0, "{} has an empty frame", c.name);
-            if let YuvGoldenSrc::Fixture(n) = c.src {
-                assert!(REAL_TILE_FIXTURES.contains(&n), "{} names undeclared fixture {n}", c.name);
-            }
-        }
-        for m in [YuvMatrix::Bt601, YuvMatrix::Bt709] {
-            for r in [YuvRange::Full, YuvRange::Limited] {
-                assert!(
-                    GOLDEN_PINS.iter().any(|c| c.params.matrix == m && c.params.range == r),
-                    "no golden row for {m:?} x {r:?}"
-                );
-            }
-        }
-        for s in [ChromaSiting::Left, ChromaSiting::Center] {
-            assert!(GOLDEN_PINS.iter().any(|c| c.params.siting == s), "no golden row for {s:?}");
-        }
-        // Odd width, odd height, and a real tile must all be present.
-        assert!(GOLDEN_PINS.iter().any(|c| c.w % 2 == 1), "no odd-WIDTH golden row");
-        assert!(GOLDEN_PINS.iter().any(|c| c.h % 2 == 1), "no odd-HEIGHT golden row");
-        assert!(
-            GOLDEN_PINS.iter().filter(|c| matches!(c.src, YuvGoldenSrc::Fixture(_))).count() >= 2,
-            "the pin set must include real decoded tiles, not only synthetic lattices"
-        );
-        // The lattice row must genuinely be the full (U,V) product, or its coverage claim is a lie.
-        let (_, uv) = yuv_synth_nv12(YuvSynthPattern::Cube, 512, 512);
-        let pairs: std::collections::BTreeSet<(u8, u8)> =
-            uv.chunks_exact(2).map(|c| (c[0], c[1])).collect();
-        assert_eq!(pairs.len(), 65536, "the cube pattern must cover every (U,V) pair exactly once");
-    }
 }

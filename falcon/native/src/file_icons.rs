@@ -1,6 +1,6 @@
 //! Packaged shell icons. Extension routing does not open or classify any photo.
-#[allow(dead_code)]
 #[cfg(any(windows, test))]
+#[cfg_attr(all(windows, not(test)), expect(dead_code, reason = "the Windows app reads only the extensions; the resource list is the build script's and the tests'"))]
 mod catalog {
     include!("../assets/icons/catalog.rs");
 }

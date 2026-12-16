@@ -1,0 +1,294 @@
+// THE FOLDER STEP'S SHARED PARTS (stage 6, 29 November 2026): what Falcon draws ABOUT A FOLDER IT HAS NOT OPENED, from
+// one `FolderLine` (structs.slint; the folder facts' contract, `CONTRACT-STAGE6-folder-facts.md`: the interface never
+// lists a folder, reads a review file or decodes a cover itself, it draws what the folder facts service sent).
+// Three parts, each ONE component for every surface that shows it (docs/development/interface-kinds.md):
+//
+// - `MarksBar`: the grey bar with a folder's pick and reject marks (the owner, 27 November 2026: "the new design should
+//   be the thin white rectangle" with blue pick marks and red reject marks). In the title bar's folder menu's rows
+//   today; the front page's cards mount the same component at their own size.
+// - `FolderRow`: one folder as a row of a menu (a thumbnail, the name, the marks bar, the photo count). In the title
+//   bar's folder menu today.
+// - `FolderOverview`: the folder overview of the Sort menu (the list the counter counts, as one row of marks bars
+//   with a line at the photo on screen that is dragged like a small scroll bar).
+
+import { Theme, Tip, Gesture } from "theme.slint";
+import { JumpThumb } from "widgets.slint";
+import { FolderCellGlyph } from "glyphs.slint";
+import { FolderMark, FolderLine, OverviewBar, OverviewLabel } from "structs.slint";
+
+// THE MARKS BAR: a grey bar as wide as its host makes it, and on it one thin mark a marked photo, each the bar's full
+// height: a pick in the accent blue, a reject in the danger red, at `FolderMark.at` along the bar (0 = the folder's
+// first photo, 1 = its end; the mark's left edge runs from the bar's left edge to one mark's width before its right
+// edge, so a mark at 0 and a mark at 1 both lie whole inside the bar). A folder with nothing marked is the plain bar.
+// Its two sizes on the owner's boards (the defaults are the menu's):
+//   in a menu's folder row   90 x 4, the marks 1.5 wide
+//   on a folder card         480 x 6, the marks 2 wide     (`width`, `height`, `mark-width` at the mount)
+// The marks are drawn in the list's order, so where two fall on one place the later one shows. The feeder thins the
+// list to what the widest bar that draws it can show (one mark a real pixel at most), so a folder of thousands of
+// marked photos never makes thousands of marks here.
+// DECLARED OPTIONS FOR THE SORT MENU'S FOLDER OVERVIEW (30 November 2026; the owner's pick "1a": a bar 28 high, its
+// marks 2 x 16 centred in its height, a darker track, and the part before the photo on screen in a lighter grey), each
+// with today's bar as its default, so the three other mounts pass nothing:
+//   `mark-height`   the marks' height, centred in the bar's (below 0: the bar's full height)
+//   `corner`        the bar's corner
+//   `track`         the bar's own ink
+//   `filled`        the part of the bar, from its left edge, drawn in `fill-ink` under the marks (0 to 1; 0: none)
+export component MarksBar inherits Rectangle {
+    in property <[FolderMark]> marks;
+    in property <length> mark-width: 1.5px;
+    in property <length> mark-height: -1px;
+    in property <length> corner: 2px;
+    in property <brush> track: Theme.marks-track;
+    in property <float> filled: 0;
+    in property <brush> fill-ink: transparent;
+    property <length> mark-h: root.mark-height < 0px ? root.height : root.mark-height;
+    width: 90px; height: 4px;
+    border-radius: root.corner;
+    clip: true;
+    background: root.track;
+    if root.filled > 0 : fill := Rectangle {
+        x: 0px; y: 0px; width: root.width * min(1, root.filled); height: root.height;
+        background: root.fill-ink;
+    }
+    for m in root.marks : mark := Rectangle {
+        x: max(0, min(1, m.at)) * (root.width - root.mark-width);
+        y: (root.height - root.mark-h) / 2; width: root.mark-width; height: root.mark-h;
+        background: m.reject ? Theme.danger : Theme.accent;
+    }
+}
+
+// THE FOLDER OVERVIEW OF THE SORT MENU (stage 6, 30 November 2026). The owner, 18 November 2026: "this line here need
+// to be interactable and works like a mini scroll bar/jump menu"; 30 November 2026, the picks "1a, 2a, 3a" on the
+// sketches, and what it covers: "the current big folder the sort button's n/total count comes from, one for whole
+// list, stay open until clicked elsewhere, yes" (the Library's Sort menu has it too).
+// WHAT IT DRAWS, all from Rust (`sort_overview/panel.rs`, which reads the overview's data, `sort_overview.rs`):
+//   the heading       the list's top folder's name (bold) and "N photos" at the right
+//   the bars          ONE row: one `MarksBar` a folder of the list the counter counts, in the list's order, each as
+//                     long as its share of the photos (`bars`: Rust lays them out in `room`, the row's width, which it
+//                     reads from here); one bar for the whole list in Merged order and in the Library's Timeline
+//   the names         with more than one folder (`labelled`), under the bars: a folder's name and its count where
+//                     they have room (`labels`: Rust measures them and leaves out a name that has none)
+//   the line          white, 2 x 40, at the photo on screen (`line-bar`, `line-at`: the bar and the place along it,
+//                     0 to 1); the bars before it are filled, its own bar up to it ("looked at")
+// THE LINE IS A HANDLE (2a). The pointer on it: 4 px wide, and the tooltip "{folder} · {n} of {count}" (the folder's
+// own numbers) under it through the app's `Tip`, after the tooltips' usual wait. A press on the line holds it
+// (`seek(x, 1)`); a press elsewhere on a bar jumps there (`seek(x, 0)`); each move while held is `seek(x, 2)` and the
+// release `seek(x, 3)`, also with no movement and also when the hold is lost: x is the pointer's place in the bars'
+// row, and Rust finds the bar under it. A press on the line may land up to 4 px beside its centre, which on narrow
+// bars is another folder: that distance (`grab-dx`) is taken off every x of the hold, so the hold starts on the
+// line's own bar and place, a release with no movement lands on the same photo and a drag moves the line by the
+// pointer's own movement. While held the line keeps its 4 px and the tooltip shows at once (`Tip.now`)
+// and follows the line. Rust draws the line where the data says, so it stays under the pointer during a drag.
+// IN A MENU'S SCROLL BODY the row must not lose its drag to the scroll, nor get its press 100 ms late: `grip(true)`
+// says, in the same instant a pointer moves onto the bars' band, that the body must stand still (`MenuPanel.still`),
+// and `grip(false)` when the pointer has left and nothing is held. The window clears what this element cannot when
+// it goes with its menu mid-drag (Slint runs no handler then): the tooltip it owns (`tip-owned`) and the grip.
+// SIZES (the picked frame; where it gives none, the menu rows' own): the menu rows' side padding; the heading's top
+// 11, the bars 38 to 66, the line 32 to 72, the names' top 74; 100 high with the names, 82 without; 4 px corners.
+export component FolderOverview inherits Rectangle {
+    in property <string> heading;
+    in property <int> total;
+    in property <[OverviewBar]> bars;
+    in property <bool> labelled;
+    in property <[OverviewLabel]> labels;
+    in property <int> line-bar: -1;
+    in property <float> line-at;
+    // The photo on screen's number in its own bar, from 1 (the tooltip's n).
+    in property <int> line-n;
+    // The display's scale: the line stands on whole screen pixels.
+    in property <float> sf: 1;
+    // The tooltip's words while this element owns the tooltip ("" otherwise): the window clears them on close.
+    in-out property <string> tip-owned;
+    callback seek(x: length, phase: int);
+    callback grip(on: bool);
+    // The bars' row: what Rust lays the bars out in.
+    out property <length> room: root.width - 2 * root.side;
+
+    // The menu rows' side padding at `edge-to-edge` (`MenuItem`: `Theme.space-2h` + 3 px).
+    property <length> side: Theme.space-2h + 3px;
+    property <OverviewBar> cur: root.bars[root.line-bar];
+    property <bool> line-shown: root.line-bar >= 0 && root.line-bar < root.bars.length;
+    // The line's centre in the bars' row.
+    property <length> line-cx: root.cur.x + root.cur.w * max(0, min(1, root.line-at));
+    property <bool> held: false;
+    // How far from the line's centre the pointer pressed the line (0 for a press on a bar), for the whole hold.
+    property <length> grab-dx;
+    property <bool> line-hot: root.held || ta.over-line;
+    property <length> line-w: root.line-hot ? 4px : 2px;
+    property <bool> tip-on: root.line-shown && root.line-hot;
+    property <string> tip-text: @tr("falcon" => "{0} · {1} of {2}", root.cur.name, root.line-n, root.cur.photos);
+    function tip-sync() {
+        if (root.tip-on) {
+            Tip.text = root.tip-text;
+            root.tip-owned = root.tip-text;
+            Tip.cx = ta.absolute-position.x + root.line-cx;
+            Tip.cy = ta.absolute-position.y + ta.height + 3px;
+            Tip.above = false;
+            Tip.left = false;
+            Tip.now = root.held;
+        } else {
+            if (Tip.text == root.tip-owned) { Tip.text = ""; }
+            Tip.cy = 0px;
+            root.tip-owned = "";
+        }
+    }
+    changed tip-on => { root.tip-sync(); }
+    changed tip-text => { if (root.tip-on) { root.tip-sync(); } }
+    changed line-cx => { if (root.tip-on) { root.tip-sync(); } }
+    changed held => { if (root.tip-on) { root.tip-sync(); } }
+
+    height: root.labelled ? 100px : 82px;
+    name := Text {
+        x: root.side; y: 11px;
+        width: max(0px, root.room - count.width - 8px);
+        text: root.heading;
+        color: Theme.text;
+        font-size: Theme.font-md; font-weight: 700; overflow: elide;
+    }
+    count := Text {
+        x: root.width - root.side - self.width; y: 12px;
+        text: root.total > 0 ? @tr("falcon" => "{n} photo" | "{n} photos" % root.total) : "";
+        color: Theme.text-mute;
+        font-size: Theme.font-sm; font-weight: 600;
+    }
+    for b[i] in root.bars : bar := MarksBar {
+        x: root.side + b.x; y: 38px; width: b.w; height: 28px;
+        corner: 4px; mark-width: 2px; mark-height: 16px;
+        track: Theme.block; fill-ink: Theme.block-hover;
+        filled: i < root.line-bar ? 1 : i == root.line-bar ? max(0, min(1, root.line-at)) : 0;
+        marks: b.marks;
+    }
+    for l in root.labels : HorizontalLayout {
+        visible: root.labelled;
+        x: root.side + l.x; y: 74px; width: self.preferred-width; height: self.preferred-height;
+        spacing: 5px;
+        Text { text: l.name; color: Theme.text; font-size: Theme.font-md; }
+        Text { text: l.count; color: Theme.text-mute; font-size: Theme.font-md; }
+    }
+    if root.line-shown : line := Rectangle {
+        x: round((root.side + root.line-cx - root.line-w / 2) * root.sf / 1px) * 1px / root.sf;
+        y: 32px; width: root.line-w; height: 40px;
+        border-radius: 1px;
+        background: Theme.text;
+    }
+    // The bars' band, as tall as the line: the one pointer area of the overview.
+    ta := TouchArea {
+        x: root.side; y: 32px; width: root.room; height: 40px;
+        // The pointer on the line: within the line's 4 px and 2 px each side of it.
+        property <bool> over-line: self.has-hover && root.line-shown && abs((self.mouse-x - root.line-cx) / 1px) <= 4;
+        property <bool> over-bars: self.mouse-y >= 6px && self.mouse-y < 34px;
+        changed has-hover => { root.grip(self.has-hover || root.held); }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.move && !root.held) {
+                root.grip(true);
+            } else if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                if (self.over-line || self.over-bars) {
+                    Gesture.input();
+                    root.grab-dx = self.over-line ? self.mouse-x - root.line-cx : 0px;
+                    root.held = true;
+                    root.grip(true);
+                    root.seek(self.mouse-x - root.grab-dx, self.over-line ? 1 : 0);
+                }
+            } else if (root.held && ((e.kind == PointerEventKind.up && e.button == PointerEventButton.left) || e.kind == PointerEventKind.cancel)) {
+                root.held = false;
+                root.seek(self.mouse-x - root.grab-dx, 3);
+                root.grip(self.has-hover);
+            }
+        }
+        moved => {
+            if (root.held) {
+                Gesture.input();
+                root.seek(self.mouse-x - root.grab-dx, 2);
+            }
+        }
+    }
+}
+
+// A FOLDER THAT HOLDS ONLY FOLDERS, IN A ROW'S EMPTY WELL (the owner, 30 November 2026: "if it is a folder with only
+// folders in it it should show a multiple folders icon instead of black (similar to when opening a folder with a lot of
+// folders in it)"). The front page's block of folders as it is drawn for four folders or more (variant 7): the block's
+// fill for a folder of folders (`Theme.folder-only`) and four of its small filled folders (`FolderCellGlyph` in
+// `Theme.folder-cell-only`), two over two, scaled to the well by the block's own rule (`front_page_view::folders_area`
+// and `cell_in`, which the rows' test holds this drawing to): the area's side is the least of 76 px, 0.85 of the
+// well's height and 0.53 of its width, centred in the well; in the 76 px area each small folder is 35 x 28, the
+// columns at 0 and 41, the rows at 4 and 45. No "+n" and no chevron: the well is a picture, not a block to open. The
+// host gives the well's size and corner and mounts it while the folder `only-folders` has no picture and no cloud.
+export component FoldersWell inherits Rectangle {
+    in property <length> corner: 3px;
+    property <length> area: min(76px, 0.85 * root.height, 0.53 * root.width);
+    property <float> s: root.area / 76px;
+    property <length> x0: (root.width - root.area) / 2;
+    property <length> y0: (root.height - root.area) / 2;
+    border-radius: root.corner;
+    clip: true;
+    background: Theme.folder-only;
+    FolderCellGlyph { x: root.x0; y: root.y0 + 4px * root.s; width: 35px * root.s; height: 28px * root.s; tint: Theme.folder-cell-only; }
+    FolderCellGlyph { x: root.x0 + 41px * root.s; y: root.y0 + 4px * root.s; width: 35px * root.s; height: 28px * root.s; tint: Theme.folder-cell-only; }
+    FolderCellGlyph { x: root.x0; y: root.y0 + 45px * root.s; width: 35px * root.s; height: 28px * root.s; tint: Theme.folder-cell-only; }
+    FolderCellGlyph { x: root.x0 + 41px * root.s; y: root.y0 + 45px * root.s; width: 35px * root.s; height: 28px * root.s; tint: Theme.folder-cell-only; }
+}
+
+// ONE FOLDER AS A MENU'S ROW, drawn from one `FolderLine`: a thumbnail (the folder's first photo: the Review jump
+// list's `JumpThumb` drawing, the picture, the empty well while it has not arrived, the cloud outline for a photo
+// that is only in the cloud; a folder that holds only folders: `FoldersWell` over the empty well), the name (the folder
+// the person has open in the accent blue, the others in the menu's
+// text ink), the marks bar under the name and the photo count at the right.
+// WHAT SHOWS WHEN (the contract's order of arrival: the names at once, then the counts, the marks, the cover):
+//   `counted` false     the thumbnail's well and the name; no count and no bar
+//   `counted` true      the bar (plain grey with no marks) and the count
+//   `readable` false    the name only (no thumbnail, no bar, no count), at the names' own place
+// The name never moves when the rest arrives. The row is a menu row: it stands in a `MenuPanel`, as wide as the menu,
+// with the menu rows' side padding and their look under the pointer; a click anywhere on it is `clicked`.
+// SIZES (the owner's board of 27 November 2026, section A3, where no built part has a number): rows 44 px apart (the
+// menu's own gap between rows included); the thumbnail 39 x 26 with corner 3, centred in the row's height; the name
+// from x 62, its top 3 px above the thumbnail's; the bar 21 px under the name's top; the count's top 4 px under the
+// thumbnail's. The fonts and inks are the built menus' (`MenuItem`'s label; the small SemiBold of a count).
+export component FolderRow inherits Rectangle {
+    in property <FolderLine> line;
+    callback clicked;
+    // The menu rows' side padding at `edge-to-edge` (`MenuItem`: `Theme.space-2h` + 3 px).
+    property <length> side: Theme.space-2h + 3px;
+    property <length> thumb-y: (root.height - 26px) / 2;
+    property <length> name-x: 62px;
+    property <bool> facts: root.line.readable && root.line.counted;
+    // Whether the row's menu shows (the title bar's folder menu is kept made while it is closed). The wash under the
+    // pointer is a part made each time the menu shows, so a menu shown again never shows a wash, or its fade, from
+    // before it closed: each time the menu opens, a new wash reads the current hover state and carries no colour
+    // from the previous opening. The wash comes over `Theme.menu-appear` and goes over `Theme.menu-fade`, as every
+    // menu row's (`MenuItem`'s note; the owner, 16 and 17 December 2026).
+    in property <bool> live: true;
+    height: 44px - Theme.menu-gap;
+    if root.live : wash := Rectangle {
+        background: ta.has-hover ? Theme.hover : transparent;
+        animate background { duration: ta.has-hover ? Theme.menu-appear : Theme.menu-fade; easing: ease; }
+    }
+    // A menu row is a button whose label is its words (`MenuItem`'s own three lines: the rows' probe in the tests).
+    accessible-role: button;
+    accessible-label: root.line.name;
+    if root.line.readable : thumb := JumpThumb {
+        x: root.side; y: root.thumb-y; width: 39px; height: 26px;
+        item: { thumb: root.line.thumb, valid: root.line.thumb-valid, cloud: root.line.cloud };
+    }
+    if root.line.readable && root.line.only-folders && !root.line.thumb-valid && !root.line.cloud : folders := FoldersWell {
+        x: root.side; y: root.thumb-y; width: 39px; height: 26px;
+    }
+    name := Text {
+        x: root.name-x; y: root.thumb-y - 3px;
+        width: max(0px, root.width - root.name-x - root.side - (root.facts ? count.preferred-width + 8px : 0px));
+        text: root.line.name;
+        color: root.line.open ? Theme.accent : Theme.text;
+        font-size: Theme.font-md; overflow: elide;
+    }
+    if root.facts : bar := MarksBar {
+        x: root.name-x; y: root.thumb-y - 3px + 21px;
+        marks: root.line.marks;
+    }
+    // Always mounted (its width is the name's room); it holds no words until the counts arrived.
+    count := Text {
+        x: root.width - root.side - self.width; y: root.thumb-y + 4px;
+        text: root.facts ? root.line.photos : "";
+        color: Theme.text-mute;
+        font-size: Theme.font-sm; font-weight: 600;
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}

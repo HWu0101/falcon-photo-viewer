@@ -4,10 +4,16 @@ version = "0.0.0"
 edition.workspace = true
 license.workspace = true
 
+[features]
+thumbnail-test-probe = []
+cloud-test-probe = []
+jpeg-allocation-test-probe = []
+
 [dependencies]
 # Pure-Rust JPEG decode with DCT shrink-on-load (the fast scrub path). Proven in
 # spikes/shrink_bench + real_bench. No cmake/nasm needed.
 jpeg-decoder = "0.3"
+memchr = "2"
 # SIMD downscale (Lanczos). The `image` crate's imageops::resize is ~50x slower
 # on 45 MP and was the cause of multi-second frames — do NOT use it here.
 fast_image_resize = "5"
@@ -23,6 +29,9 @@ jpeg-encoder = "0.6"
 png = "0.17"
 # Pure-Rust TIFF decode for standalone .tif/.tiff sources (Way A, §30.3). No cmake/nasm.
 tiff = "0.9"
+# The same LZW decoder as tiff, with a one-row output limit for the first picture.
+weezl = "0.1.12"
+rayon = "1"
 # Pure-Rust WebP decode (lossy VP8 + lossless VP8L; exposes the ICCP colour profile) for standalone
 # .webp sources (§48 #75). Already in the lock via the `image` crate, so no extra fetch. Deterministic
 # on every machine — no OS Store codec needed. Its lossless WebPEncoder (same crate) drives the
@@ -56,6 +65,7 @@ rawler = "0.8.0"
 kamadak-exif = "0.5"
 serde = { version = "1", features = ["derive"] }
 anyhow = "1"
+miniz_oxide = "0.8"
 # SDR gamut transforms (matrix + TRC) + the ICC-description → source-gamut mapping.
 falcon-color = { path = "../falcon-color" }
 
@@ -66,22 +76,26 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Imaging",
     "Win32_System_Com",
     "Win32_Foundation",
-    # GlobalMemoryStatusEx — the RAM-derived source-pixel cap (max_source_pixels).
+    "Win32_Storage_FileSystem",
+    # GlobalMemoryStatusEx — available RAM and commit headroom for decode work.
     "Win32_System_SystemInformation",
 ] }
 
 # macOS (v0.9.7, Phase 6): total_ram_bytes()'s Mac arm reads `hw.memsize` via `sysctlbyname` — the
-# analogue of GlobalMemoryStatusEx that feeds max_source_pixels (the decompression-bomb cap). Pure
+# analogue of GlobalMemoryStatusEx for cache sizing. Pure
 # system-call binding, no cmake/nasm. Not pulled on Windows/Linux.
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
-# probe example reuses rayon to time a parallel thumbnail sweep on the real folder.
-rayon = "1"
-# integration tests re-read decoded JPEG dimensions to assert output sizes.
-jpeg-decoder = "0.3"
+# Calendar arithmetic in the generated date-placement study fixtures only.
+chrono = "0.4"
+# Decoder reservation failures and explicit worker selection are injected only in tests.
+jpeg-decoder = { version = "0.3", features = ["allocation-test-probe"] }
 
 [[example]]
 name = "probe"
 path = "examples/probe.rs"
+
+[lints]
+workspace = true

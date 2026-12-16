@@ -20,15 +20,27 @@ import { Theme } from "theme.slint";
 import { Chip, ChipRole } from "widgets.slint";
 import { FlagGlyph, ArchiveGlyph, UnsupportedGlyph, CloudGlyph } from "glyphs.slint";
 import { FilmItem } from "structs.slint";
-import { TileBadge } from "filmstrip.slint";
+import { TileBadge, SlotFill, SlotShade, TileFrame } from "filmstrip.slint";
 
     export component GridThumb inherits Rectangle {
         in property <FilmItem> item;
         in property <bool> edits-enabled: true;
         in property <int> cur-idx: -1;      // reactive current highlight — no model rebuild on nav
+        // Settings, DEVELOPER, "Grid: blue frame on a step" says "At once" (`grid-frame-way` in main_window.slint).
+        in property <bool> frame-at-once: false;
         // v0.8.129 (W1-3): Shift held → the CURRENT tile previews the range origin (host-pushed;
         // see SelTile's twin note — compare/immersive dormancy is decided in ONE place).
         in property <bool> preview: false;
+        // A7 (P3 B): the tile's side fill is black 32 % (`Theme.tile-side`) while its host lies on the soft edge or on
+        // glass (the host says so); only the colour changes (size, fit, frames, badges, places as before).
+        in property <bool> glass-side: false;
+        // B4 (19 November 2026; the owner: "the new lighter badges (flag, reject) has no hover effect - it needs one"):
+        // `glass` true = the new glass (it follows the look, `Theme.new-glass`). The pointer on a corner badge itself (its
+        // own touch area, not the tile) then washes the badge's rest face with `Theme.hover`, inside its outline and
+        // under its glyph, eased in and out with `Theme.anim`: `CullButton`'s rule (hud.slint), "A HOVER IS THE REST
+        // FACE WASHED BY Theme.hover". A set badge (its solid colour) is the same under the pointer, and a badge that
+        // cannot act (marking switched off, `edits-enabled` false) takes no wash. False (legacy blur): no wash, as before.
+        in property <bool> glass: Theme.new-glass;
         // v0.8.133 (the visual wave, D): Ctrl held and the selection affordance live (host-decided,
         // once). ANDed with this tile's own hover it is the GHOST of what a click would do. THE
         // REST-VISUAL RULE: a ghost is hovered by definition, so it renders the 1px / 55% rest visual
@@ -64,7 +76,65 @@ import { TileBadge } from "filmstrip.slint";
         // next one. The flag badge's corner/left step and the digit chip's visible-badge-count offset
         // are the only two readers; naming it once is what keeps them from disagreeing.
         property <length> slot-pitch: 18px + 4px;
+        // B4 seam (19 November 2026; the owner, on a framed tile's corners: "what are these gaps in the corners", then "fix
+        // both looks"): THE FRAME IS DRAWN OVER THE PICTURE. Clipped inside its own frame, the picture's rounded corner and
+        // the frame's inner curve were smoothed apart, and the ground showed between them at the corners. While `under` holds,
+        // the tile's box draws exactly what it draws today (its fill, its frame and its shadow, in one exact pass), the
+        // picture (with all the box clips, in `clipbox`) is clipped one real pixel outside the frame's inner edge, so it
+        // covers the band's innermost real pixel, and `frameover` (drawn after it) is that inner part of the band again,
+        // in the band's own colour: from one real pixel inside the tile's edge (where the band is two real pixels wide or
+        // more; the whole band where it is narrower, the 1 px selection rim up to 150 %) to the frame's inner edge, which
+        // it smooths against the picture. Its outer edge lies on the band and draws nothing new, so the frame's outer edge
+        // is exactly today's. With legacy
+        // blur (not `glass-side`) `under` holds whenever a frame shows or fades, and the frame is drawn as its colour over
+        // the tile's opaque ground (`TileFrame.over`, `Theme.block`): the band is exactly today's, during the fades too.
+        // On the glass side the ground is the glass, so the frame cannot be laid over it as one colour: `under` holds while
+        // an opaque frame shows and while it fades in or out (the corner audit's finding 9, 22 November 2026: drawn by the
+        // clipping box during the fade, the picture's corner and the frame's inner curve were smoothed apart again and a
+        // few dark pixels showed on the curve). While such a frame is see-through (`fading`), `frameover` alone draws the
+        // whole band (from the tile's edge, the box's border not drawn), so no part of it is drawn twice. The see-through
+        // reject frame (`Theme.danger-soft`, grid and filmstrip) keeps the frame drawn by the clipping box
+        // (QUESTION-B4-seam.md). A tile without a frame is drawn exactly as before.
+        // THE OUTGOING WIDTH WHILE A FRAME FADES OUT (the corner audit's finding 7, 22 November 2026; the Library's tile,
+        // `roll_frames.rs` `Fade::value`, is the reference): when nothing claims the frame any more its colour fades over
+        // `Theme.anim`, and its width stays the width of the last frame shown (`out-w`) until the colour has faded, then
+        // takes the rest width. Before, the width went to `border-identity-w` at once: un-choosing a tile showed a fading
+        // rim twice as thick as the rim had been, and the picture cut in by its width at once.
+        property <length> claim-w: root.sel-vis ? ((root.sel-real && root.hot) ? Theme.border-select-hi-w : Theme.border-select-w) : Theme.border-identity-w;
+        property <bool> claimed: root.sel-vis || root.is-current || root.item.reject;
+        property <length> out-w;
+        init => { root.out-w = root.claim-w; }
+        changed claim-w => { if (root.claimed) { root.out-w = root.claim-w; } }
+        changed claimed => { if (root.claimed) { root.out-w = root.claim-w; } }
+        property <length> frame-w: (!root.claimed && root.frame-c.alpha > 0) ? root.out-w : root.claim-w;
+        // The current photo's blue frame, two ways ("Fade", the default, and "At once"): as `FilmThumb`'s, see there.
+        property <bool> cur-now: root.frame-at-once && root.is-current && !root.sel-vis;
+        property <color> frame-fade: root.sel-vis ? Theme.border-select
+                        : (root.is-current ? Theme.accent : (root.item.reject ? Theme.danger-soft : transparent));
+        animate frame-fade { duration: root.hot ? 0ms : Theme.anim; easing: ease; }
+        property <color> frame-base: root.sel-vis ? Theme.border-select : (root.item.reject ? Theme.danger-soft : transparent);
+        animate frame-base { duration: root.hot ? 0ms : Theme.anim; easing: ease; }
+        property <color> frame-c: TileFrame.pick(root.frame-at-once, TileFrame.pick(root.cur-now, Theme.accent, root.frame-base), root.frame-fade);
+        property <bool> under: root.glass-side ? (root.frame-c.alpha == 255 || (root.frame-c.alpha > 0 && !(root.item.reject && !root.sel-vis && !root.is-current)))
+                                               : root.frame-c.alpha > 0;
+        property <bool> fading: root.glass-side && root.under && root.frame-c.alpha < 255;
         visible: root.item.badge != "" || root.item.pending;     // VOID tail cell → nothing (no fill, no hits)
+        // The tile's shadow: the selection glow while selected, the hover lift's dark shadow otherwise.
+        property <color> shade: root.sel-vis ? ((root.sel-real && root.hot) ? Theme.glow-select-hi : Theme.glow-select)
+                             : (root.hot ? Theme.shadow-lift : transparent);
+        // A9 (AMENDMENT 2, `SlotFill` in filmstrip.slint): the slot's fill while a frame is drawn there, and the shadow
+        // round the tile (glass side).
+        SlotFill {
+            width: 100%; height: 100%;
+            glass-side: root.glass-side; framed: root.sel-vis || root.is-current || root.item.reject;
+            at-once: root.frame-at-once; on-now: root.cur-now; framed-base: root.sel-vis || root.item.reject;
+            slot-w: root.frame-w; radius: Theme.radius-sm; fade: root.hot ? 0ms : Theme.anim;
+        }
+        gshade := SlotShade {
+            to-curve: true; opaque-edge: root.frame-c.alpha == 255;
+            width: 100%; height: 100%;
+            shade: root.glass-side ? root.shade : transparent; fade: root.hot ? 0ms : Theme.anim; radius: Theme.radius-sm;
+        }
         content := Rectangle {
             width: 100%; height: 100%;
             border-radius: Theme.radius-sm;
@@ -74,18 +144,27 @@ import { TileBadge } from "filmstrip.slint";
             // 9px/2px is this surface's measured elevation, inherited from FilmThumb.
             // v0.8.133 (D): the escalation arm reads `sel-real` — a Ctrl ghost stays at the rest
             // weight. The else-arm's anonymous 2px is `border-identity-w` now (E).
-            border-width: root.sel-vis ? ((root.sel-real && root.hot) ? Theme.border-select-hi-w : Theme.border-select-w) : Theme.border-identity-w;
-            border-color: root.sel-vis ? Theme.border-select
-                        : (root.is-current ? Theme.accent : (root.item.reject ? Theme.danger-soft : transparent));
-            animate border-color { duration: root.hot ? 0ms : Theme.anim; easing: ease; }
+            border-width: root.frame-w;
+            border-color: root.fading ? transparent : root.frame-c;
             // hover LIFT — FilmThumb's reduced elevation (9/2); instant engage, eased release.
-            drop-shadow-color: root.sel-vis ? ((root.sel-real && root.hot) ? Theme.glow-select-hi : Theme.glow-select)
-                             : (root.hot ? Theme.shadow-lift : transparent);
+            // A9 (AMENDMENT 2): on the glass side this shadow is drawn round the tile by `gshade`, never under it.
+            drop-shadow-color: root.glass-side ? transparent : root.shade;
             drop-shadow-blur: 9px;
             drop-shadow-offset-y: 2px;
             animate drop-shadow-color { duration: root.hot ? 0ms : Theme.anim; easing: ease; }
-            background: Theme.block;
+            // A7 (P3 B): the side fill is black 32 % on the glass side; A9 (AMENDMENT 2): there it is drawn inside the slot.
+            background: root.glass-side ? transparent : Theme.block;
+            // B4 seam: everything the tile clips, in `clipbox`: its clip one real pixel outside the frame's inner edge
+            // while `under` (the frame is `frameover`), the frame's inner edge otherwise; this box keeps today's fill,
+            // border width and shadow, so its edges are drawn as before.
+            clipbox := Rectangle {
+            width: 100%; height: 100%;
+            border-radius: Theme.radius-sm;
+            border-width: root.under ? max(0px, root.frame-w - 1px / Theme.device-scale) : root.frame-w; border-color: transparent;
             clip: true;
+            // A9 (AMENDMENT 2): on the glass side the side fill is drawn here, clipped to inside the slot, under the picture
+            // (no shadow lies under it: `SlotShade`); the slot itself stays empty (`SlotFill`).
+            Rectangle { width: 100%; height: 100%; background: root.glass-side ? Theme.tile-side : transparent; }
             if root.item.valid : Image {
                 source: root.item.thumb;
                 image-fit: contain; // native aspect, no crop — the filmstrip rule
@@ -102,7 +181,7 @@ import { TileBadge } from "filmstrip.slint";
             }
             // 2026-10-28 (the cloud-only round): the cloud outline, as the filmstrip draws it.
             if root.item.cloud && !root.item.valid : CloudGlyph {
-                tint: Theme.text-mute;
+                tint: Theme.icon; // IC13
                 width: 22px; height: 22px;
                 x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
             }
@@ -156,18 +235,14 @@ import { TileBadge } from "filmstrip.slint";
             // click on that corner (a jump), eat the press that starts a drag-to-compare, and —
             // because `hot` ORs `fta`/`rta` — latch the tile hot the moment the pointer crossed it.
             // `enabled` on a Slint TouchArea passes input THROUGH (the filmstrip's `hit` idiom), so
-            // gating it on the badge's own visibility condition gives back exactly the pass-through
-            // `visible: false` used to provide, with the fade added.
+            // gating it on the badge's own visibility condition gives exactly the pass-through
+            // `visible: false` would, with the fade added.
             //
-            // ── v0.8.137 (W1, owner's fourth feel-test) — THE CORNER IS NEVER EMPTY. ─────────────
-            // "the flag badge sits in the left slot with the top-right corner empty" (his screenshot:
-            // tile 7782 flagged + unhovered showed exactly that; 7783 rejected looked right only
-            // because reject already OWNS the corner). v0.8.135 made each badge appear for its own
-            // mark and stopped there — the flag badge's x was still hard-pinned one slot in from the
-            // corner, a position that only makes sense when the reject badge is standing beside it.
-            // So the pair's slots are STEPPED BY VISIBILITY, exactly the way the digit chip below
-            // already steps: the corner slot is whoever is rightmost of the two, and a single visible
-            // badge is always in it.
+            // ── THE CORNER IS NEVER EMPTY (v0.8.137, W1, the owner's fourth feel-test). ──────────────
+            // The defect he named: "the flag badge sits in the left slot with the top-right corner
+            // empty". Each badge appears for its own mark, and the pair's slots are STEPPED BY
+            // VISIBILITY, exactly the way the digit chip below steps: the corner slot is whoever is
+            // rightmost of the two, and a single visible badge is always in it.
             //
             // ONE PITCH, NAMED ONCE (`slot-pitch` = the 18px badge + its 4px gap): the flag badge and
             // the digit chip both read it, so a future badge-size change cannot move one of them and
@@ -185,13 +260,20 @@ import { TileBadge } from "filmstrip.slint";
                 width: 18px; height: 18px; border-radius: Theme.radius-xs;
                 opacity: root.reject-vis ? (root.edits-enabled ? 1.0 : 0.35) : 0.0;
                 animate opacity { duration: root.hot ? 0ms : Theme.anim; easing: ease; }
-                background: root.item.reject ? Theme.danger : Theme.badge-bg;
+                background: root.item.reject ? Theme.danger : Theme.photo-badge; // GL25
                 border-width: 1px; border-color: root.item.reject ? Theme.danger : Theme.border-strong;
+                // B4: the hover wash (see `glass`).
+                if root.glass : rwash := Rectangle {
+                    x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px;
+                    border-radius: Theme.radius-xs - 1px;
+                    background: rta.has-hover && !root.item.reject && root.edits-enabled ? Theme.hover : Theme.hover.with-alpha(0);
+                    animate background { duration: Theme.anim; easing: ease; }
+                }
                 // v0.8.139 (AA/M8): 14px, not 12px — (18 - 14)/2 = 2 is EVEN where (18 - 12)/2 = 3
                 // was odd (device 4.5). The Selection tile draws this same pair at 14px in a 22px
                 // badge and centres to 4; the folder-grid tile and the Selection tile are the two
                 // families that sit closest together in the UI, and they were at two parities.
-                ArchiveGlyph { tint: root.item.reject ? Theme.text : Theme.text-mute; width: 14px; height: 14px;
+                ArchiveGlyph { tint: root.item.reject ? Theme.text : Theme.icon; /* IC13 */ width: 14px; height: 14px;
                                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                 rta := TouchArea { enabled: root.reject-vis; clicked => { if (root.edits-enabled) { root.toggle-reject(); } } }
             }
@@ -202,10 +284,18 @@ import { TileBadge } from "filmstrip.slint";
                 width: 18px; height: 18px; border-radius: Theme.radius-xs;
                 opacity: root.flag-vis ? (root.edits-enabled ? 1.0 : 0.35) : 0.0;
                 animate opacity { duration: root.hot ? 0ms : Theme.anim; easing: ease; }
-                background: root.item.flag ? Theme.accent : Theme.badge-bg;
+                background: root.item.flag ? Theme.accent : Theme.photo-badge; // GL25
                 border-width: 1px; border-color: root.item.flag ? Theme.accent : Theme.border-strong;
+                // B4: the hover wash (see `glass`).
+                if root.glass : fwash := Rectangle {
+                    x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px;
+                    border-radius: Theme.radius-xs - 1px;
+                    background: fta.has-hover && !root.item.flag && root.edits-enabled ? Theme.hover : Theme.hover.with-alpha(0);
+                    animate background { duration: Theme.anim; easing: ease; }
+                }
                 // v0.8.139 (AA/M8): 14px, the reject badge's twin above — same parity, same size.
-                FlagGlyph { tint: root.item.flag ? Theme.text : Theme.text-mute; width: 14px; height: 14px;
+                // IC1 (the refresh, row 20): the pennant filled while flagged.
+                FlagGlyph { tint: root.item.flag ? Theme.text : Theme.icon; /* IC13 */ fill-tint: Theme.text; filled: root.item.flag; width: 14px; height: 14px;
                             x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                 fta := TouchArea { enabled: root.flag-vis; clicked => { if (root.edits-enabled) { root.toggle-flag(); } } }
             }
@@ -213,20 +303,11 @@ import { TileBadge } from "filmstrip.slint";
                 x: parent.width - self.width - 4px; y: parent.height - self.height - 4px;
                 text: root.item.number;
             }
-            // rating badge — the FilmThumb gold-digit Chip, sitting LEFT of the toggle pair when the
-            // pair is showing, else in the pair's place (the FilmThumb dual-badge rule).
-            // v0.8.135 (W7): the digit steps left past whichever badges are actually SHOWING —
-            // three positions now, not two, because the pair no longer appears and disappears
-            // together. It has no animation of its own (the shared Chip primitive carries none and
-            // this round mints no new motion); the perceived movement is the tile's own fades.
-            //
-            // v0.8.137 (W1): ...and the three-position LADDER is gone, because it encoded an
-            // assumption that has just stopped being true. It read `flag-vis ? two-slots :
-            // (reject-vis ? one-slot : none)`, which is only correct while the flag badge is always
-            // left OF the reject badge — now that a lone flag badge takes the CORNER, `flag-vis`
-            // alone no longer means "two badges stand to my right". The digit offsets by the COUNT
-            // of visible badges instead, which is the quantity it always meant and which leaves no
-            // gap in any of the four visibility states (0/1/1/2 slots).
+            // rating badge — the FilmThumb gold-digit Chip, LEFT of whichever cull badges are SHOWING, else
+            // in the corner (the FilmThumb dual-badge rule). It offsets by the COUNT of visible badges,
+            // which leaves no gap in any of the four visibility states (0/1/1/2 slots). It has no
+            // animation of its own (the shared Chip primitive carries none); the perceived movement is
+            // the tile's own fades.
             if root.item.rating > 0 : ratechip := Chip {
                 role: ChipRole.badge;
                 text: root.item.rating;
@@ -244,5 +325,14 @@ import { TileBadge } from "filmstrip.slint";
                 opacity: (root.hot && !root.sel-vis && !root.is-current && !root.item.reject) ? 1.0 : 0.0; // v0.8.129: the selection rim owns the look while selected
                 animate opacity { duration: root.hot ? 0ms : Theme.anim; easing: ease; }
             }
+            } // clipbox
+        }
+        // B4 seam: the frame over the picture (see `under`).
+        if root.under : frameover := Rectangle {
+            property <length> inset: root.frame-w * Theme.device-scale >= 2px && !root.fading ? 1px / Theme.device-scale : 0px;
+            x: 0px + self.inset; y: 0px + self.inset; width: parent.width - 2 * self.inset; height: parent.height - 2 * self.inset;
+            border-radius: Theme.radius-sm - self.inset;
+            border-width: root.frame-w - self.inset;
+            border-color: root.glass-side ? root.frame-c : TileFrame.over(root.frame-c, Theme.block);
         }
     }

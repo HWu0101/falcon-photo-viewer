@@ -10,9 +10,8 @@
 //! *bitstreams*, not files — so before any of E2/E3 can exist, something has to read the container.
 //! That is this module, and ONLY this module: it produces a **decode plan** and decodes nothing.
 //!
-//! It is also INERT. Nothing on the shipping decode path calls it unless `FALCON_HW_HEIC_PARSE=1`
-//! is set, and even then all that happens is one diagnostic line per file through the existing
-//! [`crate::note_once`] channel. `FALCON_CLASSIC_HEIC` is untouched and orthogonal.
+//! The Windows hardware route reads this plan before it takes any coded tile bytes.
+//! FALCON_HW_HEIC_PARSE separately requests the colour-aware diagnostic plan.
 //!
 //! # Reuse, not a second dialect
 //!
@@ -44,6 +43,7 @@
 //! same.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::{bmff_children, bmff_ipma_entries};
@@ -170,7 +170,6 @@ impl ItemTransform {
         }
     }
 
-    #[cfg(any(windows, test))]
     fn exif(self) -> u32 {
         let r = (self.rotation / 90) as usize;
         match self.mirror {
@@ -191,8 +190,12 @@ pub(crate) fn heif_primary_orientation(path: &Path) -> Option<u32> {
     primary_orientation_from_bytes(&bytes)
 }
 
-#[cfg(any(windows, test))]
-fn primary_orientation_from_bytes(bytes: &[u8]) -> Option<u32> {
+/// The primary item's turn as an EXIF orientation (1 to 8), from its `irot` and `imir` in property
+/// association order, out of bytes already held from the file's start (the date read's head, or the
+/// head read to `meta`'s end). `None` when `meta` does not lie whole in `bytes`, or has no primary
+/// item or association. Compiled on every system (the Library's head read needs it on a Mac too);
+/// today's only caller is the Windows door [`heif_primary_orientation`].
+pub fn primary_orientation_from_bytes(bytes: &[u8]) -> Option<u32> {
     let (_, s, e) = bmff_children(bytes, 0, bytes.len()).into_iter()
         .find(|(t, s, e)| t == b"meta" && e.saturating_sub(*s) >= 4)?;
     let meta = read_meta(bytes, s + 4, e);
@@ -209,6 +212,22 @@ fn primary_orientation_from_bytes(bytes: &[u8]) -> Option<u32> {
         }
     }
     Some(transform.exif())
+}
+
+/// The primary item's stored pixel size (its `ispe`, width and height before any turn), from the same
+/// bytes as [`primary_orientation_from_bytes`] and the same association walk: only a property the
+/// primary item associates counts, never another item's (a thumbnail's `ispe` sits in the same
+/// `ipco`). `None` when `meta` does not lie whole in `bytes`, or the primary has no `ispe`.
+pub fn heif_primary_ispe_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    let (_, s, e) = bmff_children(bytes, 0, bytes.len()).into_iter()
+        .find(|(t, s, e)| t == b"meta" && e.saturating_sub(*s) >= 4)?;
+    let meta = read_meta(bytes, s + 4, e);
+    let primary = meta.primary?;
+    let props = &meta.ipma.iter().find(|(id, _)| *id == primary)?.1; // ispe
+    props.iter().filter(|&&ix| ix != 0).find_map(|&ix| {
+        let &(t, s, e) = meta.ipco.get(ix - 1)?;
+        if &t == b"ispe" { read_ispe(bytes, s, e) } else { None }
+    })
 }
 
 /// Why the parser walked PAST an item instead of putting it in the plan. The epic consumes exactly
@@ -320,8 +339,6 @@ pub struct HeifDecodePlan {
 pub enum HeifParseError {
     /// The file could not be opened or read.
     Io(String),
-    /// Larger than [`MAX_CONTAINER_BYTES`] — refused before allocating.
-    TooLarge(u64),
     /// No `meta` box, or one too short to hold its own version/flags.
     NoMeta,
     /// No `pitm`, or a `pitm` naming an item `iinf` does not declare.
@@ -346,7 +363,6 @@ impl std::fmt::Display for HeifParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             HeifParseError::Io(e) => write!(f, "io: {e}"),
-            HeifParseError::TooLarge(n) => write!(f, "container too large ({n} bytes)"),
             HeifParseError::NoMeta => write!(f, "no usable meta box"),
             HeifParseError::NoPrimaryItem => write!(f, "no primary item"),
             HeifParseError::PrimaryNotGrid(t) => {
@@ -368,10 +384,11 @@ impl std::fmt::Display for HeifParseError {
     }
 }
 
-/// Refuse anything bigger than this outright. A 48 MP HEIC is ~11 MB; 256 MB is four hundred times
-/// the largest file the project has ever seen and still small enough that the refusal is the safe
-/// answer rather than the surprising one.
-pub const MAX_CONTAINER_BYTES: u64 = 256 * 1024 * 1024;
+// Bound the descriptions, including repeated references. Neither the file length nor the
+// distance to any item is a limit. Skip media, padding and idat by their 64-bit spans.
+const DESCRIPTION_BYTES: usize = 4 << 20;
+const BOX_HEADERS: usize = 4096;
+const PLAN_EXTENTS: usize = 262_144;
 
 /// A `grid`/`tmap` payload is a handful of bytes. Anything claiming megabytes is not one, and this
 /// module will not allocate on an attacker's say-so to find out.
@@ -486,32 +503,104 @@ struct Meta {
     ipma: Vec<(u32, Vec<usize>)>,
     locs: BTreeMap<u32, ItemLoc>,
     /// The `idat` payload's absolute file span, when the container has one.
-    idat: Option<(usize, usize)>,
+    idat: Option<(u64, u64)>,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 // The public doors
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
-/// Parse a whole HEIF container's bytes into the primary item's structural decode plan.
-///
-/// `bytes` must be the WHOLE file: `iloc` addresses tile payloads by absolute file offset, and the
-/// bounds check that keeps every emitted extent honest has nothing to check against otherwise. That
-/// is a real cost for a 48 MP file (~11 MB) and it is the right one for the consumer this exists
-/// for — E3 must read essentially all of those bytes anyway to feed a decoder session. (When E3
-/// lands, the natural refinement is a memory map, which changes the caller and not this function.)
+/// In-memory callers share the file reader's bounds and extent checks.
 pub fn parse_heif_grid(bytes: &[u8]) -> Result<HeifGridPlan, HeifParseError> {
-    let file_len = bytes.len() as u64;
-    if file_len > MAX_CONTAINER_BYTES {
-        return Err(HeifParseError::TooLarge(file_len));
+    read_heif_grid(&mut std::io::Cursor::new(bytes), bytes.len() as u64)
+}
+
+fn io_error(e: std::io::Error) -> HeifParseError {
+    HeifParseError::Io(e.to_string())
+}
+
+struct Description<'a, R> {
+    reader: &'a mut R,
+    headers: usize,
+    remaining: usize,
+}
+
+impl<R: Read + Seek> Description<'_, R> {
+    fn at(&mut self, offset: u64, dst: &mut [u8]) -> Result<(), HeifParseError> {
+        self.remaining = self
+            .remaining
+            .checked_sub(dst.len())
+            .ok_or(HeifParseError::Malformed("excessive item descriptions"))?;
+        self.reader.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+        self.reader.read_exact(dst).map_err(io_error)
     }
-    let top = bmff_children(bytes, 0, bytes.len());
+
+    fn header(&mut self, at: u64, limit: u64) -> Result<([u8; 4], u64, u64), HeifParseError> {
+        self.headers = self.headers.checked_sub(1).ok_or(HeifParseError::Malformed("excessive box headers"))?;
+        let mut buf = [0; 16];
+        let size = (limit - at).min(16) as usize;
+        self.at(at, &mut buf[..size])?;
+        let (name, header, len) =
+            top_box(&buf[..size], 0, limit - at).ok_or(HeifParseError::Malformed("invalid box span"))?;
+        Ok((name, at + header as u64, at + len))
+    }
+
+    fn append(&mut self, bytes: &mut Vec<u8>, start: u64, end: u64) -> Result<(), HeifParseError> {
+        if end - start > self.remaining as u64 {
+            return Err(HeifParseError::Malformed("excessive item descriptions"));
+        }
+        let offset = bytes.len();
+        let len = (end - start) as usize;
+        bytes.try_reserve_exact(len).map_err(|_| HeifParseError::Io("no room for HEIF descriptions".into()))?;
+        bytes.resize(offset + len, 0);
+        self.at(start, &mut bytes[offset..])
+    }
+}
+
+/// Read only the structural boxes and small derived grid records. Keep absolute item
+/// addresses even when the meta box follows the media or contains inline tile data.
+pub fn read_heif_grid(reader: &mut (impl Read + Seek), file_len: u64) -> Result<HeifGridPlan, HeifParseError> {
+    let mut input = Description { reader, headers: BOX_HEADERS, remaining: DESCRIPTION_BYTES };
+    let mut at = 0;
+    let mut brands = None;
+    let mut metadata = None;
+    while at < file_len && (brands.is_none() || metadata.is_none()) {
+        let (name, body, end) = input.header(at, file_len)?;
+        match &name {
+            b"ftyp" if brands.is_none() => brands = Some((body, end)),
+            b"meta" if metadata.is_none() && end - body >= 4 => metadata = Some((body + 4, end)),
+            _ => {}
+        }
+        at = end;
+    }
+    let (mut child, limit) = metadata.ok_or(HeifParseError::NoMeta)?;
+    let mut buf = Vec::new();
+    if let Some((start, end)) = brands {
+        if end - start > MAX_DERIVED_PAYLOAD {
+            return Err(HeifParseError::Malformed("excessive brand list"));
+        }
+        input.append(&mut buf, start, end)?;
+    }
+    let meta_start = buf.len();
+    let mut idat = None;
+    while child < limit {
+        let (name, body, end) = input.header(child, limit)?;
+        match &name {
+            b"idat" => idat = Some((body, end)),
+            b"pitm" | b"iinf" | b"iref" | b"iloc" | b"iprp" => input.append(&mut buf, child, end)?,
+            _ => {}
+        }
+        child = end;
+    }
+    let bytes = buf.as_slice();
+    let mut meta = read_meta(bytes, meta_start, bytes.len());
+    meta.idat = idat;
 
     // ── ftyp: the brand SET (Stage 0 measured the ORDER varying between files) ──
     let mut major_brand = [0u8; 4];
     let mut brand_set: BTreeSet<[u8; 4]> = BTreeSet::new();
-    if let Some((_, s, e)) = top.iter().find(|(t, _, _)| t == b"ftyp") {
-        let mut c = Cur::new(bytes, *s, *e);
+    if meta_start != 0 {
+        let mut c = Cur::new(bytes, 0, meta_start);
         if let Some(m) = c.fourcc() {
             major_brand = m;
         }
@@ -520,14 +609,6 @@ pub fn parse_heif_grid(bytes: &[u8]) -> Result<HeifGridPlan, HeifParseError> {
             brand_set.insert(b);
         }
     }
-
-    // ── meta: a FullBox, so its children start 4 bytes in ──
-    let (meta_s, meta_e) = top
-        .iter()
-        .find(|(t, s, e)| t == b"meta" && e.saturating_sub(*s) >= 4)
-        .map(|(_, s, e)| (*s + 4, *e))
-        .ok_or(HeifParseError::NoMeta)?;
-    let meta = read_meta(bytes, meta_s, meta_e);
 
     let primary = meta.primary.ok_or(HeifParseError::NoPrimaryItem)?;
     let primary_info = meta.items.get(&primary).ok_or(HeifParseError::NoPrimaryItem)?.clone();
@@ -538,7 +619,7 @@ pub fn parse_heif_grid(bytes: &[u8]) -> Result<HeifGridPlan, HeifParseError> {
     // The old `props_of` was `meta.ipma.iter().find(..)` and it ran once per tile — and BOTH counts
     // are attacker-chosen. `want` is `rows × cols` from `parse_image_grid`'s two `u8 + 1` fields, so
     // legitimately up to 65 536; `bmff_ipma_entries` reads its entry count from a `u32` and is
-    // bounded only by the box's own byte span at ≥3 bytes per entry inside a 256 MB container. That
+    // bounded only by the box's own byte span at ≥3 bytes per entry in the bounded descriptions. That
     // is 10⁹–10¹¹ comparisons a crafted few-MB HEIC could buy — and this parse is on the SHIPPING
     // hardware lane (`falcon_hwdec::tile_source` calls it, `hwheic.rs` calls that per decode
     // attempt), so the cost is a wedged fast-pool worker, per attempt, per visit.
@@ -575,9 +656,7 @@ pub fn parse_heif_grid(bytes: &[u8]) -> Result<HeifGridPlan, HeifParseError> {
     let props_of = |id: u32| -> &[usize] { ipma_first.get(&id).copied().unwrap_or(&[][..]) };
     // 1-based, per the spec; index 0 means "no property" and an index past `ipco` is an `Err`
     // wherever it is load-bearing (see `prop_or_err`).
-    let prop = |ix: usize| -> Option<([u8; 4], usize, usize)> {
-        meta.ipco.get(ix.checked_sub(1)?).copied()
-    };
+    let prop = |ix: usize| -> Option<([u8; 4], usize, usize)> { meta.ipco.get(ix.checked_sub(1)?).copied() };
 
     // ── the primary's own transform/format properties ──
     let mut ispe: Option<(u32, u32)> = None;
@@ -627,9 +706,8 @@ pub fn parse_heif_grid(bytes: &[u8]) -> Result<HeifGridPlan, HeifParseError> {
     // ── the grid itself ──
     let (rows, cols, grid_output, tile_ids) = match &primary_info.item_type {
         b"grid" => {
-            let payload = read_derived_payload(bytes, &meta, primary, file_len)?;
-            let (rows, cols, ow, oh) =
-                parse_image_grid(&payload).ok_or(HeifParseError::GridPayloadUnreadable)?;
+            let payload = read_derived_payload(&mut input, &meta, primary, file_len)?;
+            let (rows, cols, ow, oh) = parse_image_grid(&payload).ok_or(HeifParseError::GridPayloadUnreadable)?;
             let tiles = dimg_children(&meta, primary);
             (rows, cols, (ow, oh), tiles)
         }
@@ -653,7 +731,11 @@ pub fn parse_heif_grid(bytes: &[u8]) -> Result<HeifGridPlan, HeifParseError> {
     let mut tiles: Vec<HeifTile> = Vec::with_capacity(want);
     let mut tile_dims: Option<(u32, u32)> = None;
     let mut hvcc_by_prop: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+    let mut extent_room = PLAN_EXTENTS;
     for (n, &id) in tile_ids.iter().enumerate() {
+        extent_room = extent_room
+            .checked_sub(meta.locs.get(&id).map_or(0, |l| l.extents.len()))
+            .ok_or(HeifParseError::Malformed("excessive tile references"))?;
         let (extents, construction) = resolve_extents(&meta, id, file_len)?;
         let mut hvcc_prop = None;
         let mut t_ispe = None;
@@ -703,11 +785,7 @@ pub fn parse_heif_grid(bytes: &[u8]) -> Result<HeifGridPlan, HeifParseError> {
         cols.checked_mul(tile_w).ok_or(HeifParseError::Malformed("mosaic overflow"))?,
         rows.checked_mul(tile_h).ok_or(HeifParseError::Malformed("mosaic overflow"))?,
     );
-    if grid_output.0 == 0
-        || grid_output.1 == 0
-        || grid_output.0 > mosaic.0
-        || grid_output.1 > mosaic.1
-    {
+    if grid_output.0 == 0 || grid_output.1 == 0 || grid_output.0 > mosaic.0 || grid_output.1 > mosaic.1 {
         return Err(HeifParseError::Malformed("grid output does not fit its tiles"));
     }
     // The grid's declared output and the item's `ispe` are two statements of the same fact. Every
@@ -731,7 +809,7 @@ pub fn parse_heif_grid(bytes: &[u8]) -> Result<HeifGridPlan, HeifParseError> {
         .and_then(|ix| hvcc_by_prop.get(&ix).cloned());
 
     // ── the inventory ──
-    let aux = inventory(bytes, &meta, &ipma_by_item, primary, &tile_ids, file_len);
+    let aux = inventory(&mut input, bytes, &meta, &ipma_by_item, primary, &tile_ids, file_len);
 
     Ok(HeifGridPlan {
         primary_item_id: primary,
@@ -864,12 +942,9 @@ fn exif_extents(meta: &Meta, file_len: u64) -> HeifExifLookup {
 /// its own: if it did, a HEIC would have two colour answers, and the round that taught this project
 /// what that costs is only three versions old.
 pub fn heif_decode_plan(path: &Path) -> Result<HeifDecodePlan, HeifParseError> {
-    let len = std::fs::metadata(path).map_err(|e| HeifParseError::Io(e.to_string()))?.len();
-    if len > MAX_CONTAINER_BYTES {
-        return Err(HeifParseError::TooLarge(len));
-    }
-    let bytes = std::fs::read(path).map_err(|e| HeifParseError::Io(e.to_string()))?;
-    let grid = parse_heif_grid(&bytes)?;
+    let mut file = std::fs::File::open(path).map_err(io_error)?;
+    let len = file.metadata().map_err(io_error)?.len();
+    let grid = read_heif_grid(&mut file, len)?;
     let tag = crate::heic_color_tag(path);
     let gamut = falcon_color::resolve_source_gamut(tag.icc.as_deref(), tag.desc.as_deref()).gamut;
     Ok(HeifDecodePlan { grid, gamut, color_desc: tag.desc })
@@ -973,7 +1048,7 @@ fn read_meta(buf: &[u8], s: usize, e: usize) -> Meta {
             b"iinf" => m.items = read_iinf(buf, cs, ce),
             b"iref" => m.refs = read_iref(buf, cs, ce),
             b"iloc" => m.locs = read_iloc(buf, cs, ce),
-            b"idat" => m.idat = Some((cs, ce)),
+            b"idat" => m.idat = Some((cs as u64, ce as u64)),
             b"iprp" => {
                 for (pt, ps, pe) in bmff_children(buf, cs, ce) {
                     match &pt {
@@ -1231,7 +1306,7 @@ fn resolve_extents(
         HeifConstruction::File => 0u64,
         HeifConstruction::Idat => {
             let (s, _) = meta.idat.ok_or(HeifParseError::UnresolvableLocation { item: id })?;
-            s as u64
+            s
         }
         HeifConstruction::Item => return Err(HeifParseError::UnresolvableLocation { item: id }),
     };
@@ -1248,7 +1323,7 @@ fn resolve_extents(
         // An `idat`-constructed extent must also stay inside the `idat` box itself, or it is
         // reading a neighbouring box's bytes through a legal-looking offset.
         if let (HeifConstruction::Idat, Some((_, ie))) = (loc.construction, meta.idat) {
-            if end > ie as u64 {
+            if end > ie {
                 return Err(HeifParseError::ExtentOutOfBounds { item: id });
             }
         }
@@ -1260,23 +1335,31 @@ fn resolve_extents(
     Ok((out, loc.construction))
 }
 
-/// A DERIVED item's payload (a `grid`'s 8 bytes, a `tmap`'s handful) copied out. Bounded hard —
-/// this is the only place the parser allocates on a length the file chose.
+/// Only the first 8 or 12 bytes carry grid geometry. Check every extent, including
+/// a split record, and debit reads for auxiliary grids against the same budget.
 fn read_derived_payload(
-    buf: &[u8],
+    input: &mut Description<'_, impl Read + Seek>,
     meta: &Meta,
     id: u32,
     file_len: u64,
 ) -> Result<Vec<u8>, HeifParseError> {
     let (extents, _) = resolve_extents(meta, id, file_len)?;
-    let total: u64 = extents.iter().map(|e| e.len).sum();
-    if total == 0 || total > MAX_DERIVED_PAYLOAD {
-        return Err(HeifParseError::GridPayloadUnreadable);
-    }
-    let mut out = Vec::with_capacity(total as usize);
-    for e in &extents {
-        let (s, en) = (e.offset as usize, e.end() as usize);
-        out.extend_from_slice(buf.get(s..en).ok_or(HeifParseError::GridPayloadUnreadable)?);
+    let total = extents
+        .iter()
+        .try_fold(0u64, |n, e| n.checked_add(e.len))
+        .filter(|&n| n > 0 && n <= MAX_DERIVED_PAYLOAD)
+        .ok_or(HeifParseError::GridPayloadUnreadable)?;
+    let mut out = vec![0; total.min(12) as usize];
+    let mut left = out.as_mut_slice();
+    for e in extents {
+        let (part, rest) = left.split_at_mut(e.len.min(left.len() as u64) as usize);
+        if !part.is_empty() {
+            input.at(e.offset, part)?;
+        }
+        left = rest;
+        if left.is_empty() {
+            break;
+        }
     }
     Ok(out)
 }
@@ -1316,6 +1399,7 @@ fn dimg_children(meta: &Meta, id: u32) -> Vec<u32> {
 /// than this function's own `meta.ipma.iter().filter(..)` per item — the same quadratic the tile
 /// loop had, over every declared item instead of every tile.
 fn inventory(
+    input: &mut Description<'_, impl Read + Seek>,
     buf: &[u8],
     meta: &Meta,
     ipma_by_item: &BTreeMap<u32, Vec<usize>>,
@@ -1361,7 +1445,7 @@ fn inventory(
         let mut aux_type = None;
         let mut bit_depth = None;
         if &info.item_type == b"grid" {
-            if let Ok(p) = read_derived_payload(buf, meta, id, file_len) {
+            if let Ok(p) = read_derived_payload(input, meta, id, file_len) {
                 grid = parse_image_grid(&p);
             }
         }
@@ -1842,18 +1926,6 @@ mod tests {
         // Not a tolerance — a witness that the fuzz was actually reaching the parser rather than
         // being rejected at the front door 5,000 times in a row.
         assert!(parsed > 0, "no mutated container parsed at all — the fuzz is not exercising anything");
-    }
-
-    /// ROW 9 — the env switch reads exactly `"1"`, the [`crate::classic_heic_from_env`] rule. A user
-    /// who writes `FALCON_HW_HEIC_PARSE=0` means off, and an any-non-empty reading would hand them
-    /// the opposite of what they asked.
-    #[test]
-    fn the_parse_switch_reads_only_the_exact_flag() {
-        assert!(hw_heic_parse_from_env(Some("1")));
-        assert!(!hw_heic_parse_from_env(Some("0")));
-        assert!(!hw_heic_parse_from_env(Some("true")));
-        assert!(!hw_heic_parse_from_env(Some("")));
-        assert!(!hw_heic_parse_from_env(None));
     }
 
     /// ROW 10 — `clap` is exact or it is a refusal. No file in the corpus carries one, so this is

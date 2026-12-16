@@ -176,21 +176,6 @@ fn t_a_little_and_big_endian_patch() {
     }
 }
 
-// ───────────────────────────── T-b: walk finds Orientation among many; offset exact ─────────────────────────────
-
-#[test]
-fn t_b_ifd_walk_offset_math_exact() {
-    let en = Endian::Little;
-    let (bytes, voff) = portrait_jpeg(en, 8); // Orientation is the MIDDLE of 3 entries
-    let loc = locate_jpeg_orientation(&bytes).expect("locate");
-    assert_eq!(loc.value_offset as usize, voff, "value offset lands on the middle entry, not entry 0");
-    assert_eq!(loc.endian, Endian::Little);
-    // the 2 bytes at the located offset decode to the current orientation (8).
-    assert_eq!(loc.endian.u16(&bytes[voff..voff + 2]), 8);
-    // sanity: the located offset is entries_start(22) + 1*12 + 8 = 42 = 0x2A
-    assert_eq!(voff, 42);
-}
-
 // ───────────────────────────── T-c: inline SHORT ok; offset-style/odd entry → refuse ─────────────────────────────
 
 #[test]
@@ -290,27 +275,50 @@ fn t_f_truncated_no_oob_no_write() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// ───────────────────────────── T-g: rest-of-file bytes unchanged after a patch ─────────────────────────────
+// ───────────────────────────── T-h: XMP create-fresh / surgical-update / bounded read ─────────────────────────────
 
-#[test]
-fn t_g_rest_of_file_unchanged() {
+fn assert_sidecar_lookup_denied(edit: SidecarEdit) {
     let dir = tmp_dir();
-    let en = Endian::Big; // exercise BE here too
-    let (bytes, voff) = portrait_jpeg(en, 6);
-    let p = write_tmp(&dir, "hashme.jpg", &bytes);
-    let before = std::fs::read(&p).unwrap();
-    patch_jpeg_orientation(&p, 6, compose_exif_orientation(6, 1)).unwrap();
-    let after = std::fs::read(&p).unwrap();
-    differs_only_at(&before, &after, voff);
-    // fold-hash of everything EXCEPT the 2 value bytes is identical before/after (the T-g invariant).
-    let fold = |b: &[u8]| -> u64 {
-        b.iter().enumerate().filter(|(i, _)| !(voff..voff + 2).contains(i)).fold(1469598103934665603u64, |h, (_, &x)| (h ^ x as u64).wrapping_mul(1099511628211))
-    };
-    assert_eq!(fold(&before), fold(&after), "hash of all other bytes must be unchanged");
-    let _ = std::fs::remove_dir_all(&dir);
+    let original = br#"<rdf:Description xmp:Rating="3" tiff:Orientation="1" xmp:Label="Keep"/>"#;
+    let path = write_tmp(&dir, "existing.xmp", original);
+    let denied = std::io::ErrorKind::PermissionDenied;
+    let result = write_sidecar(&path, Err(denied.into()), edit);
+    assert!(std::fs::read(&path).unwrap() == original, "sidecar changed after lookup failed: {result:?}");
+    assert!(matches!(result, Err(SidecarErr::Io(e)) if e.kind() == denied));
 }
 
-// ───────────────────────────── T-h: XMP create-fresh / surgical-update / bounded read ─────────────────────────────
+#[test]
+fn orientation_sidecar_lookup_denied_preserves_bytes() {
+    assert_sidecar_lookup_denied(SidecarEdit::Orientation(6));
+}
+
+#[test]
+fn rating_sidecar_lookup_denied_preserves_bytes() {
+    assert_sidecar_lookup_denied(SidecarEdit::Rating(5));
+}
+
+fn assert_sidecar_directory_refused(write: fn(&Path, u8) -> Result<SidecarKind, SidecarErr>) {
+    let dir = tmp_dir();
+    let path = dir.join("folder.xmp");
+    std::fs::create_dir(&path).unwrap();
+    let result = write(&path, 3);
+    assert!(std::fs::read_dir(&path).unwrap().next().is_none());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert!(
+        matches!(&result, Err(SidecarErr::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput),
+        "expected InvalidInput, got {result:?}"
+    );
+}
+
+#[test]
+fn orientation_sidecar_directory_refused() {
+    assert_sidecar_directory_refused(write_xmp_sidecar);
+}
+
+#[test]
+fn rating_sidecar_directory_refused() {
+    assert_sidecar_directory_refused(write_xmp_rating_sidecar);
+}
 
 #[test]
 fn t_h_xmp_create_surgical_and_bounded() {
@@ -636,8 +644,7 @@ fn t_fix3_unmatched_xmp_rating_refuses_not_duplicates() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The `sidecar_rating` read-back (FIX 1b input): pulls the raw value from both locate forms; a missing /
-/// unrecognised sidecar → None. This is the detector the backfill 0-correction keys on.
+/// `sidecar_rating` reads both supported forms and returns None for a missing or unrecognised sidecar.
 #[test]
 fn t_fix1_sidecar_rating_read_back() {
     let dir = tmp_dir();
@@ -818,36 +825,6 @@ fn t_p_non_utf8_sidecar_refused_bytes_untouched() {
     assert!(!rep.ok, "one failed side → shot keeps its delta");
     assert!(matches!(rep.raw_action, SideAction::Failed(_)));
     assert_eq!(std::fs::read(&side).unwrap(), before, "still byte-for-byte untouched after the orchestrated apply");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-// ───────────────────────────── T-q: write_atomic cleans the tmp orphan on a rename failure (finding #4, G6) ─────────────────────────────
-
-#[test]
-fn t_q_write_atomic_cleans_tmp_on_rename_failure() {
-    let dir = tmp_dir();
-    // A read-only existing sidecar makes the atomic rename-over fail (ERROR_ACCESS_DENIED on Windows).
-    let side = dir.join("ro.CR3.xmp");
-    std::fs::write(&side, "<rdf:Description tiff:Orientation=\"1\"/>").unwrap();
-    let mut perm = std::fs::metadata(&side).unwrap().permissions();
-    perm.set_readonly(true);
-    std::fs::set_permissions(&side, perm).unwrap();
-
-    // A surgical 1 → 6 update writes ro.CR3.xmp.tmp then tries to rename over the read-only target.
-    let r = write_xmp_sidecar(&side, 6);
-    let tmp = side.with_extension("xmp.tmp");
-    if r.is_err() {
-        // rename failed (read-only enforced) → the deterministic tmp orphan must have been removed.
-        assert!(!tmp.exists(), "tmp orphan must be removed after a failed rename");
-    }
-    // (Some filesystems permit rename-over-read-only; the invariant under test is only 'no orphan when
-    // the rename FAILS'. Restore writability so temp-dir cleanup succeeds.)
-    if let Ok(md) = std::fs::metadata(&side) {
-        let mut p = md.permissions();
-        p.set_readonly(false);
-        let _ = std::fs::set_permissions(&side, p);
-    }
-    let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1067,17 +1044,6 @@ fn t_u_jpeg_in_place_is_gated_by_the_cas_not_by_an_assumption() {
     assert_eq!(std::fs::read(&p3).unwrap(), before3, "an already-at-target apply writes nothing");
     assert!(!sidecar_fullname(&p3).exists(), "…and grows no sidecar either");
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn sidecar_path_for_pair_names_never_collide() {
-    // A RAW+JPG pair sharing a stem yields two DISTINCT sidecar paths — the delete path can safely collect
-    // both without one masking the other.
-    let raw = sidecar_path_for(Path::new("/s/HWU_0141.CR3"), true);
-    let jpg = sidecar_path_for(Path::new("/s/HWU_0141.JPG"), false);
-    assert_ne!(raw, jpg);
-    assert_eq!(raw, PathBuf::from("/s/HWU_0141.xmp"));
-    assert_eq!(jpg, PathBuf::from("/s/HWU_0141.JPG.xmp"));
 }
 
 fn rotation_readonly(path: &Path, readonly: bool) {

@@ -326,8 +326,25 @@ impl From<std::io::Error> for PatchErr {
 /// `target` are EXIF values (1..=8); the caller computes `target = compose_exif_orientation(expected,
 /// delta)`. A truncated/anomalous/tagless JPEG returns `Err(Locate(..))` and NEVER writes a byte.
 pub fn patch_jpeg_orientation(path: &Path, expected: u8, target: u8) -> Result<JpegPatch, PatchErr> {
+    patch_jpeg_with_stamp(path, expected, target).map(|(action, _)| action)
+}
+
+/// Identity either side of an actual JPEG write, taken from the handle that changed the bytes.
+/// A sidecar write or an already-correct JPEG cannot establish a new original-file identity.
+#[derive(Clone, Copy)]
+pub struct JpegWriteStamp {
+    pub before: (u64, std::time::SystemTime),
+    pub after: (u64, std::time::SystemTime),
+}
+
+fn patch_jpeg_with_stamp(
+    path: &Path,
+    expected: u8,
+    target: u8,
+) -> Result<(JpegPatch, Option<JpegWriteStamp>), PatchErr> {
     let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
-    let len = f.metadata()?.len();
+    let original = f.metadata()?;
+    let len = original.len();
     // Read the locate prefix from the SAME handle we will write through.
     let cap = JPEG_LOCATE_CAP.min(len as usize);
     let mut buf = vec![0u8; cap];
@@ -341,7 +358,7 @@ pub fn patch_jpeg_orientation(path: &Path, expected: u8, target: u8) -> Result<J
     read_full(&mut f, &mut cur)?;
     let fresh = loc.endian.u16(&cur);
     if fresh == target as u16 {
-        return Ok(JpegPatch::AlreadyTarget); // idempotent — crash recovery / re-apply
+        return Ok((JpegPatch::AlreadyTarget, None)); // idempotent — crash recovery / re-apply
     }
     if fresh != expected as u16 {
         return Err(PatchErr::Cas { expected, target, found: fresh });
@@ -350,11 +367,28 @@ pub fn patch_jpeg_orientation(path: &Path, expected: u8, target: u8) -> Result<J
     f.seek(SeekFrom::Start(loc.value_offset))?;
     f.write_all(&loc.endian.enc16(target as u16))?;
     f.flush()?;
+    // Windows can defer assigning a write time until the last writable handle closes.
+    // Assign this write's time while we still own the file, so a later path lookup
+    // can never attribute a replacement or another writer's timestamp to this patch.
+    #[cfg(windows)]
+    let stamp_ready = f.set_modified(std::time::SystemTime::now()).is_ok();
+    #[cfg(not(windows))]
+    let stamp_ready = true;
     crate::file_io::sync_file(&f)?; // durability: the value must survive a crash before the read-back / delta clear
+    let stamp = (|| {
+        let current = f.metadata().ok()?;
+        if !stamp_ready || current.len() != len {
+            return None;
+        }
+        Some(JpegWriteStamp {
+            before: (len, original.modified().ok()?),
+            after: (len, current.modified().ok()?),
+        })
+    })();
     drop(f); // close before the normal reader re-opens it
     // Read-back through the NORMAL bounded path (contract item 2 / the A1 bounded-read discipline).
     match exif_orientation(path) {
-        Some(v) if v == target as u32 => Ok(JpegPatch::Patched),
+        Some(v) if v == target as u32 => Ok((JpegPatch::Patched, stamp)),
         other => Err(PatchErr::Verify { target, found: other }),
     }
 }
@@ -594,13 +628,31 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// gets a fresh minimal xpacket; an existing one is read BOUNDED (4 MB) and text-surgically updated,
 /// preserving all foreign content; an unrecognised existing structure is refused (never clobbered).
 pub fn write_xmp_sidecar(sidecar_path: &Path, target: u8) -> Result<SidecarKind, SidecarErr> {
-    match std::fs::metadata(sidecar_path) {
+    write_sidecar(sidecar_path, std::fs::metadata(sidecar_path), SidecarEdit::Orientation(target))
+}
+
+enum SidecarEdit {
+    Orientation(u8),
+    Rating(u8),
+}
+
+/// Only a NotFound lookup permits creation. Any other error could hide edits in an existing file.
+fn write_sidecar(
+    sidecar_path: &Path,
+    state: std::io::Result<std::fs::Metadata>,
+    edit: SidecarEdit,
+) -> Result<SidecarKind, SidecarErr> {
+    match state {
         Ok(m) if m.is_file() => {
             if m.len() > XMP_READ_CAP {
                 return Err(SidecarErr::TooLarge);
             }
             let existing = read_bounded_string(sidecar_path, XMP_READ_CAP)?;
-            match xmp_surgical_set(&existing, target) {
+            let update = match edit {
+                SidecarEdit::Orientation(target) => xmp_surgical_set(&existing, target),
+                SidecarEdit::Rating(rating) => xmp_surgical_set_rating(&existing, rating),
+            };
+            match update {
                 Some((_, false)) => Ok(SidecarKind::AlreadyTarget),
                 Some((new_text, true)) => {
                     write_atomic(sidecar_path, new_text.as_bytes())?;
@@ -609,21 +661,27 @@ pub fn write_xmp_sidecar(sidecar_path: &Path, target: u8) -> Result<SidecarKind,
                 None => Err(SidecarErr::Unrecognised),
             }
         }
-        _ => {
-            write_atomic(sidecar_path, fresh_xmp(target).as_bytes())?;
+        Ok(_) => Err(SidecarErr::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the side file's path is not a regular file",
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let fresh = match edit {
+                SidecarEdit::Orientation(target) => fresh_xmp(target),
+                SidecarEdit::Rating(rating) => fresh_xmp_rating(rating),
+            };
+            write_atomic(sidecar_path, fresh.as_bytes())?;
             Ok(SidecarKind::CreatedFresh)
         }
+        Err(e) => Err(SidecarErr::Io(e)),
     }
 }
 
 // ───────────── the xmp:Rating sidecar (v0.8.69, E/H2 — the OUTPUT contract) ─────────────
 //
 // Ratings must be able to LEAVE the app so Lightroom / Bridge / competitors read them. The star rating
-// is the Adobe basic-schema `xmp:Rating` (0..=5), NOT the `tiff:` namespace the rotation path uses — so
-// this is a PARALLEL create/surgical-update path, deliberately kept SEPARATE from the security-reviewed
-// `tiff:Orientation` code above (zero risk of regressing the rotation writer) while reusing its proven
-// primitives verbatim: the bounded 4 MB read (`read_bounded_string`), the strict-UTF-8 refusal, the
-// tmp+fsync+rename `write_atomic`, and the `SidecarKind`/`SidecarErr` vocabulary. The two schemas are
+// is the Adobe basic-schema `xmp:Rating` (0..=5). Each property has its own template and text editor.
+// Both use `write_sidecar` for the metadata check, bounded UTF-8 read and atomic write. The schemas are
 // byte-compatible: a rating write into an Orientation-only sidecar (or vice-versa) surgically INSERTS its
 // own property + xmlns without disturbing the other, so a RAW's `basename.xmp` can carry both at once.
 //
@@ -752,9 +810,7 @@ fn mentions_xmp_rating(s: &str) -> bool {
 /// Read the `xmp:Rating` raw value string from an existing sidecar (the READ twin of the write path's two
 /// locate forms — attribute `="N"`/`'N'`, element `<xmp:Rating>N</…>`). Bounded 4 MB read; a missing /
 /// oversized / unreadable / non-UTF-8 sidecar, or one with no recognisable `xmp:Rating`, → `None`. The
-/// `xmp:Rating=` needle carries its `=` so it never matches `xmp:RatingPercent=`. Used by the backfill
-/// 0-correction to detect a STALE non-zero rating on a now-unrated photo's already-written sidecar (so it
-/// is cleared to `0` in place) — it NEVER creates a sidecar, so a never-rated photo stays sidecar-less.
+/// `xmp:Rating=` needle carries its `=` so it never matches `xmp:RatingPercent=`.
 pub fn sidecar_rating(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > XMP_READ_CAP {
@@ -795,26 +851,7 @@ fn xmp_read_rating(existing: &str) -> Option<String> {
 /// survives byte-for-byte); an unrecognised existing structure is refused (never clobbered). Mirrors
 /// [`write_xmp_sidecar`] exactly but for the rating property. The write is a durable tmp+fsync+rename.
 pub fn write_xmp_rating_sidecar(sidecar_path: &Path, rating: u8) -> Result<SidecarKind, SidecarErr> {
-    match std::fs::metadata(sidecar_path) {
-        Ok(m) if m.is_file() => {
-            if m.len() > XMP_READ_CAP {
-                return Err(SidecarErr::TooLarge);
-            }
-            let existing = read_bounded_string(sidecar_path, XMP_READ_CAP)?;
-            match xmp_surgical_set_rating(&existing, rating) {
-                Some((_, false)) => Ok(SidecarKind::AlreadyTarget),
-                Some((new_text, true)) => {
-                    write_atomic(sidecar_path, new_text.as_bytes())?;
-                    Ok(SidecarKind::Updated)
-                }
-                None => Err(SidecarErr::Unrecognised),
-            }
-        }
-        _ => {
-            write_atomic(sidecar_path, fresh_xmp_rating(rating).as_bytes())?;
-            Ok(SidecarKind::CreatedFresh)
-        }
-    }
+    write_sidecar(sidecar_path, std::fs::metadata(sidecar_path), SidecarEdit::Rating(rating))
 }
 
 /// Read at most `cap` bytes of a text file and decode it as STRICT UTF-8. The `take` caps the allocation
@@ -825,6 +862,10 @@ pub fn write_xmp_rating_sidecar(sidecar_path: &Path, rating: u8) -> Result<Sidec
 /// so a multi-byte char is never split at the boundary → no false NotUtf8 on a legitimate sidecar.
 fn read_bounded_string(path: &Path, cap: u64) -> Result<String, SidecarErr> {
     let f = std::fs::File::open(path)?;
+    read_bounded_handle(f, cap)
+}
+
+fn read_bounded_handle(f: std::fs::File, cap: u64) -> Result<String, SidecarErr> {
     let mut buf = Vec::new();
     f.take(cap).read_to_end(&mut buf)?;
     // v0.8.152 (R3-L7) — the TOCTOU that could TRUNCATE a foreign file, closed.
@@ -873,6 +914,12 @@ pub fn sidecar_orientation(path: &Path, is_raw: bool) -> Option<u8> {
         return None;
     }
     xmp_read_orientation(&read_bounded_string(&sc, XMP_READ_CAP).ok()?)
+}
+
+/// Read an orientation through a handle for which the caller has already ruled out cloud recall.
+pub fn sidecar_orientation_from(file: std::fs::File) -> Option<u8> {
+    if file.metadata().ok()?.len() > XMP_READ_CAP { return None; }
+    xmp_read_orientation(&read_bounded_handle(file, XMP_READ_CAP).ok()?)
 }
 
 /// Extract `tiff:Orientation` (1..=8) from an existing sidecar's text — the READ-ONLY twin of
@@ -1016,11 +1063,24 @@ pub struct RotApplyPlan {
     pub delta: u8,
 }
 
+/// Predicted JPEG output using the same tag locator and compare-and-swap decision as Apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JpegRotationTarget { File, Sidecar, AlreadyTarget }
+
+/// The Library has no decoded base for an unopened JPEG. Derive it from the local
+/// sidecar/tag, using the caller's already-opened handle so counting can forbid recall.
+pub fn preview_jpeg_rotation(path: &Path, file: std::fs::File, sidecar: Option<u8>, delta: u8)
+    -> Result<(u8, JpegRotationTarget), RotationFailure>
+{
+    permissions::preview_jpeg(path, file, sidecar, delta)
+}
+
 /// The result of applying one shot: whether every attempted side succeeded, the new finished-side base
 /// TURNS (for the caller's `note_base`, so the display stays a no-op under auto-orient), and per-side
 /// actions for the log.
 pub struct RotApplyReport {
     pub ok: bool,
+    pub jpeg_write: Option<JpegWriteStamp>,
     /// v0.8.102: in RESIDUAL terms — the SAME units as [`RotApplyPlan::base_turns`] and as what
     /// `read_orientation` will return on the next read, NOT the turns of the value written to disk.
     /// The contract the caller's no-op invariant rests on: `new_base_turns == (plan.base_turns +
@@ -1068,6 +1128,23 @@ pub struct RotApplyReport {
 /// comes back in, where it is PROBED — safely, because there the probe's degradation is in step with
 /// the base it is subtracted from. Nothing else in the tree needs to know.
 pub fn apply_rotation(plan: &RotApplyPlan) -> RotApplyReport {
+    let mut stamp = None;
+    let mut report = apply_rotation_with(plan, |p, before, after| {
+        let (action, written) = patch_jpeg_with_stamp(p, before, after)?;
+        stamp = written;
+        Ok(action)
+    }, sidecar_action);
+    report.jpeg_write = stamp;
+    report
+}
+
+mod pair;
+pub use pair::{apply_library_rotation, PairFailure};
+
+fn apply_rotation_with(plan: &RotApplyPlan,
+    mut patch: impl FnMut(&Path, u8, u8) -> Result<JpegPatch, PatchErr>,
+    mut write_side: impl FnMut(&Path, u8) -> SideAction,
+) -> RotApplyReport {
     let delta = plan.delta & 3;
     let mut new_base_turns = plan.base_turns & 3;
     // FILE-ABSOLUTE turns → RESIDUAL turns (the units `base_turns`/`new_base_turns` are in).
@@ -1110,7 +1187,7 @@ pub fn apply_rotation(plan: &RotApplyPlan) -> RotApplyReport {
         Err(error) => {
             let failed = || SideAction::Failed(error.clone());
             return RotApplyReport {
-                ok: false, new_base_turns,
+                ok: false, new_base_turns, jpeg_write: None,
                 finished_action: if plan.finished.is_some() { failed() } else { SideAction::Skipped },
                 raw_action: if plan.raw.is_some() { failed() } else { SideAction::Skipped },
             };
@@ -1143,7 +1220,7 @@ pub fn apply_rotation(plan: &RotApplyPlan) -> RotApplyReport {
             let result = match jpeg_route {
                 Some(permissions::JpegRoute::Sidecar(error)) => Err(error),
                 Some(permissions::JpegRoute::AlreadyTarget) => Ok(JpegPatch::AlreadyTarget),
-                _ => patch_jpeg_orientation(p, expected, target),
+                _ => patch(p, expected, target),
             };
             match result {
                 Ok(JpegPatch::Patched) => {
@@ -1164,7 +1241,7 @@ pub fn apply_rotation(plan: &RotApplyPlan) -> RotApplyReport {
                     let cur = current_for_sidecar(p, false);
                     let target = compose_exif_orientation(cur, delta);
                     new_base_turns = residual_turns(cur, target);
-                    sidecar_action(&sidecar_fullname(p), target)
+                    write_side(&sidecar_fullname(p), target)
                 }
                 Err(PatchErr::Cas { found, .. }) => {
                     // The file's fresh value matched neither belief — compose on what IS there and write
@@ -1174,7 +1251,7 @@ pub fn apply_rotation(plan: &RotApplyPlan) -> RotApplyReport {
                     let cur = if (1..=8).contains(&found) { found as u8 } else { 1 };
                     let target = compose_exif_orientation(cur, delta);
                     new_base_turns = residual_turns(cur, target);
-                    sidecar_action(&sidecar_fullname(p), target)
+                    write_side(&sidecar_fullname(p), target)
                 }
                 Err(PatchErr::Io(error)) => SideAction::Failed(RotationFailure::io(p, error)),
                 Err(PatchErr::Verify { target, found }) => SideAction::Failed(
@@ -1196,7 +1273,7 @@ pub fn apply_rotation(plan: &RotApplyPlan) -> RotApplyReport {
                 .unwrap_or_else(|| turns_to_orientation(plan.base_turns));
             let target = compose_exif_orientation(cur, delta);
             new_base_turns = residual_turns(cur, target);
-            sidecar_action(&sidecar_fullname(p), target)
+            write_side(&sidecar_fullname(p), target)
         }
     };
 
@@ -1219,12 +1296,12 @@ pub fn apply_rotation(plan: &RotApplyPlan) -> RotApplyReport {
             if plan.finished.is_none() {
                 new_base_turns = turns_of(target);
             }
-            sidecar_action(&sidecar_basename(p), target)
+            write_side(&sidecar_basename(p), target)
         }
     };
 
     let ok = finished_action.ok() && raw_action.ok();
-    RotApplyReport { ok, new_base_turns, finished_action, raw_action }
+    RotApplyReport { ok, new_base_turns, finished_action, raw_action, jpeg_write: None }
 }
 
 /// Map a sidecar write result to a `SideAction`.

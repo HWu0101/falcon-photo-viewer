@@ -1,0 +1,64 @@
+// Test-only probe (the clean-up, step 1.4 a and b, 23 November 2026): the production `MenuPanel` (ui/menu_panel.slint) whose
+// overlay starts 44 px down (as the window's starts under the title bar), with its placement, anchor and the height of
+// its four rows driven from the test (`menu_panel_tests.rs`), so every placement is measured where a row can drive it
+// (each real menu stands at one place). A fixture built in falcon-native carries no element debug info,
+// so the probe hands out what the rows read: the panel's rectangle in the window (`live`, the shell's `geo`), the
+// body's natural height, and what the last `placed` call said and how many came.
+// The rows are plain children (no `for`): a changed height reaches the panel through bindings alone, with no frame.
+// A SECOND shell, mounted by `open` as a host mounts its menu, records its own `placed` calls (`mount-*`), so a row
+// can see what is said at the instant it is made, before any change handler runs.
+import { MenuPanel, MenuPlacement } from "../../ui/menu_panel.slint";
+import { GlassRect } from "../../ui/structs.slint";
+
+export component MenuPanelProbe inherits Window {
+    in property <MenuPlacement> placement: MenuPlacement.context;
+    in property <length> anchor-x: 300px;
+    in property <length> anchor-y: 200px;
+    in property <length> row-h: 30px;
+    in property <bool> open: false;
+    out property <length> top: 44px;
+    out property <GlassRect> live: m.geo;
+    out property <length> natural-height: m.natural-height;
+    out property <int> placed-n: 0;
+    out property <GlassRect> placed-geo;
+    out property <GlassRect> placed-local;
+    out property <int> mount-n: 0;
+    out property <GlassRect> mount-geo;
+    out property <GlassRect> mount-local;
+    m := MenuPanel {
+        y: root.top;
+        height: parent.height - self.y;
+        width: 100%;
+        anchor-x: root.anchor-x;
+        anchor-y: root.anchor-y;
+        menu-width: 190px;
+        placement: root.placement;
+        placed(geo, local) => {
+            root.placed-n += 1;
+            root.placed-geo = geo;
+            root.placed-local = local;
+        }
+        Rectangle { height: root.row-h; }
+        Rectangle { height: root.row-h; }
+        Rectangle { height: root.row-h; }
+        Rectangle { height: root.row-h; }
+    }
+    if root.open : MenuPanel {
+        y: root.top;
+        height: parent.height - self.y;
+        width: 100%;
+        anchor-x: root.anchor-x;
+        anchor-y: root.anchor-y;
+        menu-width: 190px;
+        placement: root.placement;
+        placed(geo, local) => {
+            root.mount-n += 1;
+            root.mount-geo = geo;
+            root.mount-local = local;
+        }
+        Rectangle { height: root.row-h; }
+        Rectangle { height: root.row-h; }
+        Rectangle { height: root.row-h; }
+        Rectangle { height: root.row-h; }
+    }
+}

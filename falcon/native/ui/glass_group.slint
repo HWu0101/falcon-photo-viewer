@@ -1,0 +1,22 @@
+import { GlassRect, GlassSlot, GlassPiece, GlassRow } from "structs.slint";
+import { BackdropGlass } from "panels.slint";
+
+// `GlassPiece` and `GlassRow` are declared in structs.slint (so a piece's host can read the row's readiness by a
+// binding: `GlassRow.ready`) and are this file's to hand on, as before.
+export { GlassPiece, GlassRow }
+
+// Keep one marker mounted, below all its pieces' foregrounds and above their shared
+// ground. Bind pieces to [] while the row is hidden. Bind the inherited source to
+// the real backdrop's canvas (`GlassReg.canvas`) and ox/oy to the parent origin in window coordinates.
+export component GroupedBackdropGlass inherits BackdropGlass {
+    in property <[GlassPiece]> pieces;
+    function publish() {
+        GlassRow.pieces = root.pieces;
+        GlassRow.revision += 1;
+    }
+    init => { root.publish(); }
+    changed pieces => { root.publish(); }
+    slot: GlassRow.slot;
+    out property <bool> ready: root.slot.on && root.slot.gen == GlassRow.revision && root.pieces.length > 0;
+    opacity: root.ready ? 1 : 0;
+}

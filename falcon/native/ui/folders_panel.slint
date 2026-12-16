@@ -1,0 +1,767 @@
+// THE FOLDERS PANEL (stage 6, 29 November 2026; the owner's design of 18 November 2026, frame B5 `1504:1876`: "yes
+// this is the right design."; every number below is the board's, `SPEC-STAGE6-from-the-boards.md` section C, in the
+// panel's own coordinates). "the folder panel count as a big panel like any other ones opens from the top bar": the
+// big panels' glass (its K2b block behind the tree) or, in legacy blur, the big panels' solid surface; each control
+// is its kit's, in that look's form. It stands where the Review panel and Settings stand (x 3, from 3 px under the
+// title bar to 3 px above the window's bottom, 500 wide), so one of them shows at a time.
+//
+//   y 18   the title line: "Folders" (the panels' title), "Browse by" in the text white, the switch "By folder |
+//          Merged" (`FolderTimelineSwitch` with its words), the ×; the title line is `PanelHeader`
+//   y 68   the block (x 12, 476 wide), down to 66 px above the panel's bottom. In it, 8 px from its top, left and right
+//          (the owner, 30 November 2026: "it should have even spacing on all sides instead of touching the top"), THE
+//          SEARCH FIELD "Go to folder…" (`TextField`'s words kind, 460 x 32), and from 8 px under the field THE LIST:
+//          the tree (`FolderTreeRow` a row, worked out by Rust: folders_panel.rs) and under its last row, while a
+//          folder is pinned, THE PINNED LIST (a dividing line, the heading "Pinned", the pinned folders as the search
+//          draws them: `FolderFindRow`; it scrolls with the tree), or, while the field is typed in, the search's list
+//          (`FolderFindRow` a row, worked out by Rust: folders_panel/find.rs); the kit's soft scroll bar beside the
+//          block; the big panels' list fades
+//   y -50  "Open folder…" (the solid accent) and "Open image…" (the outlined accent), 226 x 32 each, 18 px above the
+//          panel's bottom
+//
+// THE SEARCH (the owner, 30 November 2026: "A2 with its different states approved"; the boards: page "Design
+// decisions", section `1636:364`). The field is always shown. At rest it shows its placeholder and the key's words at
+// its right end ("Ctrl+G"; "⌘G" on a Mac); while it holds the keyboard or any text it shows the cancel button there
+// (the owner: "there should be a visible cancel button instead of relying on esc on keyboard alone"; the panel's own
+// close cross in the field's grey, its tooltip 6 px under the field). What the list shows is Rust's (`find-view`): 0
+// the tree, 1 the pinned folders under the heading "Pinned" (the field active with nothing typed; on the start screen
+// also at rest), 2 the folders found, 3 the words "No folder named …". The field's keys: Up and Down move the
+// keyboard's row, Enter opens it, Esc cancels; every other key types. A click on a row opens it.
+//
+// Every fact is a declared input and every effect a declared callback; the host (main_window.slint, `fpwrap`) writes
+// them into the window. Nothing here lists a folder or asks which view is shown.
+
+import { Theme, Tip, Gesture } from "theme.slint";
+import { MiniVBar, JumpThumb } from "widgets.slint";
+import { ChevronGlyph, MenuGlyph, LibraryViewGlyph, PhotoViewGlyph, CloseGlyph, PinGlyph } from "glyphs.slint";
+import { TreeLine, FindLine, GlassRect, BigGlass, BlockSlot } from "structs.slint";
+import { IconBtn, ActionBtn, TextField } from "controls.slint";
+import { GlassPanel, PanelHeader, HRule, PanelBottomFade, ListFadeGlass, ListTopFadeGlass, GlassSpot, GlassPicture } from "panels.slint";
+import { MarksBar, FoldersWell } from "folder_parts.slint";
+import { FolderTimelineSwitch } from "library_bar.slint";
+
+// ONE ROW OF THE TREE, drawn from one `TreeLine` (`entry`) (where each part stands is Rust's, `folders_panel::place`; the row
+// draws it). In the tree's frame: its left edge `left` px into the panel, so a panel x is `x - left` here.
+//  - the open folder: the highlight (the accent at 16 %, corner 8) from its level's first item to x 480;
+//  - under the pointer: the one hover wash (white 15 %), the same rectangle (the button row: the button's own);
+//  - THE ARROW where Rust gives one (the chevron: down while the folders inside are drawn under the row, right while
+//    they are not), on every folder that has folders inside (the owner, 30 November 2026: "it should be able to
+//    collapse the opened one so that the user can see the rest of the folders at the same level"; 1 December 2026:
+//    "every folder should show the fold/expand on hover and it becomes an independent hover, and clicking on it only
+//    does folding/unfolding, and does not change the current viewing folder"): the kit's small icon button, 24 px wide
+//    and the row's height, centred on the chevron (`arrowbtn`), with the button's own wash under the pointer. A press
+//    on it folds or unfolds the row (`fold`) and never opens a folder; a right click there copies the path, as on the
+//    rest of the row. The pointer on the arrow is not the pointer on the row: the row's wash and its pin button are
+//    the row's own area's. Where Rust says so (`arrow-pointed`: a folded folder beside or inside another) the chevron
+//    is drawn only while the pointer is on the row or on the arrow;
+//  - a row with photos: the thumbnail 48 x 32, corner 4 (the menus' `JumpThumb`: the picture, the empty well, the cloud
+//    outline; a folder that holds only folders: `FoldersWell` over the empty well), the name 10 px under the row's top, the marks bar 32 px under it (150 x 5, marks 2 wide: the title bar
+//    menu row's bar, 90 x 4 with marks 1.5 under a 26 px thumbnail, at this row's 32 px), the count;
+//  - Falcon's own folder: its icon (`MenuGlyph`: 3 the flag for Picks, 4 the reject box for Rejected, 19 the folder for an
+//    export folder), the name and the count in the grey;
+//  - a folder that cannot be read: its name only, in the names' white (as the title bar menu's row);
+//  - the open folder's row only: the pair "Show all in photo view" and "Show all in library" (the owner, 1 December
+//    2026: "always show pair"; the photo view's glyph and the Library's as the Photo | Library switch draws them, in
+//    one ink, each on the kit's icon button, the photo view's at the left), ending 6 px before the count, each tooltip
+//    4 px under its button: all the photos of the folder and of the folders inside it, connected, in that view. Each
+//    looks live wherever its action is possible (`photo-live`, `library-live`), also on a folder that holds only
+//    folders. THE VIEW THAT SHOWS THE FOLDER NOW wears the button's active state in blue (the owner, 1 December 2026:
+//    "use the active state blue color to indicate it is already in library view and a hover says this message, and a
+//    click on it simply returns to the beginning of the folder in the library view (reset to top)"; "The blue state
+//    is the active state, NOT just for library"): `library-here`, `photo-here`; its tooltip then says "Already in
+//    library view" or "Already in photo view". Neither is dimmed for being the view that shows;
+//  - every folder that can be read, and every pinned one: the pin button at the row's right end (`pinbtn` below),
+//    shown under the pointer and on a pinned folder; the count ends 6 px before its place;
+//  - the reveal button: the kit's ghost action button (`ActionBtn` variant 2), 30 px tall, to x 480.
+// A click opens a different folder if readable or allowed as a cloud folder. A right click copies
+// its path, as on the title bar's names.
+export component FolderTreeRow inherits Rectangle {
+    in property <TreeLine> entry;
+    in property <length> left: 12px;
+    in property <bool> glass;            // the panel's glass is drawn (`BigGlass.fp`)
+    in property <bool> library-live;     // "Show all in library" takes a press (else it is dimmed)
+    in property <bool> photo-live;       // "Show all in photo view" takes a press (else it is dimmed)
+    in property <bool> library-here;     // the Library shows the row's folder now: its button is the active one
+    in property <bool> photo-here;       // the photo view shows the row's folder now: its button is the active one
+    callback open(string);
+    callback copy(string);
+    callback reveal();
+    callback show-library();
+    callback show-photo();
+    callback fold(string);
+    callback pin(string);
+    callback unpin(string);
+    property <bool> folder: root.entry.shape != 3 && root.entry.shape != 4;
+    property <length> right: 480px - root.left;
+    // The row offers the pin button; the pointer is on the row (the button included).
+    property <bool> pinnable: root.folder && (root.entry.pinned || root.entry.line.readable);
+    property <bool> pointed: ta.has-hover;
+    // Where the pin button's tooltip stands (window y): 4 px under the button.
+    property <length> pin-tip-y: ta.absolute-position.y + (root.height + 28px) / 2 + 4px;
+    // The row has an arrow (its fold's control).
+    property <bool> has-arrow: root.folder && root.entry.chevron-x >= 0;
+    y: root.entry.y;
+    height: root.entry.h;
+    accessible-role: button;
+    accessible-label: root.folder ? root.entry.line.name : root.entry.words;
+    property <length> row-inset: 1px;
+    property <length> arrow-gap: 3px;
+    if root.folder && root.entry.line.open : highlight := Rectangle {
+        x: root.entry.wash-x - root.left; y: root.row-inset;
+        width: root.right - self.x; height: root.height - 2 * root.row-inset;
+        border-radius: Theme.radius-ctrl;
+        background: Theme.accent-soft;
+    }
+    if root.folder && root.pointed : wash := Rectangle {
+        x: root.entry.wash-x - root.left; y: root.row-inset;
+        width: root.right - self.x; height: root.height - 2 * root.row-inset;
+        border-radius: Theme.radius-ctrl;
+        background: Theme.hover;
+    }
+    if root.entry.shape == 1 : thumb := JumpThumb {
+        x: root.entry.thumb-x - root.left; y: (root.height - 32px) / 2;
+        width: 48px; height: 32px; corner: 4px;
+        item: { thumb: root.entry.line.thumb, valid: root.entry.line.thumb-valid, cloud: root.entry.line.cloud };
+    }
+    if root.entry.shape == 1 && root.entry.line.only-folders && !root.entry.line.thumb-valid && !root.entry.line.cloud : folders := FoldersWell {
+        x: root.entry.thumb-x - root.left; y: (root.height - 32px) / 2;
+        width: 48px; height: 32px; corner: 4px;
+    }
+    // Falcon's own folder's icon: with the new glass the icon grey (IC13, the owner, 14 November 2026: "#e8e8e8 on
+    // solid surfaces, #f7f7f7 on glass and the soft edge", "All of them"), `icon-glass` on the panel's glass and `icon`
+    // where the panel is solid; legacy blur keeps its grey (the decision does not name legacy blur). Its name and
+    // count stay in the grey.
+    if root.entry.shape == 2 : MenuGlyph {
+        kind: root.entry.line.own == 1 ? 3 : root.entry.line.own == 2 ? 4 : 19;
+        x: root.entry.thumb-x - root.left; y: (root.height - self.height) / 2;
+        tint: !Theme.new-glass ? Theme.text-mute : root.glass ? Theme.icon-glass : Theme.icon;
+    }
+    if root.folder : name := Text {
+        x: root.entry.name-x - root.left;
+        y: root.entry.shape == 1 ? 10px : (root.height - self.height) / 2;
+        width: max(0px, root.facts-x - self.x - 8px);
+        text: root.entry.line.name;
+        color: root.entry.shape == 2 ? Theme.text-mute : Theme.text;
+        font-size: Theme.font-md;
+        overflow: elide;
+    }
+    if root.entry.shape == 1 && root.entry.marks-known : bar := MarksBar {
+        x: root.entry.name-x - root.left; y: 32px;
+        width: 150px; height: 5px; mark-width: 2px;
+        marks: root.entry.line.marks;
+    }
+    // Always mounted (its width is the name's room); "" while the row shows no count.
+    count := Text {
+        x: root.right - 38px - self.width; y: (root.height - self.height) / 2;
+        text: root.entry.count;
+        color: Theme.text-mute;
+        font-size: Theme.font-sm; font-weight: 600;
+    }
+    property <bool> lib: root.entry.shape == 1 && root.entry.line.open;
+    // Where the name's room ends: the pair of view buttons on the open folder's row, else the count, else the pin
+    // button.
+    property <length> facts-x: root.lib ? count.x - (root.entry.count == "" ? 0px : 6px) - 56px
+        : (root.entry.count == "" ? root.right - 32px : count.x);
+    ta := TouchArea {
+        enabled: root.folder;
+        clicked => {
+            if (root.entry.can-open && !root.entry.line.open) { root.open(root.entry.line.path); }
+        }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) { root.copy(root.entry.line.path); }
+        }
+        // THE PIN BUTTON (the owner, 1 December 2026: "add a pin button to the right end of the folder"): the kit's
+        // icon button, 28 px, its right edge 4 px inside the row's right end, the set's pin 16 px in it. It shows
+        // while the row is under the pointer, and always on a pinned folder (blue and filled, as the Review panel's
+        // pin while on). A press pins the folder to the start screen, or unpins it; it never reaches the row. Inside
+        // the row's own pointer area, so the row stays under the pointer while the pointer is on the button; mounted
+        // only where it shows (a tree of thousands of rows carries no button a row).
+        if root.pinnable && (root.entry.pinned || root.pointed) : pinbtn := IconBtn {
+            x: root.right - 4px - 28px; y: (root.height - self.height) / 2;
+            width: 28px; height: 28px;
+            on-glass: root.glass;
+            tip: root.entry.pinned ? @tr("falcon" => "Unpin") : @tr("falcon" => "Pin to start screen");
+            clicked => {
+                if (root.entry.pinned) { root.unpin(root.entry.line.path); } else { root.pin(root.entry.line.path); }
+            }
+            // The tooltip 4 px under the button (a positioned host: `Tip.cy` while the pointer is on it), also when
+            // the press changed its words under a resting pointer.
+            changed hovered => {
+                Tip.cy = self.hovered ? root.pin-tip-y : 0px;
+                Tip.above = false;
+            }
+            property <bool> on: root.entry.pinned;
+            changed on => {
+                if (self.hovered) { Tip.cy = root.pin-tip-y; Tip.above = false; }
+            }
+            pinmark := PinGlyph {
+                width: 16px; height: 16px;
+                x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2;
+                tint: root.entry.pinned ? Theme.accent : (root.glass ? Theme.icon-glass : Theme.icon);
+                fill-tint: root.entry.pinned ? Theme.accent : transparent;
+            }
+        }
+        // THE PAIR OF VIEW BUTTONS on the open folder's row, inside the row's own pointer area as the pin button is: the
+        // row keeps its wash and its pin button while the pointer is on them. A press stays theirs.
+        if root.lib : photobtn := IconBtn {
+            x: root.facts-x; y: (root.height - self.height) / 2;
+            width: 28px; height: 28px;
+            on-glass: root.glass;
+            enabled: root.photo-live;
+            active: root.photo-here;
+            tip: root.photo-here ? @tr("falcon" => "Already in photo view") : @tr("falcon" => "Show all in photo view");
+            clicked => { root.show-photo(); }
+            changed hovered => {
+                Tip.cy = self.hovered ? photoanchor.absolute-position.y + self.height + 4px : 0px;
+                Tip.above = false;
+            }
+            photoglyph := PhotoViewGlyph {
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                tint: root.photo-here ? Theme.accent : Theme.text-dim;
+            }
+            photoanchor := Rectangle { x: 0px; y: 0px; width: 0px; height: 0px; }
+        }
+        if root.lib : libbtn := IconBtn {
+            x: root.facts-x + 28px; y: (root.height - self.height) / 2;
+            width: 28px; height: 28px;
+            on-glass: root.glass;
+            enabled: root.library-live;
+            active: root.library-here;
+            tip: root.library-here ? @tr("falcon" => "Already in library view") : @tr("falcon" => "Show all in library");
+            clicked => { root.show-library(); }
+            // The tooltip 4 px under the button (a positioned host: `Tip.cy` while the pointer is on it).
+            changed hovered => {
+                Tip.cy = self.hovered ? anchor.absolute-position.y + self.height + 4px : 0px;
+                Tip.above = false;
+            }
+            // The glyph at its own size and line, as the Photo | Library switch draws it beside the photo view's (a
+            // smaller copy with a thinner line read dimmer than its neighbour).
+            libglyph := LibraryViewGlyph {
+                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                tint: root.library-here ? Theme.accent : Theme.text-dim;
+            }
+            anchor := Rectangle { x: 0px; y: 0px; width: 0px; height: 0px; }
+        }
+        // The button goes with the pointer (it is unmounted under it when the pointer leaves the row from the button
+        // itself): its tooltip, when it is the one showing, goes too.
+        changed has-hover => {
+            if (!self.has-hover && Tip.cy == root.pin-tip-y && (Tip.text == @tr("falcon" => "Unpin") || Tip.text == @tr("falcon" => "Pin to start screen"))) {
+                Tip.text = ""; Tip.cy = 0px;
+            }
+        }
+    }
+    // THE ARROW, over the row's own area (a press on it is its own): the chevron centred in the kit's small icon
+    // button, 24 px wide and the row's height.
+    if root.has-arrow : arrowbtn := IconBtn {
+        x: root.entry.chevron-x - root.left - 5px; y: 0px;
+        width: 24px; height: root.height;
+        // Match the gap on either side of the wash, even where the highlight starts at the picture.
+        wash-height: root.entry.shape == 1 ? root.height - 2 * (root.row-inset + root.arrow-gap) : 0px;
+        on-glass: root.glass;
+        clicked => { root.fold(root.entry.line.path); }
+        right-pressed => { root.copy(root.entry.line.path); }
+        // With the new glass in the icon grey (IC13, as Falcon's own folder's icon above); legacy blur keeps its grey.
+        if !root.entry.arrow-pointed || ta.has-hover || arrowbtn.hovered : arrowglyph := ChevronGlyph {
+            points-down: !root.entry.folded;
+            right: root.entry.folded;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            tint: !Theme.new-glass ? Theme.text-dim : root.glass ? Theme.icon-glass : Theme.icon;
+        }
+    }
+    if root.entry.shape == 3 : ActionBtn {
+        x: root.entry.name-x - root.left; y: 5px;
+        width: root.right - self.x; height: 30px;
+        variant: 2; glass: root.glass;
+        label: root.entry.words;
+        // A long folder name ends in "…" 12 px inside the button's ends.
+        inset: Theme.space-3;
+        clicked => { root.reveal(); }
+    }
+}
+
+// ONE ROW OF THE SEARCH'S LIST, drawn from one `FindLine` (`entry`) (the boards' rows, `NOTES-go-to-folder-round-3.md`: 60 px
+// a folder, in the list's frame as `FolderTreeRow` is in the tree's).
+//  - a folder (`shape` 0): the thumbnail 48 x 32 at x 40, where a top-level tree row's thumbnail stands, 14 px under
+//    the row's top, corner 3 (`JumpThumb`: the picture,
+//    the empty well, the cloud outline; a folder that holds only folders: `FoldersWell` over the empty well); the name
+//    from x 100 (60 px after the thumbnail's left edge, as in the tree), 10 px under the top, in three runs (the typed part SemiBold
+//    in the accent blue), cut with "…" inside the last run that still has room, 6 px before the count; the parent
+//    folder's path in the small grey 27 px under the top (cut at its START by Rust; it ends 12 px before the count); the
+//    marks bar 45 px under the top (`MarksBar`, 150 x 3, marks 1.5 wide); the count in the small SemiBold grey, its
+//    right edge at x 442, 6 px before the pin button (the tree row's: `pinbtn` below; on a folder that can be opened
+//    and on every pinned one). A folder whose drive is not connected: thumbnail, name, path and bar at 30 %, and "not
+//    connected" (Medium 12, grey) where the count stands, as the start screen's away card says it. A folder only in
+//    the cloud: the cloud outline in the thumbnail's place.
+//  - THE KEYBOARD'S ROW (`lit`) and the row under the pointer wear ONE wash: the white 15 % from x 30 to x 480, the
+//    row's full height, corner 8. It starts 10 px before the thumbnail, as it ends 10 px after the pin's ink (the pin
+//    button, 28 px, ends 4 px inside it with its 16 px pin centred): the owner, 1 December 2026, "it has normal
+//    spacing on the right but almost none on the left". The pointer does not move the keyboard's row.
+//  - the folder the person has open wears the tree's open-folder highlight (the accent at 16 %), the same rectangle.
+//  - the heading "Pinned" (`shape` 1): the grey in the row names' size (the owner, 1 December 2026: "it should not
+//    use this unusual tiny font, just use normal text size"), its left edge on the thumbnails' (x 40), centred in its
+//    row's height; the words "No folder named …" (`shape` 2): the
+//    grey at x 20 (where the button under them starts), 10 px under the row's top; the button "Search folders next to …" (`shape` 3): the tree's reveal
+//    button (`ActionBtn` variant 2, 30 px tall, 5 px under the row's top) from x 20 to x 480; the dividing line
+//    between the tree and the pinned list under it (`shape` 5): the panels' rule from x 20 to x 480 (8 px inside the
+//    block at both ends, as the search field), 8 px under the row's top.
+// A click on a folder's row is `choose(index)`. Like Enter it can open a cloud folder, but not the open
+// folder or a disconnected one. A right click copies its path, as on a tree row.
+export component FolderFindRow inherits Rectangle {
+    in property <FindLine> entry;
+    in property <length> left: 12px;
+    in property <bool> glass;
+    in property <brush> rule-ink: Theme.divider;   // the panel's rule ink (`GlassPanel.rule-ink`: white 30 % on its glass)
+    in property <bool> lit;
+    callback choose(int);
+    callback copy(string);
+    callback reveal();
+    callback pin(string);
+    callback unpin(string);
+    property <bool> folder: root.entry.shape == 0;
+    property <length> right: 480px - root.left;
+    property <float> dim: root.entry.away ? 0.3 : 1.0;
+    // The row offers the pin button; the pointer is on the row (the button included).
+    property <bool> pinnable: root.folder && (root.entry.pinned || (root.entry.line.readable && !root.entry.away));
+    property <bool> pointed: ta.has-hover;
+    property <length> pin-tip-y: ta.absolute-position.y + (root.height + 28px) / 2 + 4px;
+    // Where the count (or "not connected") starts, or the pin button: the name's room ends 6 px before it.
+    property <length> facts-x: root.entry.away ? awaywords.x : root.entry.count == "" ? root.right - 32px : count.x;
+    property <length> name-room: max(0px, root.facts-x - 6px - (100px - root.left));
+    y: root.entry.y;
+    height: root.entry.h;
+    accessible-role: button;
+    accessible-label: root.folder ? root.entry.line.name : root.entry.words;
+    if root.folder && root.entry.line.open : highlight := Rectangle {
+        x: 30px - root.left; y: 0px;
+        width: root.right - self.x; height: root.height;
+        border-radius: Theme.radius-ctrl;
+        background: Theme.accent-soft;
+    }
+    if root.folder && (root.lit || root.pointed) : wash := Rectangle {
+        x: 30px - root.left; y: 0px;
+        width: root.right - self.x; height: root.height;
+        border-radius: Theme.radius-ctrl;
+        background: Theme.hover;
+    }
+    if root.folder : thumb := JumpThumb {
+        x: 40px - root.left; y: 14px;
+        width: 48px; height: 32px;
+        opacity: root.dim;
+        item: { thumb: root.entry.line.thumb, valid: root.entry.line.thumb-valid, cloud: root.entry.line.cloud };
+    }
+    if root.folder && root.entry.line.only-folders && !root.entry.line.thumb-valid && !root.entry.line.cloud : folders := FoldersWell {
+        x: 40px - root.left; y: 14px;
+        width: 48px; height: 32px;
+    }
+    if root.folder : names := Rectangle {
+        x: 100px - root.left; y: 10px; width: root.name-room; height: nbefore.preferred-height;
+        opacity: root.dim;
+        nbefore := Text {
+            x: 0px; width: self.text == "" ? 0px : min(self.preferred-width, root.name-room);   // an empty run takes no room
+            text: root.entry.before;
+            color: Theme.text; font-size: Theme.font-md; overflow: elide;
+        }
+        nhit := Text {
+            x: nbefore.width; width: self.text == "" ? 0px : min(self.preferred-width, max(0px, root.name-room - nbefore.width));
+            text: root.entry.hit;
+            color: Theme.accent; font-size: Theme.font-md; font-weight: 600; overflow: elide;
+        }
+        nafter := Text {
+            x: nhit.x + nhit.width; width: self.text == "" ? 0px : min(self.preferred-width, max(0px, root.name-room - nbefore.width - nhit.width));
+            text: root.entry.after;
+            color: Theme.text; font-size: Theme.font-md; overflow: elide;
+        }
+    }
+    if root.folder : parentwords := Text {
+        x: 100px - root.left; y: 27px;
+        width: max(0px, root.facts-x - 12px - self.x);
+        opacity: root.dim;
+        text: root.entry.parent;
+        color: Theme.text-mute; font-size: Theme.font-sm; overflow: elide;
+    }
+    if root.folder && root.entry.bar : bar := MarksBar {
+        x: 100px - root.left; y: 45px;
+        width: 150px; height: 3px;
+        opacity: root.dim;
+        marks: root.entry.line.marks;
+    }
+    // Always mounted (their places are the name's and the path's room); "" while the row shows neither.
+    count := Text {
+        x: root.right - 38px - self.width; y: (root.height - self.height) / 2;
+        text: root.folder && !root.entry.away ? root.entry.count : "";
+        color: Theme.text-mute;
+        font-size: Theme.font-sm; font-weight: 600;
+    }
+    awaywords := Text {
+        x: root.right - 38px - self.width; y: (root.height - self.height) / 2;
+        text: root.folder && root.entry.away ? @tr("falcon" => "not connected") : "";
+        color: Theme.text-mute;
+        font-size: Theme.font-md; font-weight: 500;
+    }
+    if root.entry.shape == 1 : heading := Text {
+        x: 40px - root.left; y: (root.height - self.height) / 2;
+        text: root.entry.words;
+        color: Theme.text-mute; font-size: Theme.font-md;
+    }
+    if root.entry.shape == 2 : nothing := Text {
+        x: 20px - root.left; y: 10px;
+        width: root.right - 10px - self.x;
+        text: root.entry.words;
+        color: Theme.text-mute; font-size: Theme.font-md; overflow: elide;
+    }
+    ta := TouchArea {
+        enabled: root.folder;
+        clicked => { root.choose(root.entry.index); }
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) { root.copy(root.entry.line.path); }
+        }
+        // The pin button, as the tree row's (`FolderTreeRow`, `pinbtn`): there its place and its states.
+        if root.pinnable && (root.entry.pinned || root.pointed) : pinbtn := IconBtn {
+            x: root.right - 4px - 28px; y: (root.height - self.height) / 2;
+            width: 28px; height: 28px;
+            on-glass: root.glass;
+            tip: root.entry.pinned ? @tr("falcon" => "Unpin") : @tr("falcon" => "Pin to start screen");
+            clicked => {
+                if (root.entry.pinned) { root.unpin(root.entry.line.path); } else { root.pin(root.entry.line.path); }
+            }
+            // The tooltip 4 px under the button (a positioned host: `Tip.cy` while the pointer is on it), also when
+            // the press changed its words under a resting pointer.
+            changed hovered => {
+                Tip.cy = self.hovered ? root.pin-tip-y : 0px;
+                Tip.above = false;
+            }
+            property <bool> on: root.entry.pinned;
+            changed on => {
+                if (self.hovered) { Tip.cy = root.pin-tip-y; Tip.above = false; }
+            }
+            pinmark := PinGlyph {
+                width: 16px; height: 16px;
+                x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2;
+                tint: root.entry.pinned ? Theme.accent : (root.glass ? Theme.icon-glass : Theme.icon);
+                fill-tint: root.entry.pinned ? Theme.accent : transparent;
+            }
+        }
+        // The button goes with the pointer (it is unmounted under it when the pointer leaves the row from the button
+        // itself): its tooltip, when it is the one showing, goes too.
+        changed has-hover => {
+            if (!self.has-hover && Tip.cy == root.pin-tip-y && (Tip.text == @tr("falcon" => "Unpin") || Tip.text == @tr("falcon" => "Pin to start screen"))) {
+                Tip.text = ""; Tip.cy = 0px;
+            }
+        }
+    }
+    if root.entry.shape == 5 : divider := HRule {
+        x: 20px - root.left; y: 8px;
+        width: 460px;
+        tint: root.rule-ink;
+    }
+    if root.entry.shape == 3 : nextbtn := ActionBtn {
+        x: 20px - root.left; y: 5px;
+        width: root.right - self.x; height: 30px;
+        variant: 2; glass: root.glass;
+        label: root.entry.words;
+        inset: Theme.space-3;
+        clicked => { root.reveal(); }
+    }
+}
+
+export component FoldersPanel {
+    in property <[TreeLine]> rows;
+    in property <length> content-h;
+    in-out property <length> scroll;     // the tree's scroll place (the Flickable's `viewport-y`: 0 or less)
+    in property <float> eff: 1.0;        // the panel's enter fade and slide (1: shown)
+    in property <bool> merged: true;     // the switch's lit side: Merged
+    in property <bool> order-live;       // the switch takes a press (else the P5 mute)
+    in property <bool> library-live;     // "Show all in library" takes a press
+    in property <bool> photo-live;       // "Show all in photo view" takes a press
+    in property <bool> library-here;     // the Library shows the open folder now
+    in property <bool> photo-here;       // the photo view shows the open folder now
+    // The glass (as `ReviewPanel`'s: this frame lies at the window's origin).
+    in property <length> content-top;
+    in property <length> stage-w;
+    in property <length> stage-h;
+    in property <image> blur;
+    in property <float> win-sf: 1.0;
+    in property <bool> glass-look;
+    in property <int> glass-id: -1;
+    in property <image> canvas-fade;
+    in property <float> blocks-tick: 1.0;
+    out property <length> view-h: fpflick.height;
+    // THE SEARCH. `find-text`: the field's text (the host's, so it outlives this panel's mount). `find-key`: the key's
+    // words. `find-view`, `find-rows`, `find-content-h`, `find-lit`: what the list shows (0 the tree), the search list's
+    // rows near the view, its whole height, and the keyboard's row (-1 none), all from Rust. While the tree shows
+    // (`find-view` 0) `find-rows` are the pinned list under it and `find-content-h` the tree's and the list's height
+    // together (0: no pinned list). `focus-ask`: the host
+    // sets it to give the field the keyboard (also before this panel is mounted); the panel takes it back.
+    in-out property <string> find-text;
+    in property <string> find-key;
+    in property <int> find-view;
+    in property <[FindLine]> find-rows;
+    in property <length> find-content-h;
+    in property <int> find-lit: -1;
+    in-out property <bool> focus-ask;
+    // The pointer is on the search: on the field (its key words and its cancel button are the field's own), or, while
+    // the search's list shows, on the list or its scroll bar. A press there is not "a press beside the field": the host
+    // leaves the field as it is, and the row's own click, or the cancel's, gives the keys back.
+    out property <bool> find-hovered: fpfield.hovered
+        || (root.find-view != 0 && (fplist.has-hover || (root.bar-engaged && fpflick.viewport-height > fpflick.height)));
+    property <bool> bar-engaged;
+    // The cancel button's tooltip goes whenever the button does (a field put at rest with nothing typed, a text
+    // cleared), not only on its own click.
+    property <bool> cancel-shown: fpfield.focused || root.find-text != "";
+    changed cancel-shown => {
+        if (!self.cancel-shown && Tip.text == @tr("falcon" => "Cancel (Esc)")) { Tip.text = ""; Tip.cy = 0px; }
+    }
+    callback find-focus(bool);
+    callback find-edited(string);
+    callback find-step(int);
+    callback find-choose(int);           // a row's place in the list; -1: Enter
+    callback find-cancel();
+    callback find-reveal();
+    init => { if (root.focus-ask) { root.focus-ask = false; fpfield.take-focus(); } }
+    changed focus-ask => { if (root.focus-ask) { root.focus-ask = false; fpfield.take-focus(); } }
+    callback closed();
+    callback open(string);
+    callback copy(string);
+    callback reveal();
+    callback show-library();
+    callback show-photo();
+    callback fold(string);               // a row's arrow: that folder's row folds or unfolds
+    callback pin(string);                // a row's pin button: the folder is pinned to the start screen
+    callback unpin(string);
+    callback list-unpin(string);          // the pinned list's pin button on a pinned folder
+    callback order-picked(bool);         // true = Merged
+    callback open-folder();
+    callback open-image();
+    callback fade-placed(geo: GlassRect);
+    callback top-fade-placed(geo: GlassRect);
+    // A CLICK OUTSIDE THE PANEL CLOSES IT, as a click outside Settings closes Settings (the owner, 1 December 2026:
+    // "clicking outsides the folder panel should close it just like clicking outsides the settings panel closes
+    // settings"): Settings' own mechanism (main_window.slint, `setzone`), one pointer area from under the title bar
+    // to the window's bottom, under the panel (the panel and everything in it take their presses first). A left click
+    // on the bare area closes the panel and reaches nothing under it; a right click and a drag that ends outside the
+    // window do nothing; the title bar above stays usable. THE WHEEL IS NOT THE ZONE'S: it has no wheel handler, so a
+    // wheel step beside the panel goes on to the view under it and does what it does with the panel closed (the
+    // photo view browses or zooms, the Library scrolls and Ctrl + wheel sizes its tiles, a front page scrolls). The
+    // owner asked for the click only.
+    outzone := TouchArea {
+        x: 0px; y: root.content-top;
+        width: root.width; height: max(0px, root.height - root.content-top);
+        clicked => { root.closed(); }
+    }
+    if root.glass-look : glassfp := GlassPicture {
+        id: root.glass-id; ox: 0px; oy: 0px;
+        opacity: fppanel.glass ? root.eff * root.blocks-tick : 0;
+    }
+    fppanel := GlassPanel {
+        glass: root.glass-look && fpspot.fits;
+        solid-rest: root.glass-look;
+        fpspot := GlassSpot { id: root.glass-id; width: 100%; height: 100%; }
+        // The view its block's glass is cut to (`BigGlass.fp-view`, window px).
+        property <GlassRect> glass-geo: { x: self.x, y: self.y, w: self.width, h: self.height };
+        init => { BigGlass.fp-view = self.glass-geo; }
+        changed glass-geo => { BigGlass.fp-view = self.glass-geo; }
+        // THE SLIDE IN WHOLE SCREEN PIXELS, as the Review panel's, the toast's and the export sheet's: the slide's
+        // OFFSET rounded to whole screen pixels and the resting place left exactly as it was (3 px from the left, 3
+        // px under the title bar), so the 8 px slide in moves in steps of whole screen pixels (0 to 2 a picture) from
+        // the very place it rests at, and no resting place moves at any scale (the owner, 1 December 2026: "the panel
+        // could move in whole screen pixels instead"). The renderer draws a cached layer resampled only while its
+        // place within a screen pixel differs from the picture before (its change R5, `FALCON-CHANGES.md`): whole
+        // steps keep that place, so no picture of the slide is drawn resampled and none is drawn again when it stops,
+        // and its text and thumbnails stay sharp.
+        property <float> sfx: max(root.win-sf, 0.5);
+        x: 3px;
+        y: root.content-top + 3px - Math.round((1.0 - root.eff) * 8 * self.sfx) / self.sfx * 1px;
+        width: 500px;
+        height: root.height - root.content-top - 6px;
+        opacity: root.eff;
+        border-bottom-left-radius: Theme.radius; border-bottom-right-radius: Theme.radius;
+        backdrop: root.blur;
+        sw: root.stage-w; sh: root.stage-h; ox: 0px; oy: root.content-top;
+        // The panel owns its area: the wheel and a press on it never reach what lies under it.
+        TouchArea { scroll-event(e) => { return EventResult.accept; } }
+        PanelHeader {
+            x: 20px; y: 18px; width: 460px; height: 34px;
+            title: @tr("falcon" => "Folders");
+            on-glass: fppanel.glass;
+            dismiss => { root.closed(); }
+            Text {
+                text: @tr("falcon" => "Browse by");
+                color: Theme.text;
+                font-size: Theme.font-md;
+                vertical-alignment: center;
+            }
+            FolderTimelineSwitch {
+                first-word: @tr("falcon" => "By folder");
+                second-word: @tr("falcon" => "Merged");
+                glass: fppanel.glass;
+                timeline: root.merged;
+                enabled: root.order-live;
+                picked(m) => { root.order-picked(m); }
+            }
+        }
+        // The tree's block (K2b, slot 292): on the panel's glass its own frosted darkened glass is drawn under it.
+        fpblock := Rectangle {
+            x: 12px; y: 68px; width: 476px; height: max(0px, parent.height - 68px - 66px);
+            border-radius: Theme.radius-ctrl;
+            background: BigGlass.on(292) ? transparent : Theme.block;
+            BlockSlot { slot: 292; width: 100%; height: 100%; }
+        }
+        // The search field: 8 px inside the block at its top, left and right; the list starts 8 px under it.
+        fpfield := TextField {
+            x: fpblock.x + 8px; y: fpblock.y + 8px;
+            field-width: fpblock.width - 16px; field-height: 32px;
+            words: true; glass: fppanel.glass;
+            text <=> root.find-text;
+            placeholder: @tr("falcon" => "Go to folder…");
+            lead-icon: 28;
+            trail: 30px;
+            key(e) => {
+                if (e.text == Key.UpArrow) { root.find-step(-1); return EventResult.accept; }
+                if (e.text == Key.DownArrow) { root.find-step(1); return EventResult.accept; }
+                if (e.text == Key.Return) { if (!e.repeat) { root.find-choose(-1); } return EventResult.accept; }
+                if (e.text == Key.Escape) { root.find-cancel(); return EventResult.accept; }
+                // The field's own key does nothing while the field is typed in (and never types a "g").
+                if (e.modifiers.control && !e.modifiers.alt && (e.text == "g" || e.text == "G")) { return EventResult.accept; }
+                return EventResult.reject;
+            }
+            edited(t) => { root.find-edited(t); }
+            focus-changed(f) => { root.find-focus(f); }
+            // At rest: the key's words, their right end 12 px inside the field.
+            if !fpfield.focused && root.find-text == "" : Text {
+                x: parent.width - 12px - self.width; height: 100%; vertical-alignment: center;
+                text: root.find-key;
+                color: Theme.text-mute; font-size: Theme.font-sm; font-weight: 600;
+            }
+            // Typed in, or holding text: the cancel button (the panel's close cross, 10 px across, as far from the
+            // field's right edge as the search glyph's ring is from its left: 11.75 px), its tooltip 6 px under the field.
+            if root.cancel-shown : cancelbtn := IconBtn {
+                x: parent.width - 28.75px; y: (parent.height - self.height) / 2;
+                width: 24px; height: 24px;
+                on-glass: fppanel.glass; visible-flat-hover: false;
+                tip: @tr("falcon" => "Cancel (Esc)");
+                clicked => { root.find-cancel(); }
+                changed hovered => {
+                    Tip.cy = self.hovered ? cancelat.absolute-position.y + self.height + 10px : 0px;
+                    Tip.above = false;
+                }
+                // With the new glass in the icon grey (IC13, as the tree's icons); legacy blur keeps its grey.
+                CloseGlyph {
+                    width: 20px; height: 20px;
+                    x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                    tint: !Theme.new-glass ? Theme.text-mute : fppanel.glass ? Theme.icon-glass : Theme.icon;
+                }
+                cancelat := Rectangle { x: 0px; y: 0px; width: 0px; height: 0px; }
+            }
+        }
+        // The list's own area (the tree's and the search's): it knows the pointer is on the list whatever row holds it.
+        fplist := TouchArea {
+            x: fpblock.x; y: fpblock.y + 48px; width: fpblock.width; height: max(0px, fpblock.height - 48px);
+        fpflick := Flickable {
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            viewport-width: self.width;
+            viewport-height: max(root.find-view == 0 ? max(root.content-h, root.find-content-h) : root.find-content-h, self.height);
+            viewport-y <=> root.scroll;
+            // A LIST THAT GETS SHORTER KEEPS ITS PLACE INSIDE ITSELF, and that is Rust's to do, not this list's: the
+            // Flickable keeps a scroll place past a new, nearer end, and a correction made here would come one picture
+            // after Rust picked the rows near the old place. Rust brings the place back in the step that picks the rows
+            // (`folders_panel.rs`, `TreePanel::view`; the search's list in `folders_panel/find.rs`).
+            // The tree moves over the photo: the publish gate is told, as the front page's scroll tells it.
+            flicked => { Gesture.input(); }
+            // The tree stays mounted under the search's list (it is back the moment the search is cancelled); a row
+            // that is not shown takes no pointer.
+            // ITS ROWS ARE SLOTS: one for each row near the view (Rust, `folders_panel.rs`), each at its own place
+            // (`TreeLine.y`); a slot with no row in it (`shape` 4) draws nothing and takes no pointer.
+            for line in root.rows : FolderTreeRow {
+                width: fpflick.width;
+                visible: root.find-view == 0 && line.shape != 4;
+                entry: line;
+                left: fpblock.x;
+                glass: fppanel.glass;
+                library-live: root.library-live;
+                photo-live: root.photo-live;
+                library-here: root.library-here;
+                photo-here: root.photo-here;
+                open(p) => { root.open(p); }
+                copy(p) => { root.copy(p); }
+                reveal => { root.reveal(); }
+                show-library => { root.show-library(); }
+                show-photo => { root.show-photo(); }
+                fold(p) => { root.fold(p); }
+                pin(p) => { root.pin(p); }
+                unpin(p) => { root.unpin(p); }
+            }
+            // The search's list, or, while the tree shows, the pinned list under the tree.
+            for line in root.find-rows : FolderFindRow {
+                width: fpflick.width;
+                entry: line;
+                left: fpblock.x;
+                glass: fppanel.glass;
+                rule-ink: fppanel.rule-ink;
+                lit: line.shape == 0 && line.index == root.find-lit;
+                choose(i) => { root.find-choose(i); }
+                copy(p) => { root.copy(p); }
+                reveal => { root.find-reveal(); }
+                pin(p) => { root.pin(p); }
+                // Its own door: the row under it slides up under the pointer, so Rust drops the second click of a
+                // double click (`folders_panel::wire`).
+                unpin(p) => { root.list-unpin(p); }
+            }
+        }
+        }
+        // Legacy blur: the solid panels' dark fade at the tree's bottom; on the glass the list fades below.
+        if !fppanel.glass : PanelBottomFade {
+            x: fplist.x; width: fpflick.width;
+            y: fplist.y + fpflick.height - self.height;
+            more: fpflick.viewport-height + fpflick.viewport-y > fpflick.height + 1px;
+        }
+        // The kit's scroll bar (the light bar with its thin dark edge on the glass), centred in the 12 px between the
+        // block and the panel's edge, on whole screen pixels as Settings' and the Review panel's.
+        if fpflick.viewport-height > fpflick.height : MiniVBar {
+            property <float> sfx: max(root.win-sf, 0.5);
+            property <length> snap-top: Math.round((parent.y + fplist.y) / 1px * self.sfx) / self.sfx * 1px;
+            property <length> snap-bot: Math.round((parent.y + fplist.y + fpflick.height) / 1px * self.sfx) / self.sfx * 1px;
+            x: Math.round((parent.x + fplist.x + fpflick.width + 2px) / 1px * self.sfx) / self.sfx * 1px - parent.x;
+            width: 8px;
+            y: self.snap-top - parent.y;
+            height: self.snap-bot - self.snap-top;
+            vp-h: fpflick.height; content-h: fpflick.viewport-height; vp-y: fpflick.viewport-y;
+            soft: fppanel.glass;
+            seek(y) => { fpflick.viewport-y = y; }
+            init => { root.bar-engaged = self.engaged; }
+            changed engaged => { root.bar-engaged = self.engaged; }
+        }
+        ActionBtn {
+            x: 20px; y: parent.height - 50px; width: 226px; height: 32px;
+            primary: true; icon: 4; label-size: Theme.font-body; glass: fppanel.glass;
+            label: @tr("falcon" => "Open folder…");
+            clicked => { root.open-folder(); }
+        }
+        ActionBtn {
+            x: 254px; y: parent.height - 50px; width: 226px; height: 32px;
+            outline: true; icon: 5; label-size: Theme.font-body; glass: fppanel.glass;
+            label: @tr("falcon" => "Open image…");
+            clicked => { root.open-image(); }
+        }
+    }
+    // The big panels' list fades into the panel's own glass (band 3 of the fade texture), after the panel and outside
+    // its rounded clip: the tree's last rows, and its first while it is scrolled down.
+    if fppanel.glass : fpfade := ListFadeGlass {
+        fade-h: Theme.list-fade(BigGlass.fp);
+        source: root.canvas-fade; band: 3; ox: 0px; oy: 0px;
+        init => { root.fade-placed(self.geo); }
+        changed geo => { root.fade-placed(self.geo); }
+        list-x: fppanel.x + fplist.x; list-w: fpflick.width;
+        list-bottom: fppanel.y + fplist.y + fpflick.height;
+        more: fpflick.viewport-height + fpflick.viewport-y > fpflick.height + 1px;
+        k: root.eff;
+    }
+    if fppanel.glass : fptopfade := ListTopFadeGlass {
+        fade-h: Theme.list-fade(BigGlass.fp);
+        source: root.canvas-fade; band: 3; ox: 0px; oy: 0px;
+        init => { root.top-fade-placed(self.geo); }
+        changed geo => { root.top-fade-placed(self.geo); }
+        list-x: fppanel.x + fplist.x; list-w: fpflick.width;
+        list-top: fppanel.y + fplist.y;
+        more: fpflick.viewport-y < -1px;
+        k: root.eff;
+    }
+}

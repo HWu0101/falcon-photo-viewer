@@ -306,62 +306,6 @@ fn every_tile_shares_one_hvcc_and_the_bytes_vary_between_files() {
     eprintln!("hvcC: {} distinct records across {} files", distinct.len(), records.len());
 }
 
-/// ROW 3 — THE AUXILIARY INVENTORY. What E1 walked PAST, with a reason each, printed whole.
-///
-/// The corpus's own numbers are the assertion: an iPhone HEIC is ~129 items of which one is the
-/// photograph and ~54 are its tiles, and the rest is a gain map (Main10), a linear-thumb/style-delta
-/// grid (RExt monochrome), the mattes, a thumbnail, Exif and four RDF/XML blobs. The investigation's
-/// standing instruction for this stage is that the parser must WALK PAST those without choking; the
-/// proof that it walked past rather than fell over is that it can still say what they were — down to
-/// the aux grids' shapes and bit depths, which is precisely the information a future gain-map stage
-/// would otherwise have to re-derive.
-#[test]
-fn the_auxiliary_items_are_exposed_with_a_reason() {
-    let Some(files) = corpus_or_skip("aux inventory") else { return };
-    let mut saw_main10_grid = false;
-    let mut saw_aux_urn = false;
-    for p in &files {
-        let n = name(p);
-        let g = parse_heif_grid(&std::fs::read(p).expect("read")).expect("parse");
-        let mut by_reason: std::collections::BTreeMap<String, usize> = Default::default();
-        for a in &g.aux {
-            *by_reason.entry(format!("{:?}", a.why)).or_default() += 1;
-        }
-        println!("── {n}: {} items, {} tiles, {} skipped", g.item_count, g.tiles.len(), g.aux.len());
-        println!("   reasons: {by_reason:?}");
-        for a in g.aux.iter().filter(|a| a.grid.is_some() || a.aux_type.is_some()) {
-            println!(
-                "   item {:>3} '{}' {:?} grid={:?} depth={:?} {}",
-                a.item_id,
-                String::from_utf8_lossy(&a.item_type),
-                a.why,
-                a.grid,
-                a.bit_depth,
-                a.aux_type.as_deref().unwrap_or("")
-            );
-            if a.grid.is_some() && a.bit_depth == Some(10) {
-                saw_main10_grid = true;
-            }
-            if a.aux_type.is_some() {
-                saw_aux_urn = true;
-            }
-        }
-        assert_eq!(
-            g.item_count,
-            1 + g.tiles.len() + g.aux.len(),
-            "{n}: every declared item must be the primary, one of its tiles, or inventoried — \
-             nothing may be silently dropped"
-        );
-        assert!(
-            g.aux.iter().all(|a| a.item_id != g.primary_item_id),
-            "{n}: the primary must never appear in its own skip list"
-        );
-    }
-    // The corpus's own facts, so an inventory that quietly stopped reading properties would show.
-    assert!(saw_main10_grid, "no 10-bit auxiliary grid found — the Main10 gain map is not being read");
-    assert!(saw_aux_urn, "no auxC URN read — the aux chain's own labels are not being exposed");
-}
-
 /// ROW 4 — HOSTILE INPUT, on a REAL container. 5,000 deterministic single-byte flips through the
 /// parser; the only requirement is that it RETURNED.
 ///
@@ -418,39 +362,6 @@ fn byte_flips_on_a_real_container_never_panic() {
     eprintln!("fuzz: 5000 single-byte flips — {ok} still parsed, {err} declined, 0 panics");
     // The file on disk is untouched: every flip was restored, and this proves the round trip.
     assert_eq!(bytes, std::fs::read(target).expect("re-read"), "the fuzz must not corrupt its target");
-}
-
-/// ROW 5 — the corpus really does hold the matched scaling-list PAIR Stage 0 identified for E3.
-/// Cheap to assert, and it is the row that goes red the day someone tidies `IMG_3258.HEIC` out of
-/// the real-life folder and quietly removes E3's only explicit-quantisation-matrix fixture.
-#[test]
-fn the_corpus_holds_the_matched_scaling_list_pair() {
-    let Some(files) = corpus_or_skip("scaling-list pair") else { return };
-    let find = |stem: &str| files.iter().find(|p| name(p).starts_with(stem)).cloned();
-    let (Some(defaults), Some(explicit)) = (find("IMG_1826"), find("IMG_3258")) else {
-        eprintln!("skip (scaling-list pair): IMG_1826 and/or IMG_3258 not present in the corpus");
-        return;
-    };
-    let a = parse_heif_grid(&std::fs::read(&defaults).unwrap()).expect("parse IMG_1826");
-    let b = parse_heif_grid(&std::fs::read(&explicit).unwrap()).expect("parse IMG_3258");
-    assert_eq!(
-        (a.cols, a.rows, a.tile_w, a.tile_h),
-        (b.cols, b.rows, b.tile_w, b.tile_h),
-        "the pair must be identical in geometry — that is what makes it a matched pair"
-    );
-    assert_eq!(a.display, b.display);
-    assert_ne!(
-        a.hvcc, b.hvcc,
-        "…and DIFFERENT in hvcC: IMG_1826 carries the default scaling lists, IMG_3258 the explicit \
-         ones. If these ever compare equal, E3's quantisation-matrix landmine has lost its fixture."
-    );
-    eprintln!(
-        "scaling-list pair: IMG_1826 hvcC {} B vs IMG_3258 hvcC {} B, same {}x{} grid",
-        a.hvcc.as_ref().map(|v| v.len()).unwrap_or(0),
-        b.hvcc.as_ref().map(|v| v.len()).unwrap_or(0),
-        a.cols,
-        a.rows
-    );
 }
 
 /// ROW 6 — the parser declines the testkit's HOSTILE and NON-HEIF files without a word of

@@ -1,8 +1,36 @@
-// v0.9.5 (ui.rs extraction series): the segmented controls (SegPill, Seg, CustomSeg)
-// extracted VERBATIM from the slint! macro in src/ui.rs. `export` added — they were
-// macro-file-local.
+// The segmented controls (SegPill, Seg, CustomSeg).
 
-import { Theme } from "theme.slint";
+import { Theme, Tip } from "theme.slint";
+
+    // Glass trial (13 November 2026; the owner: "for the seg controls use dark glass 55 for the ones that are on
+    // clear glass (non-hover state of the raw/jpg panel) and any clear panel only the rest stay as is for now").
+    // DARK GLASS 55 (`seg_glass_pill.png`): the pill-style switch's track black at 55 %, see-through. A host on the
+    // trial's clear glass passes `track(k)` and `hairline(k)` to its `SegPill`, `k` its OWN eased amount toward its
+    // dark fill (Snap) or its solid surface (Solid): 0 = dark glass, 1 = today's `Theme.well` and
+    // `Theme.border-strong` exactly. No timer here: the host's amount is the only clock. The hairline is drawn with
+    // legacy blur only (B4, 19 November 2026: the switch has no line with the new glass), where `k` is always 1.
+    // A3d: the two colours live in `Theme` now (`dark-glass`, `dark-glass-rim`), so the show handles name the same ones.
+    export global SegTrack {
+        // `a` at k 0, `b` at k 1, and between them exactly what `a` fading out under `b` fading in shows over any
+        // ground, as ONE colour: alpha moves in a straight line, the colour channels premultiplied. (Slint's own
+        // `mix` weights the channels by the alphas' distance, which is not that.)
+        public pure function fade(a: color, b: color, k: float) -> color {
+            let t = clamp(k, 0, 1);
+            let wa = a.alpha / 255 * (1 - t);
+            let wb = b.alpha / 255 * t;
+            let al = wa + wb;
+            if (al <= 0) {
+                return a;
+            }
+            return rgba((a.red * wa + b.red * wb) / al, (a.green * wa + b.green * wb) / al, (a.blue * wa + b.blue * wb) / al, al);
+        }
+        public pure function track(k: float) -> color {
+            return self.fade(Theme.dark-glass, Theme.well, k);
+        }
+        public pure function hairline(k: float) -> color {
+            return self.fade(Theme.dark-glass-rim, Theme.border-strong, k);
+        }
+    }
 
     // THE segmented selector — a pill track with a SLIDING accent handle under the selected cell.
     // Generalises the old 2-way SegToggle to N options (also absorbs the per-cell Seg3), so 2- and
@@ -13,15 +41,76 @@ import { Theme } from "theme.slint";
         callback changed(int);
         out property <bool> hovered: ta.has-hover; // exposed so hover-glass panels can OR child hovers
         in property <bool> hit: true; // M6 (v0.8.19): input gate — false = input passes through (fading immersive chrome)
+        // Glass trial (12 November 2026; the owner: "for photos without a raw it should simply show its file type in
+        // a small rounded rectangle"): `single` = the frame alone around ONE label (`opts[0]`) in `single-ink`: no
+        // handle, no hover, no input. False (every other use) = the switch, unchanged.
+        in property <bool> single: false;
+        in property <brush> single-ink: Theme.text;
+        // Glass trial (13 November): the track and its hairline, today's tokens unless a host on the trial's clear
+        // glass passes `SegTrack.track(k)` / `SegTrack.hairline(k)`. A user that passes nothing is unchanged. The
+        // hairline is drawn with legacy blur only (`glass` false), where every host passes today's `Theme.border-strong`.
+        in property <color> track: Theme.well;
+        in property <color> hairline: Theme.border-strong;
+        // THE NEW GLASS (B4, 19 November 2026; the owner, on the JPG | RAW switch: "the jpg raw switch actually had no
+        // spacing between the hover and the active, which is incorrect - it also must comply with the consistency
+        // requirement of all seg slider instances", and of the line round its track: "remove that inner line only keep
+        // the glass's lit edge"). `glass` true = the new glass (it follows the look, `Theme.new-glass`; a host passes nothing); the
+        // switch is then Falcon's seg slider, the pattern of the Library's `FolderTimelineSwitch` (library_bar.slint):
+        //  - NO line on or inside the track, in every state of the host and for `single` too (the track's fill alone).
+        //  - ONE distance `gap` in whole real pixels, the nearest to the 2 px it always had (2, 3, 3, 4, 4 real pixels
+        //    at 100, 125, 150, 175 and 200 %), from the track's edge to a cell on all four sides and between the cells.
+        //  - ACROSS, "the track gives" (the reference's rule; the main session for the owner, 19 November 2026: "the button
+        //    and the outer bar must have equal spacing and stay concentric"): the host gives a `room`, its tuned width;
+        //    `cell-w` is the widest whole number of real pixels that `n` cells and `n + 1` distances fit in it, and the
+        //    box is exactly the track, `n` cells and `n + 1` distances wide, a whole number of real pixels: no spare
+        //    pixel lies beside a track, and the host hugs the box. The track stands on the next whole real pixel at or
+        //    right of the box's left edge (the same place where the host puts the box on a whole pixel; otherwise less
+        //    than one real pixel to its right, so a host that rounds its own width up to whole real pixels ends a whole
+        //    distance after its last track: Compare's bar).
+        //  - DOWN the box keeps the host's 26 px. The track is drawn inside it on whole real pixels of the window: its top
+        //    and bottom edges moved inward to the next whole real pixel (less than one; none where the edge is already
+        //    whole). A cell's height is the track's less two distances.
+        //  - `single`: the box is the host's room; the track fills it, every edge moved inward to a whole real pixel.
+        //  - The chosen cell, the hover wash, the corner radii, the words, the glide, the press and the drag: as with
+        //    legacy blur (the cells' sizes follow from the distances; the press reads the box's halves as before).
+        // `glass` false (legacy blur): the earlier drawing exactly, the 2px
+        // contiguous-cell model: the box is the host's room and the track, with its 1 px hairline, the cells (box - 4px)
+        // / n wide, 2px in from the box's edge and touching each other.
+        in property <bool> glass: Theme.new-glass;
+        // The width the host gives the switch (its tuned width, or `fit-width`): the box's width with legacy blur and for
+        // `single`; with the new glass the room the track is fitted into (see `glass`).
+        in property <length> room;
         property <int> n: max(1, root.opts.length);
-        // Language packs (round 2): the width this pill needs to show its widest label in full:
-        // every cell that label plus Theme.space-1 a side, plus the 2px track insets. A call site
-        // tuned to a fixed English width takes max(<that width>, this) while Settings → Developer
-        // → Widen controls to fit text is on. The measurers carry the cell labels' exact font spec
-        // (HudChip's `ma`/`mb` idiom); three cover every pill in the app (all have two cells today).
-        // They are transparent and silent rather than `visible: false` so the rig can measure them
-        // (L49: the rig cannot see an invisible element at all).
-        out property <length> fit-width: root.n * (max(fitm0.preferred-width, max(fitm1.preferred-width, fitm2.preferred-width)) + 2 * Theme.space-1) + 4px;
+        property <float> s: Theme.device-scale;
+        // The one distance in whole real pixels (and in px).
+        property <float> gap-px: Math.round(2 * root.s);
+        out property <length> gap: root.gap-px * 1px / root.s;
+        // The box's edges in real pixels of the window (read on `ta`, which fills the box at 0, 0: a layout-positioned
+        // component root double-counts its own x, the v0.8.45 rule): the track's left edge on the next whole one at or
+        // right of the box's (for `single` its right edge too moved inward), its top and bottom moved inward to whole
+        // ones. The 0.01 keeps an edge that is already whole from moving by a float's error.
+        property <float> ax: ta.absolute-position.x * root.s / 1px;
+        property <float> ay: ta.absolute-position.y * root.s / 1px;
+        property <float> left-px: Math.ceil(root.ax - 0.01);
+        property <float> top-px: Math.ceil(root.ay - 0.01);
+        property <float> room-px: Math.floor(root.ax + root.width * root.s / 1px + 0.01) - root.left-px;
+        property <float> high-px: Math.floor(root.ay + root.height * root.s / 1px + 0.01) - root.top-px;
+        // The cells from the host's room alone (never from where the box stands), and the track they make.
+        property <float> cell-px: Math.floor((Math.floor(root.room * root.s / 1px + 0.01) - (root.n + 1) * root.gap-px) / root.n);
+        property <float> track-px: root.n * root.cell-px + (root.n + 1) * root.gap-px;
+        out property <length> cell-w: root.cell-px * 1px / root.s;
+        out property <length> cell-h: (root.high-px - 2 * root.gap-px) * 1px / root.s;
+        // Language packs (round 2): the width this pill needs to show its widest label in full: every cell that label
+        // plus Theme.space-1 a side; with legacy blur plus the 2px track insets (4px), with the new glass plus its
+        // `n + 1` distances and the up to `n` real pixels the whole, equal cells can give (less than one for the room's
+        // own fraction, fewer than `n - 1` so the cells are equal). `single` (one label, no cell: the label stands in the
+        // whole track) keeps the legacy sum in both looks, so the box round a lone format label is the same size. A
+        // call site tuned to a fixed English width takes max(<that width>, this) while Settings → Developer → Widen
+        // controls to fit text is on. The measurers carry the cell labels' exact font spec (HudChip's `ma`/`mb` idiom);
+        // three cover every pill in the app (all have two cells today). They are transparent and silent rather than
+        // `visible: false` so the rig can measure them (L49: the rig cannot see an invisible element at all).
+        out property <length> fit-width: root.n * (max(fitm0.preferred-width, max(fitm1.preferred-width, fitm2.preferred-width)) + 2 * Theme.space-1)
+            + (root.glass && !root.single ? (root.n + 1) * root.gap + root.n * 1px / root.s : 4px);
         fitm0 := Text { text: root.opts[0]; color: transparent; accessible-role: none; font-size: Theme.font-sm; font-weight: 700; }
         fitm1 := Text { text: root.opts[1]; color: transparent; accessible-role: none; font-size: Theme.font-sm; font-weight: 700; }
         fitm2 := Text { text: root.opts[2]; color: transparent; accessible-role: none; font-size: Theme.font-sm; font-weight: 700; }
@@ -33,46 +122,81 @@ import { Theme } from "theme.slint";
         function seg-at(mx: length) -> int {
             return Math.max(0, Math.min(root.n - 1, Math.floor(mx / (root.width / root.n))));
         }
-        // v0.8.38 (G8 / 6c): SegPill DELIBERATELY keeps the 2px contiguous-cell model - a tight 2-way
-        // toggle (compare "Browse|Zoom", the RAW/finished switch) whose handle fills its cell edge-to-edge,
-        // NOT the tier sliders' 3px inter-pill rhythm (Seg/CustomSeg). It is never shown beside them.
+        width: root.glass && !root.single ? root.track-px * 1px / root.s : root.room;
         height: 26px;
-        // H2 (v0.7.2): unified with Seg/CustomSeg — recessed well track @ radius-ctrl, inset
-        // radius-sm handle (the 2px inset it already had — now the system-wide P2 inset).
+        // H2 (v0.7.2): unified with Seg/CustomSeg — recessed well track @ radius-ctrl, inset radius-sm handle. With
+        // legacy blur the box itself is the track; with the new glass the box draws nothing and `trk` is the track.
         border-radius: Theme.radius-ctrl;
-        background: Theme.well;
-        border-width: 1px; border-color: Theme.border-strong; // F3: M3 hairline (as OptionChip) — visible over dark photos
-        Rectangle {
-            width: (parent.width - 4px) / root.n;
-            height: parent.height - 4px;
-            border-radius: Theme.radius-sm;
-            background: Theme.accent;
-            x: 2px + root.sel * self.width;
-            y: 2px;
-            animate x { duration: Theme.anim-fast; easing: ease-out; } // P4: unified with Seg/CustomSeg (the slider feel)
+        background: root.glass ? transparent : root.track;
+        border-width: root.glass ? 0px : 1px; border-color: root.hairline; // F3: M3 hairline (as OptionChip), legacy blur only
+        // LEGACY BLUR: the 2px contiguous-cell model (v0.8.38, G8 / 6c): the handle fills its cell edge to edge, 2px in
+        // from the box, the cells touching.
+        if !root.glass : Rectangle {
+            if !root.single : legacy-handle := Rectangle { // (named for the rig)
+                width: (parent.width - 4px) / root.n;
+                height: parent.height - 4px;
+                border-radius: Theme.radius-sm;
+                background: Theme.accent;
+                x: 2px + root.sel * self.width;
+                y: 2px;
+                animate x { duration: Theme.anim-fast; easing: ease-out; } // P4: unified with Seg/CustomSeg (the slider feel)
+            }
+            // per-cell hover wash on the handle geometry (H2 — SegPill had no hover feedback)
+            for o[i] in root.opts : Rectangle {
+                width: (parent.width - 4px) / root.n;
+                height: parent.height - 4px;
+                x: 2px + i * self.width;
+                y: 2px;
+                border-radius: Theme.radius-sm;
+                background: (root.hov-seg == i && root.sel != i) ? Theme.hover : transparent;
+            }
+            // Position each label on the SAME per-cell geometry as the sliding handle (x: 2px + i·cellw,
+            // width cellw) — not a stretch layout — so every label is exactly centred on its pill cell.
+            for o[i] in root.opts : Text {
+                text: o;
+                width: (parent.width - 4px) / root.n;
+                x: 2px + i * self.width;
+                height: 100%;
+                horizontal-alignment: center; vertical-alignment: center;
+                color: root.single ? root.single-ink : i == root.sel ? Theme.text-on-accent : Theme.text-dim;
+                font-size: Theme.font-sm; font-weight: 700;
+            }
         }
-        // per-cell hover wash on the handle geometry (H2 — SegPill had no hover feedback)
-        for o[i] in root.opts : Rectangle {
-            width: (parent.width - 4px) / root.n;
-            height: parent.height - 4px;
-            x: 2px + i * self.width;
-            y: 2px;
-            border-radius: Theme.radius-sm;
-            background: (root.hov-seg == i && root.sel != i) ? Theme.hover : transparent;
-        }
-        // Position each label on the SAME per-cell geometry as the sliding handle (x: 2px + i·cellw,
-        // width cellw) — not a stretch layout — so every label is exactly centred on its pill cell.
-        for o[i] in root.opts : Text {
-            text: o;
-            width: (parent.width - 4px) / root.n;
-            x: 2px + i * self.width;
-            height: 100%;
-            horizontal-alignment: center; vertical-alignment: center;
-            color: i == root.sel ? Theme.text-on-accent : Theme.text-dim;
-            font-size: Theme.font-sm; font-weight: 700;
+        // THE NEW GLASS: the track on whole real pixels inside the box, and in it the handle, the wash and the words on
+        // the cells `gap` apart (see `glass` above). The handle's place is the track's own, so it glides only between
+        // the cells and never behind a track that moves with its host. `single`: the track and the label centred in it.
+        if root.glass : trk := Rectangle {
+            x: root.left-px * 1px / root.s - ta.absolute-position.x;
+            y: root.top-px * 1px / root.s - ta.absolute-position.y;
+            width: (root.single ? root.room-px : root.track-px) * 1px / root.s;
+            height: root.high-px * 1px / root.s;
+            border-radius: Theme.radius-ctrl;
+            background: root.track;
+            if !root.single : handle := Rectangle {
+                x: root.gap + root.sel * (root.cell-w + root.gap); y: root.gap;
+                width: root.cell-w; height: root.cell-h;
+                border-radius: Theme.radius-sm;
+                background: Theme.accent;
+                animate x { duration: Theme.anim-fast; easing: ease-out; }
+            }
+            for o[i] in root.opts : Rectangle { // (never lit for `single`: it takes no pointer)
+                x: root.gap + i * (root.cell-w + root.gap); y: root.gap;
+                width: root.cell-w; height: root.cell-h;
+                border-radius: Theme.radius-sm;
+                background: (root.hov-seg == i && root.sel != i) ? Theme.hover : transparent;
+            }
+            for o[i] in root.opts : Text {
+                text: o;
+                x: root.single ? 0px : root.gap + i * (root.cell-w + root.gap);
+                width: root.single ? parent.width : root.cell-w;
+                height: 100%;
+                horizontal-alignment: center; vertical-alignment: center;
+                color: root.single ? root.single-ink : i == root.sel ? Theme.text-on-accent : Theme.text-dim;
+                font-size: Theme.font-sm; font-weight: 700;
+            }
         }
         ta := TouchArea {
-            enabled: root.hit;
+            enabled: root.hit && !root.single;
             moved => {
                 if (self.pressed
                     && Math.abs(self.mouse-x - self.pressed-x) > Math.abs(self.mouse-y - self.pressed-y)
@@ -92,6 +216,80 @@ import { Theme } from "theme.slint";
                 // so a plain RIGHT-click on a freshly-mounted control (the Settings sheet remounts at
                 // press-seg = -1 on every open) committed cell -1: the accent pill slid out under
                 // `clip: true` with NO cell highlighted, and a real value was written behind it.
+                } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                    if (!root.committed && root.press-seg >= 0) { root.changed(root.press-seg); }
+                }
+            }
+        }
+    }
+
+    // ── Glass trial, brief 6 (branch `claude/glass-trial-ui`): THE SLIDER'S UNDERLINE LOOK. ─────────────
+    // The owner (12 November): "add the underline as a new visual for the slider though it behaves like a
+    // slider, only used when it is over a semitransparent dark gradient" (the fullscreen line). So this is
+    // SegPill's behaviour (the same inputs and outputs, a tap picks the word under it, a sideways drag picks
+    // the word under the finger) in another look, as drawn (Figma 829:16): the words in Inter 12 bold, 12 px
+    // apart, the chosen one in the title's white with a 2 px accent underline 2 px below the text, the other
+    // at 55 %. The underline slides like the slider's handle. Two or three words (every use has two).
+    export component SegUnderline inherits Rectangle {
+        in property <[string]> opts;
+        in property <int> sel;
+        callback changed(int);
+        in property <bool> hit: true;
+        // A photo with no RAW (the owner, 12 November: "simply show its file type"): `plain` = ONE label
+        // (`opts[0]`) as the chosen word is drawn, without the underline, not clickable.
+        in property <bool> plain: false;
+        out property <bool> hovered: uta.has-hover;
+        property <int> n: max(1, root.opts.length);
+        property <length> gap: 12px;
+        // The words' own widths (transparent measurers, SegPill's idiom).
+        um0 := Text { text: root.opts[0]; color: transparent; accessible-role: none; font-size: Theme.font-md; font-weight: 700; }
+        um1 := Text { text: root.opts[1]; color: transparent; accessible-role: none; font-size: Theme.font-md; font-weight: 700; }
+        um2 := Text { text: root.opts[2]; color: transparent; accessible-role: none; font-size: Theme.font-md; font-weight: 700; }
+        property <length> x1: um0.preferred-width + root.gap;
+        property <length> x2: root.x1 + um1.preferred-width + root.gap;
+        width: root.n >= 3 ? root.x2 + um2.preferred-width : root.n == 2 ? root.x1 + um1.preferred-width : um0.preferred-width;
+        height: 15px;
+        // The word under a pointer x: the boundary is the middle of each gap.
+        function seg-at(mx: length) -> int {
+            return root.n >= 3 && mx >= root.x2 - root.gap / 2 ? 2 : (root.n >= 2 && mx >= root.x1 - root.gap / 2 ? 1 : 0);
+        }
+        for o[i] in root.opts : Text {
+            text: o;
+            x: i == 0 ? 0px : i == 1 ? root.x1 : root.x2;
+            height: 100%;
+            vertical-alignment: center;
+            color: root.plain || i == root.sel ? Theme.text : Theme.text.with-alpha(0.55);
+            font-size: Theme.font-md; font-weight: 700;
+        }
+        // The underline: under the chosen word, 2 px tall, 2 px below the text (outside this box).
+        uline := Rectangle {
+            visible: !root.plain;
+            x: root.sel == 2 ? root.x2 : root.sel == 1 ? root.x1 : 0px;
+            width: root.sel == 2 ? um2.preferred-width : root.sel == 1 ? um1.preferred-width : um0.preferred-width;
+            y: parent.height + 2px; height: 2px;
+            border-radius: 1px;
+            background: Theme.accent;
+            animate x, width { duration: Theme.anim-fast; easing: ease-out; } // SegPill's handle feel
+        }
+        property <int> drag-seg: -1;
+        property <int> press-seg: -1;
+        property <bool> committed: false;
+        uta := TouchArea {
+            enabled: root.hit && !root.plain;
+            moved => {
+                if (self.pressed
+                    && Math.abs(self.mouse-x - self.pressed-x) > Math.abs(self.mouse-y - self.pressed-y)
+                    && root.seg-at(self.mouse-x) != root.drag-seg) {
+                    root.drag-seg = root.seg-at(self.mouse-x);
+                    root.changed(root.drag-seg);
+                    root.committed = true;
+                }
+            }
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                    root.press-seg = root.seg-at(self.mouse-x);
+                    root.drag-seg = root.press-seg;
+                    root.committed = false;
                 } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
                     if (!root.committed && root.press-seg >= 0) { root.changed(root.press-seg); }
                 }
@@ -121,7 +319,7 @@ import { Theme } from "theme.slint";
         // Settings "Info panel" seg needs: its middle cell (Minimised) writes the per-folder panel
         // memory, so a live drag On → Off wrote "minimised" on the way past and the folder kept it —
         // a state the gesture explicitly said to leave behind, discoverable only on a later visit.
-        // The panel also no longer strobes through the crossed states mid-drag.
+        // Nor does the panel strobe through the crossed states mid-drag.
         //
         // EDGE SEMANTICS (decided v0.8.96; mechanism corrected by the v0.8.96 mini-audit, C1).
         // Releasing OUTSIDE the component still commits the last crossed cell — standard drag
@@ -220,6 +418,40 @@ import { Theme } from "theme.slint";
                 : mx < 4.5px + 1.5 * root.numw ? 0
                 : Math.max(1, Math.min(root.n - 1, 1 + Math.floor((mx - 4.5px - 1.5 * root.numw) / (root.numw + 3px))));
         }
+        // EACH OPTION'S HOVER TEXT (13 December 2026; the owner: "fold these additional explanations in the hover of
+        // that element instead to keep the interface clean for any non-settings panels, like the speed panel").
+        // `tips[i]` is option i's; empty by default (no entry, or ""), so every Seg that does not set it is as it was.
+        // While the pointer is on an option that has one, it is the app's one tooltip (`Tip`), centred on that option's
+        // cell and 6 px under the control (a POSITIONED host, `Tip.cy`), wrapped at the colour note's width
+        // (`Tip.wrapped`); on whichever option is chosen, so an option is read before it is picked. Moving from one
+        // option straight to the next changes the text and its place; a text that changes while it shows (a live
+        // expression) is shown at once. The one TouchArea below and its drag-select are untouched: this reads only the
+        // option under the pointer (`hov-seg`). The control owns the tooltip by what it WROTE (`tip-shown`, `tip-y`),
+        // never by the live text, so the leave after a change still clears it. A Seg removed under the pointer never
+        // reports the leave: its host clears the text on that edge (the speed panel: `changed loading-open`).
+        in property <[string]> tips: [];
+        property <string> hov-tip: root.hov-seg >= 0 && root.hov-seg < root.tips.length ? root.tips[root.hov-seg] : "";
+        property <string> tip-shown: "";
+        property <length> tip-y: 0px;
+        function tip-sync() {
+            if (root.hov-tip != "") {
+                root.tip-shown = root.hov-tip;
+                root.tip-y = ta.absolute-position.y + root.height + 6px;
+                Tip.wrapped = root.hov-tip;
+                Tip.text = root.hov-tip;
+                Tip.cx = ta.absolute-position.x + root.cell-x(root.hov-seg) + root.cell-w(root.hov-seg) / 2;
+                Tip.cy = root.tip-y;
+                Tip.above = false;
+            } else if (root.tip-shown != "") {
+                // Takes down only what this control wrote: the text if it is still its own, and `cy` if no other host
+                // moved it (a title-bar host that took the text first leaves `cy` here; it goes back to 0).
+                if (Tip.text == root.tip-shown) { Tip.text = ""; }
+                if (Tip.cy == root.tip-y) { Tip.cy = 0px; }
+                root.tip-shown = "";
+            }
+        }
+        changed hov-seg => { root.tip-sync(); }
+        changed hov-tip => { root.tip-sync(); }
         height: 34px;
         // Square outer clipping uses a scissor, not a resampled text layer.
         // The rounded clip below contains decoration only; labels stay sharp even
@@ -491,8 +723,9 @@ import { Theme } from "theme.slint";
             // device-max — the region beyond the hardware's sustainable browse rate reads FROSTED: a light
             // veil (wash-rest, ~8% white — visible on the near-black well now that the old #00000066 darkening
             // isn't) from the limit frac to the right edge, plus a mute marker line at the limit. This foreground clip
-            // keeps the rounded corners. (v0.7.5 restore of the pre-v0.4.0 device-limit indicator.)
-            if root.limit-frac >= 0.0 : Rectangle {
+            // keeps the rounded corners. (v0.7.5 restore of the pre-v0.4.0 device-limit indicator.) Named for the rig
+            // (`frostveil`): a row reads whether the frost is there.
+            if root.limit-frac >= 0.0 : frostveil := Rectangle {
                 x: root.custom-w + (root.limit-frac * (root.stops.length - 1) + 0.5) * root.stopw;
                 width: root.width - self.x; height: 100%;
                 background: Theme.wash-rest;
@@ -595,6 +828,9 @@ import { Theme } from "theme.slint";
         in property <int> s1;
         in property <int> s2;
         in property <int> s3;
+        // A7 batch 2, the sweep (16 November 2026): in a block on Settings' glass (the host passes `BigGlass.set`) its
+        // track is dark glass 55, as every other segmented track there.
+        in property <bool> glass: false;
         callback pick(int);
         callback typed(string);
         property <bool> on-stop: root.value == root.s0 || root.value == root.s1 || root.value == root.s2 || root.value == root.s3;
@@ -607,6 +843,7 @@ import { Theme } from "theme.slint";
         }
         seg := CustomSeg {
             horizontal-stretch: 1;
+            bg: root.glass ? Theme.dark-glass : Theme.well;
             stops: [root.s0 + "", root.s1 + "", root.s2 + "", root.s3 + ""];
             index: root.value == root.s0 ? 0 : root.value == root.s1 ? 1 : root.value == root.s2 ? 2 : 3;
             custom: root.on-stop ? 0 : root.value;

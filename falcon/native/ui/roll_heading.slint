@@ -1,0 +1,285 @@
+// THE HEADING OVER A SLICE OF THE LIBRARY'S ROLL (the owner's pick "LB44 C", version 3, 15 November 2026; built 17
+// November 2026). One line in the 28 px the roll's layout leaves free over each slice: the group's name, then the
+// detail ("412 photos · 24 – 25 October 2026"), then, on a group made of more than one folder, the hint ("3 folders")
+// with its small arrow (the owner, 27 November 2026: "a small arrow next to the 3 folders so it combines a implicit
+// hint with an explicit one"). The words are made in Rust (`roll_headings.rs`); this file is their places and their
+// look. The line takes no pointer except on its hint: a click there expands the group into its folders or combines it
+// again (`toggle`), and the pointer on it shows the folders in the app's tooltip (`tip-hover`; the owner's pick "Count,
+// names on hover"). Everywhere else the wheel, Ctrl + wheel and a click go to the roll under it.
+//
+// THE PLACES (app px, inside the heading's 28 px; the picked drawing's node data, with the spacing of the owner's pick
+// "C" of 28 November 2026: "the titles in the library view is now too tight on the left and maybe also in the bottom,
+// so redo the spacing to adapt to the smaller right-left spacing of library view"):
+// - the name: a box 16 high at the top, 12 px under it to the tiles (roll_layout.rs, `UNDER_TEXT`), its left edge
+//   12 px right of the tiles' left edge (16 px from the window's left edge, the tiles 4 px in); semi-bold 13;
+// - the detail: a box 15 high, 1 px lower than the name's; it begins 8 px after the name's box ends; regular 12;
+// - the hint: 16 high at the top, its words 5 px in from its left, then the arrow, corner 4, words bold 9; it begins
+//   10 px after the detail ends (where the folders' name chips stood until 27 November 2026). Its shape is
+//   `TileBadge`'s (filmstrip.slint), value for value; it is its own element here because its fill follows the look and
+//   its width is whole real pixels. The arrow is the app's one expand / collapse arrow (`ChevronGlyph`, as Settings'
+//   "Advanced" row): pointing down while the group is combined, up while it is expanded (`open`);
+// - A FOLDER OF AN EXPANDED GROUP (`part`; the owner's pick "It stays on top": "each folder gets its own SMALLER heading
+//   under it with its path and slash"): its path in semi-bold 12 in the detail's box (15 high), its text indented by
+//   `Theme.space-4` (16 px further than a heading's name: 32 px from the window's left edge; the main session's ruling
+//   of 27 November 2026, after the owner's picture indented it; the tiles are not indented), then its detail; no hint.
+//   Its path and detail stand 5 px down in the line, so 8 px are left under them to its tiles, as above them
+//   (roll_layout.rs, `PART_SPACE` and `PART_DROP`).
+// THE LOOKS: the name `Theme.text`, the detail `Theme.text-mute`, the hint's words and arrow `Theme.text` in both; the
+// hint's fill is `Theme.photo-badge` (black 32 %) with the new glass and `Theme.badge-bg` with legacy blur (as the chips
+// it replaced were drawn there); no edge line.
+// WHOLE REAL PIXELS: Rust places the heading on whole real pixels (roll.slint). A text's box is made as wide as its
+// text and then up to the next whole real pixel (`whole`), so the detail and the hint begin on whole real pixels at
+// 100, 150 and 200 % too (8, 10, 12 and 16 px are whole there).
+// TOO LONG FOR THE LINE (the line ends at the heading's width, the tiles' right edge): a hint that does not fit whole
+// is not shown and takes no pointer; if the name and the detail alone are still too long the detail is cut with the
+// app's usual elide, and then the name.
+import { Theme } from "theme.slint";
+import { SolidPanel } from "panels.slint";
+import { ChevronGlyph } from "glyphs.slint";
+
+// One heading as Rust hands it over (`roll_headings::place`): its words, its hint and the hint's tooltip ("" for a
+// group of one folder), whether its group is expanded (`open`), whether it is a folder of an expanded group (`part`),
+// and its place across the roll's picture in REAL pixels (whole numbers: the tiles' own left and right edges as the
+// picture rounds them).
+export struct RollHead {
+    name: string,
+    detail: string,
+    hint: string,
+    tip: string,
+    open: bool,
+    part: bool,
+    x: int,
+    w: int,
+}
+
+component HeadChip inherits Rectangle {
+    in property <string> text;
+    in property <bool> open;
+    in property <bool> glass: Theme.new-glass; // the new glass (it follows the look; `RollHeading` hands its own on)
+    in property <length> text-w: chiptext.preferred-width;
+    height: 16px;
+    border-radius: Theme.radius-xs;
+    background: root.glass ? Theme.photo-badge : Theme.badge-bg;
+    chiptext := Text {
+        x: 5px; width: root.text-w; height: 100%;
+        text: root.text; color: Theme.text; font-size: Theme.font-xs; font-weight: 700;
+        vertical-alignment: center;
+    }
+    chiparrow := ChevronGlyph {
+        x: chiptext.x + chiptext.width + 1px; y: (parent.height - self.height) / 2;
+        points-down: !root.open;
+        tint: Theme.text;
+    }
+}
+
+export component RollHeading inherits Rectangle {
+    in property <string> name;
+    in property <string> detail;
+    in property <string> hint;
+    in property <string> tip;
+    in property <bool> open;
+    in property <bool> part;
+    in property <bool> glass: Theme.new-glass; // the new glass (false: legacy blur; it follows the look): the hint's fill
+    callback toggle();                       // a click on the hint
+    callback tip-hover(bool, length, length); // the pointer on the hint (or off it): the tooltip's centre and top, in the window
+    // `len` up to the next whole real pixel (the 0.01 keeps a text's box from ending a float's error short of its
+    // text, which would elide it).
+    pure function whole(len: length) -> length {
+        Math.ceil(len * Theme.device-scale / 1px + 0.01) * 1px / Theme.device-scale
+    }
+    height: 28px;
+    nametext := Text {
+        x: root.part ? 12px + Theme.space-4 : 12px; y: root.part ? 5px : 0px; height: root.part ? 15px : 16px;
+        width: min(root.whole(self.preferred-width), max(0px, root.width - self.x));
+        text: root.name; color: Theme.text; font-size: root.part ? Theme.font-md : Theme.font-body; font-weight: 600;
+        vertical-alignment: center; overflow: elide;
+    }
+    detailtext := Text {
+        x: nametext.x + nametext.width + 8px; y: root.part ? 5px : 1px; height: 15px;
+        width: min(root.whole(self.preferred-width), max(0px, root.width - self.x));
+        visible: self.width > 0;
+        text: root.detail; color: Theme.text-mute; font-size: Theme.font-md;
+        vertical-alignment: center; overflow: elide;
+    }
+    property <bool> hint-fits: root.hint != "" && hint.x + hint.width <= root.width;
+    // The heading stays the same element while its words change (Rust updates its row in place: roll_headings.rs, the
+    // GROUPS review's R1): a hint under the pointer hands over its new tooltip, and one that no longer fits gives it up.
+    changed tip => {
+        if (hintarea.has-hover && root.hint-fits) {
+            root.tip-hover(true, hintarea.absolute-position.x + hintarea.width / 2, hintarea.absolute-position.y + hintarea.height + 3px);
+        }
+    }
+    changed hint-fits => {
+        if (hintarea.has-hover) {
+            root.tip-hover(root.hint-fits, hintarea.absolute-position.x + hintarea.width / 2, hintarea.absolute-position.y + hintarea.height + 3px);
+        }
+    }
+    hint := HeadChip {
+        x: detailtext.x + detailtext.width + 10px; y: 0px;
+        width: root.whole(self.text-w + 5px + 1px + 14px + 2px);
+        text: root.hint; open: root.open; glass: root.glass;
+        visible: root.hint != "";
+        opacity: root.hint-fits ? 1 : 0;
+        hintarea := TouchArea {
+            enabled: root.hint-fits;
+            clicked => { root.toggle(); }
+            changed has-hover => {
+                root.tip-hover(self.has-hover, self.absolute-position.x + self.width / 2, self.absolute-position.y + self.height + 3px);
+            }
+        }
+    }
+}
+
+// THE LABEL ROW UNDER A CARD OF THE TIMELINE (Months and Years; built 19 November 2026 from the owner's level screens).
+// Its kind is a heading of the roll (a name and a quieter detail), so it is `RollHeading`'s two texts: the same two inks,
+// the same fonts' tokens, the same `whole` widths and the same elision, set as the owner's drawing places them. The
+// words are made in Rust (`roll_headings::show_cards`); this file is their places and their look. Plain text: it does
+// nothing and takes no pointer (no `TouchArea`: a click on it goes to the roll under it).
+//
+// THE PLACES (app px; the owner's drawing at 100 %):
+// - the row stands under the card's picture: its top 6 px under it in Months, 7 px in Years (roll.slint); it is as wide
+//   as the card;
+// - the name: at the card's left + 2 px, a box as high as its text's line (16 for 13 px, 18 for 15 px), at the row's
+//   top; semi-bold 13 (`Theme.font-body`) in Months, semi-bold 15 (`Theme.title-size`) in Years, `Theme.text`;
+// - the detail ("412 photos", "86 photos · only in the cloud"): regular 12 (`Theme.font-md`), `Theme.text-mute`,
+//   RIGHT-ALIGNED, ending 2 px in from the card's right, a box 15 high set so that its baseline is the name's: Inter's
+//   baseline lies 0.3638 em under the middle of its line (ascent 1984 and line 2478 of 2048 units: 0.96875 - 1.20996
+//   / 2), so the detail's box stands `mid` lower than the name's, moved to the nearest whole real pixel: 1 px in
+//   Months, 3 px in Years at 100 %. Empty until the dates are read (Rust's gate): then only the name shows.
+// WHOLE REAL PIXELS: the row's top is a whole real pixel (roll.slint); the 2 px insets and the detail's drop are moved
+// to the nearest whole real pixel (`px`), so at 100, 150 and 200 % they are exact and at 125 and 175 % at most half a
+// real pixel off; the texts' widths are whole real pixels (`whole`, as `RollHeading`'s).
+// WHERE THE TWO WOULD MEET: the name keeps its room (it is cut only by the card's own width less both insets); the
+// detail begins no nearer than 8 px after the name's box ends (`RollHeading`'s gap between the two) and is cut with the
+// app's usual elide. With the built cards (388 px in Months, 784 px in Years) that needs a name and a detail of more
+// than 376 px together in Months (more than 772 in Years): the longest month name with the longest count and its cloud
+// words are less than 300 px, so it does not happen with the words Rust makes.
+
+// One card as Rust hands it over (`roll_headings::show_cards`): its picture's rectangle in app px from the roll
+// picture's top-left (each edge a whole real pixel), and its words. `year`: a card of Years (else of Months).
+export struct RollCard {
+    x: length, y: length, w: length, h: length,
+    name: string, detail: string, year: bool,
+}
+
+export component CardLabel inherits Rectangle {
+    in property <string> name;
+    in property <string> detail;
+    in property <bool> year;
+    // `len` up to the next whole real pixel (as `RollHeading`'s `whole`).
+    pure function whole(len: length) -> length {
+        Math.ceil(len * Theme.device-scale / 1px + 0.01) * 1px / Theme.device-scale
+    }
+    // `len` to the nearest whole real pixel.
+    pure function px(len: length) -> length {
+        Math.round(len * Theme.device-scale / 1px) * 1px / Theme.device-scale
+    }
+    property <length> inset: root.px(2px);
+    property <length> name-size: root.year ? Theme.title-size : Theme.font-body;
+    property <length> name-h: root.year ? 18px : 16px;
+    property <length> mid: 0.3638 * (root.name-size - Theme.font-md); // the two baselines' distance from their lines' middles
+    height: root.name-h;
+    cardname := Text {
+        x: root.inset; y: 0px; height: root.name-h;
+        width: min(root.whole(self.preferred-width), max(0px, root.width - 2 * root.inset));
+        text: root.name; color: Theme.text; font-size: root.name-size; font-weight: 600;
+        vertical-alignment: center; overflow: elide;
+    }
+    carddetail := Text {
+        x: root.width - root.inset - self.width;
+        y: root.px((root.name-h - 15px) / 2 + root.mid); height: 15px;
+        width: root.detail == "" ? 0px
+            : min(root.whole(self.preferred-width), max(0px, root.width - root.inset - (cardname.x + cardname.width + 8px)));
+        visible: self.width > 0;
+        text: root.detail; color: Theme.text-mute; font-size: Theme.font-md;
+        horizontal-alignment: right; vertical-alignment: center; overflow: elide;
+    }
+}
+
+// THE FLOATING HEADING (the owner's decision "LB45 B", 15 November 2026; built 17 November 2026). While the heading of
+// the slice at the roll's upper edge is scrolled out of sight, a small label at the top left says which slice it is:
+// its name and its count ("Trip  412 photos"; no dates, no chips). Which slice, whether it shows and where it stands
+// are Rust's (`roll_headings::place`, with the picture); this is its measures, its look and its click.
+//
+// THE CLICK (30 November 2026; the owner: "Clicking on the floating glass folder name in library when scrolled down
+// should return to the top of that folder instead of doing nothing and let the mouse click through it onto the photo
+// behind it", and to a faint highlight under the pointer: "7 yes"). It has no pointer area: the roll's one pointer layer
+// (`rollpointer`, roll.slint) takes a press in its box while it shows as its press, so a click on it brings its slice's
+// own heading back (`float-click`; the roll stands at it: `roll_view.rs`, `Seek::Heading`), nothing under it is
+// clicked, chosen or opened, and a press of another button, or a drag that starts on it, does nothing; the wheel and
+// Ctrl + wheel go to the roll as beside it. The pointer over it (`hovered`, the roll's) shows the app's one hover wash
+// (`Theme.hover`, inside its edge line, with the chips' ease), in both looks. While it is hidden or fading out its box
+// is the roll's.
+//
+// THE MEASURES (app px; the drawing's node data, doubled from its half size):
+// - the box: 28 high, corner 8 (`Theme.radius-ctrl`); as wide as 10 px, the name, 8 px, the detail and 20 px (the
+//   drawing's own uneven padding);
+// - the name: a box 16 high, 6 px under the box's top; semi-bold 13 (`Theme.font-body`), `Theme.text`;
+// - the detail: a box 14 high, 7 px under the box's top, beginning 8 px after the name's box ends; regular 12
+//   (`Theme.font-md`), `Theme.text-mute`.
+// THE SURFACE: with legacy blur, and in any frame its glass is not drawn, `SolidPanel`'s own fill and shadow with the
+// 1 px `Theme.border-strong` hairline, exactly as `LibraryBottomBar` (library_bar.slint) wears it. With the new glass it
+// is the bar's glass (LGLASS, 25 November 2026; the owner's "B": the floating heading in the same job, the corner
+// pills' glass, held at the info panel's look under the pointer since LGLASS2: the owner, 25 November 2026, "these new
+// small glass pieces should use the darkened glass"): the roll mounts its glass picture just under it and hands `glass`
+// (`SolidPanel.glass`: no fill, no shadow) from its spot's `fits`; on its glass it has no hairline (the glass draws its
+// own inner line). Its inks stay.
+// WHOLE REAL PIXELS: Rust places the box on whole real pixels (roll.slint); each text's box is as wide as its text and
+// then up to the next whole real pixel (`whole`, as `RollHeading`'s), so the box's width is whole real pixels at 100,
+// 150 and 200 % (10, 8 and 20 px are whole there).
+// TOO LONG: the box never reaches past the tiles' right edge (`max-w`, counted from the box's left edge, 2 px right of
+// the tiles' left edge): the name is cut with the app's usual elide and the detail stays whole.
+// IT COMES AND GOES with the app's short fade (`Theme.anim-fast` on its opacity), and at once with "Interface motion"
+// off in Settings (`motion`), as the photo view's floating cards and revealed controls (main_window.slint,
+// `info-reveal-eff`, `chip-reveal-eff`).
+
+// The floating heading as Rust hands it over: its words, and its place in the roll's picture in REAL pixels (whole
+// numbers): `x` its left edge (the tiles' left edge as the picture rounds it, and 2 px: its name then begins where the
+// headings' names begin), `y` its top from the picture's top, `w` from its left edge to the tiles' right edge.
+export struct RollFloat {
+    name: string,
+    detail: string,
+    x: int,
+    y: int,
+    w: int,
+}
+
+export component FloatHeading inherits SolidPanel {
+    in property <string> name;
+    in property <string> detail;
+    in property <length> max-w;         // from the box's left edge to the tiles' right edge: the box ends before it
+    in property <bool> shown;
+    in property <bool> motion: true;    // "Interface motion" (the window's `motion-ui`): false, it comes and goes at once
+    in property <bool> hovered;         // the pointer over it (THE CLICK above): the roll's pointer layer says
+    // `len` up to the next whole real pixel (as `RollHeading`'s `whole`).
+    pure function whole(len: length) -> length {
+        Math.ceil(len * Theme.device-scale / 1px + 0.01) * 1px / Theme.device-scale
+    }
+    width: 10px + floatname.width + 8px + floatdetail.width + 20px;
+    height: 28px;
+    border-radius: Theme.radius-ctrl;
+    border-width: root.glass ? 0px : 1px; border-color: Theme.border-strong; // LGLASS: the glass draws its own line
+    property <float> k: root.shown ? 1 : 0;
+    animate k { duration: Theme.anim-fast; }
+    opacity: root.motion ? root.k : (root.shown ? 1 : 0);
+    // The hover wash (THE CLICK above): inside the edge line, under the words.
+    floatwash := Rectangle {
+        x: root.border-width; y: root.border-width;
+        width: root.width - 2 * root.border-width; height: root.height - 2 * root.border-width;
+        border-radius: root.border-radius - root.border-width;
+        background: root.hovered && root.shown ? Theme.hover : Theme.hover.with-alpha(0);
+        animate background { duration: Theme.anim; easing: ease; }
+    }
+    floatname := Text {
+        x: 10px; y: 6px; height: 16px;
+        width: min(root.whole(self.preferred-width), max(0px, root.max-w - 38px - floatdetail.width));
+        text: root.name; color: Theme.text; font-size: Theme.font-body; font-weight: 600;
+        vertical-alignment: center; overflow: elide;
+    }
+    floatdetail := Text {
+        x: floatname.x + floatname.width + 8px; y: 7px; height: 14px;
+        width: root.whole(self.preferred-width);
+        text: root.detail; color: Theme.text-mute; font-size: Theme.font-md;
+        vertical-alignment: center;
+    }
+}

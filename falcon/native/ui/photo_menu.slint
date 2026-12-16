@@ -1,0 +1,231 @@
+// THE PHOTO MENU, ONE COMPONENT DRAWN FROM THE ROWS RUST PUBLISHES (the clean-up's step 1.6): the photo menu and the
+// Review tile's menu are two mounts of `PhotoMenu` (`main_window.slint`: `ctxmenu`, `sctxmenu`). Rust's
+// `photo_menu.rs` says which rows the open menu has (`photo-menu-rows`, refilled by the door at each open), what each
+// row shows and whether it can be clicked (`photo-menu-view`), what the menu's width rule measures
+// (`photo-menu-measure`) and what each row does (`photo-menu-act`); the window holds the live terms a row follows while
+// the menu is open (`menu-live`). The markup draws a row by its KIND alone: no fact, no source and no row's identity is
+// written here, and a row's number reaches its click from the row's own data.
+
+import { Theme } from "theme.slint";
+import { MenuItem, MenuSep, MenuHeader } from "menu.slint";
+import { MenuPanel, MenuBlur } from "menu_panel.slint";
+import { Star, StarBulkPill } from "widgets.slint";
+import { MenuGlyph } from "glyphs.slint";
+import { GlassRect } from "structs.slint";
+
+// What a row of the menu is: a command, the separator, the header (the photo's name or the count), the rating row.
+export enum MenuRowKind { item, separator, header, rating }
+
+// One row of the open menu, in order: its kind and its `photo_menu::Row` (as an int).
+export struct MenuRowDef {
+    kind: MenuRowKind,
+    row: int,
+}
+
+// The keys the rows teach, as the window's key map holds them (the `sc-*` properties, which
+// `support::refresh_menu_shortcuts` publishes at each load and rebind), and the single Reveal row's words
+// (`reveal-verb`, set at boot from the platform's table).
+export struct MenuKeyCaps {
+    rotcw: string,
+    rotccw: string,
+    zoom: string,
+    info: string,
+    full: string,
+    copy: string,
+    delete: string,
+    deselect: string,
+    flag: string,
+    reject: string,
+    unmark: string,
+    select: string,
+    select-all: string,
+    undo: string,
+    redo: string,
+    reveal-verb: string,
+}
+
+// What a row follows WHILE the menu is open (bound once, `menu-live` in `main_window.slint`): each field is the root
+// property of the same meaning. `rev` is the number of menus opened so far (the door steps it at each open), so a
+// binding that asks Rust for a row is asked again after every open.
+export struct MenuLive {
+    undo: bool,            // can-cull-undo
+    redo: bool,            // can-cull-redo
+    undo-label: string,    // cull-undo-label (an English id: "Undo move" or another)
+    count-all: int,        // count-all
+    count-selected: int,   // count-selected
+    uniform: int,          // bulk-uniform-rating
+    immersive: bool,       // immersive
+    compare: bool,         // compare
+    capture: bool,         // capture-armed (Settings is capturing a key for a shortcut)
+    at-fit: bool,          // at-fit
+    info-open: bool,       // info-open
+    info-title: string,    // info-cmd-title
+    opening: bool,         // opening-photo
+    modal: bool,           // modal-open
+    review-open: bool,     // sel-open (the Review panel)
+    review-rows: int,      // sel-row-count (the photo view's Review panel)
+    shown-rows: int,       // rv-row-count (the Review panel's rows in the view shown: the Library's over the Library)
+    rev: int,              // photo-menu-rev
+    keys: MenuKeyCaps,     // sc-* and reveal-verb
+}
+
+// What one row shows and whether it is available (`photo_menu::view`). The rating row uses `text` for its label,
+// `bold` for its label's weight (700), and its own two: `pill` (the armed pill behind the stars) and `stars` (the
+// rating the stars show). The header uses `text` and `enabled` (clickable: its name can be copied).
+export struct MenuRowView {
+    shown: bool,
+    text: string,
+    shortcut: string,
+    enabled: bool,
+    bold: bool,
+    checked: bool,
+    icon: int,
+    icon-on: bool,
+    danger-on: bool,
+    pill: bool,
+    stars: int,
+}
+
+// The counted Rating label (bold) and the current Select new / edited label (regular).
+export struct MenuMeasure {
+    words: string,
+    grows: bool,
+    select-new: string,
+}
+
+// ONE ROW, drawn by its kind: exactly one of the four is mounted, inside a layout so the row's size is the mounted
+// element's (a row that is not shown is not in the model: a mounted wrapper would still take the body's spacing).
+// Every look a row has is a field of its view; its click is `act(the row's own number, arg)`, then `close` (the
+// header's keeps the menu open).
+component PhotoMenuRow {
+    in property <MenuRowDef> def;
+    in property <MenuRowView> v;
+    in property <brush> rule-ink;
+    callback act(int, int);
+    callback close();
+    VerticalLayout {
+        // The subject first (the owner's ruling Q31): the photo's name, or "3 images" while the menu acts on the
+        // selection. The rows size the menu, never the file name (the owner's ruling, 4 October): its preferred width
+        // is zeroed and a long name elides. The singular header copies the name it shows and the menu stays open
+        // (`MenuHeader`'s note).
+        if root.def.kind == MenuRowKind.header : MenuHeader {
+            extra-inset: 3px;
+            preferred-width: 0px; // the rows size the menu, not the filename
+            text: root.v.text;
+            clickable: root.v.enabled;
+            clicked => { root.act(root.def.row, 0); }
+        }
+        if root.def.kind == MenuRowKind.separator : MenuSep { extra-inset: 3px; tint: root.rule-ink; }
+        // THE RATING ROW: its star icon in the icon column and its label at the rows' x 35, then the five stars.
+        // - IC7 (the owner, 14 November 2026: the Rating row greyed "indicates not available"): the row takes an
+        //   available row's inks. Its label is the menu body's size (font-md, as every row's) and elides.
+        // - Counted, the label names the live bulk control, bold at full strength ("the rating text shouldn't be faded
+        //   out as it is still functional", the owner's ruling, §7 item 3); single, it is the plain "Rating" caption.
+        // - "RATING" WHOLE (the owner's sketch `1063:416`, 14 November 2026, at 4x): the label at x 35, the five stars
+        //   from x 90 on a 26 px pitch, the last ending at x 209 of the 224 px menu. Each star's drawing sits about
+        //   4.8 px inside its 24 px cell, so the cluster starts at x 85 and the host (its two 8 px flanks kept for the
+        //   pill) spans 77..221: the row's right padding is 3 px and its spacing 0 (the 6 px gap after the icon is in
+        //   the icon's cell), so the label's cell is 35..77 = 42 px ("Rating" 35.7 px at 12 px Inter; "Rate 12" bold 42).
+        // - The host is a rectangle, so the pill is placed behind the 128 px cluster (5 x 24 + 4 x 2) without a layout
+        //   able to move a star, in slack the row already has: the row's height does not move. The pill arms on the one
+        //   state the counted label does not carry, a selection of ONE holding the photo.
+        if root.def.kind == MenuRowKind.rating : HorizontalLayout {
+            padding-left: Theme.space-2h + 3px; padding-right: 3px; height: Theme.new-glass ? 30px : 32px; spacing: 0px;
+            Rectangle { width: 16px + Theme.space-1h; horizontal-stretch: 0; // the icon's 16 px cell and the 6 px gap: the label at x 35
+                MenuGlyph { x: 0; y: Math.round((parent.height - 14px) / 2 / 1px) * 1px; kind: root.v.icon; tint: Theme.new-glass ? Theme.icon-glass : Theme.icon; } } // the icon ink as MenuItem's rows
+            Text { text: root.v.text;
+                   color: Theme.text;
+                   font-size: Theme.font-md; overflow: elide;
+                   font-weight: root.v.bold ? 700 : 400;
+                   vertical-alignment: center; horizontal-stretch: 1; }
+            ratehost := Rectangle {
+            width: stars.preferred-width + 2 * Theme.space-2;
+            // Declared FIRST so it paints BEHIND the stars.
+            starpill := StarBulkPill {
+                armed: root.v.pill;
+                x: 0px; y: (parent.height - self.height) / 2;
+                width: 100%; height: 26px;
+            }
+            VerticalLayout { alignment: center;   // centre the 22px stars in the row
+            padding-left: Theme.space-2; padding-right: Theme.space-2;
+            stars := HorizontalLayout {
+                spacing: 2px;
+                property <int> hov: s1.hov ? 1 : s2.hov ? 2 : s3.hov ? 3 : s4.hov ? 4 : s5.hov ? 5 : 0;
+                s1 := Star { index: 1; rating: root.v.stars; preview: stars.hov; clicked => { root.act(root.def.row, 1); root.close(); } }
+                s2 := Star { index: 2; rating: root.v.stars; preview: stars.hov; clicked => { root.act(root.def.row, 2); root.close(); } }
+                s3 := Star { index: 3; rating: root.v.stars; preview: stars.hov; clicked => { root.act(root.def.row, 3); root.close(); } }
+                s4 := Star { index: 4; rating: root.v.stars; preview: stars.hov; clicked => { root.act(root.def.row, 4); root.close(); } }
+                s5 := Star { index: 5; rating: root.v.stars; preview: stars.hov; clicked => { root.act(root.def.row, 5); root.close(); } }
+            } }
+            }
+        }
+        if root.def.kind == MenuRowKind.item : MenuItem {
+            edge-to-edge: true;
+            icon: root.v.icon;
+            text: root.v.text;
+            enabled: root.v.enabled;
+            checked: root.v.checked;
+            icon-on: root.v.icon-on;
+            danger-on: root.v.danger-on;
+            bold: root.v.bold;
+            shortcut: root.v.shortcut;
+            clicked => { root.act(root.def.row, 0); root.close(); }
+        }
+    }
+}
+
+// THE PHOTO MENU: the menu shell (`MenuPanel`, the glass registry's panel behind the rows) and the open menu's rows.
+// It fills the window, so the shell stands where a host of the window stood (its picture and its reported rectangle
+// are in the window's coordinates). A mount gives what differs between the two menus (its open flag, its anchor, its
+// glass id) and passes the window's rows, live terms and callbacks.
+export component PhotoMenu {
+    // The mount's own.
+    in-out property <bool> open;
+    // The overlay's top in the window (the title bar's foot), the anchor (x in the window, y from the overlay's top),
+    // the menu's host in the glass registry and the frost it samples while it shows no glass.
+    in property <length> top;
+    in property <length> anchor-x;
+    in property <length> anchor-y;
+    in property <int> glass-id: -1;
+    in property <MenuBlur> blur;
+    // The panel's rectangle (`MenuPanel.placed`), for the legacy blur's crop.
+    callback placed(geo: GlassRect, local: GlassRect);
+    // The window's: this menu's rows, the live terms, and Rust's answers about this menu's rows.
+    in property <[MenuRowDef]> rows;
+    in property <MenuLive> live;
+    pure callback view(int, MenuLive) -> MenuRowView;
+    pure callback measure(MenuLive) -> MenuMeasure;
+    callback act(int, int);
+
+    property <MenuMeasure> m: root.measure(root.live);
+    // Keep both measures out of the body and the menu's own size limits.
+    ratew := Text { x: 0px; y: 0px; visible: false; text: root.m.words; font-size: Theme.font-md; font-weight: 700; }
+    selectw := Text { x: 0px; y: 0px; visible: false; text: root.m.select-new; font-size: Theme.font-md; font-weight: 400; }
+    // At 224 px the counted Rating label has 42 px (x 35 to the stars' host at 77, MN6 B).
+    // The Select new / edited row has MenuItem's edge-to-edge padding on both sides,
+    // a 14 px icon and an 8 px gap. Its text never elides, so a short panel cuts the whole body's right edge.
+    property <length> rate-need: 224px + (root.m.grows ? max(0px, ratew.preferred-width - 42px) : 0px);
+    property <length> select-need: 2 * (Theme.space-2h + 3px) + 14px + 8px + selectw.preferred-width;
+    // Round the greater need up to an even width so a right-clamped menu lands on a whole pixel.
+    // Widen controls to fit text also allows every other row to size the menu. Keep 8 px each side.
+    panel := MenuPanel {
+        y: root.top;
+        height: parent.height - self.y;
+        width: 100%;
+        anchor-x: root.anchor-x;
+        anchor-y: root.anchor-y;
+        menu-width: min(root.width - 16px, max(Math.ceil(max(root.rate-need, root.select-need) / 2px) * 2px,
+                                              Theme.fit-text ? self.natural-width : 0px));
+        glass-id: root.glass-id;
+        blur: root.blur;
+        dismissed => { root.open = false; }
+        placed(geo, local) => { root.placed(geo, local); }
+        for entry in root.rows : PhotoMenuRow {
+            def: entry;
+            v: root.view(entry.row, root.live);
+            rule-ink: panel.rule-ink;
+            act(row, arg) => { root.act(row, arg); }
+            close => { root.open = false; }
+        }
+    }
+}

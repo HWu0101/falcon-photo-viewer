@@ -468,7 +468,11 @@ def generate(tool, check=False):
         'falcon/about.toml',
         'falcon/vendor/winit/Cargo.toml',
         'falcon/vendor/zune-jpeg/Cargo.toml',
+        'falcon/vendor/jpeg-decoder/Cargo.toml',
         'falcon/vendor/femtovg/Cargo.toml',
+        'falcon/vendor/i-slint-renderer-femtovg/Cargo.toml',
+        'falcon/vendor/i-slint-backend-winit/Cargo.toml',
+        'falcon/vendor/wgpu-hal/Cargo.toml',
     ]
     project_inputs += [
         'falcon/' + member + '/Cargo.toml' for member in workspace['workspace']['members']

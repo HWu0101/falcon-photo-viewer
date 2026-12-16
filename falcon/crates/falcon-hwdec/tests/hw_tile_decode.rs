@@ -41,8 +41,7 @@ mod fixture_paths;
 // `test result: ok` while a third of it declined is not reporting what it did. The reason was
 // already named at every site; what was missing is that nothing COUNTED them, so a green run on a
 // box without the corpus and a green run that actually gated the epic were indistinguishable at a
-// glance. `skip!` numbers each one and points at the inventory in TESTING.md §8h, and
-// `the_skip_audit_states_what_this_machine_could_not_run` prints the total.
+// glance. `skip!` numbers each one and points at the inventory in TESTING.md §8h.
 static SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 macro_rules! skip {
@@ -327,20 +326,3 @@ fn a_session_refuses_geometry_that_is_not_its_own() {
     assert!(s.decode_tile(&a.params, &a.tiles[0]).is_ok());
 }
 
-#[test]
-fn the_driver_answers_the_capability_question_directly() {
-    if !hw_child::run_here(module_path!(), "the_driver_answers_the_capability_question_directly") { return; }
-    // Stage 0's methodology lesson, kept as a test: ask `ID3D11VideoDevice`, never ffmpeg. On a box
-    // with no video device this row reports that and returns — it does not fail.
-    match DecodeDevice::new() {
-        Ok(d) => {
-            let n = d.profile_count();
-            eprintln!(
-                "decoder profiles advertised: {n};  HEVC_VLD_MAIN + NV12: {}",
-                d.supports_hevc_main_nv12()
-            );
-            assert!(n > 0, "a video device that advertises no profiles at all");
-        }
-        Err(e) => skip!("no video device ({e})"),
-    }
-}

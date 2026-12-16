@@ -26,6 +26,7 @@ export component MacToolbarWindow inherits Window {
     }
     MainToolbar {
         width: parent.width;
+        opacity: self.chrome-eff; // the bar's fade (M6), set at the use: `MainToolbar`'s note
         cache-frac-after: root.state.cache-frac-after;
         cache-frac-before: root.state.cache-frac-before;
         cache-len-after: root.state.cache-len-after;
@@ -34,6 +35,8 @@ export component MacToolbarWindow inherits Window {
         cache-meter-show: root.state.cache-meter-show;
         chrome-eff: root.state.chrome-eff;
         compare: root.state.compare;
+        compare-in-library: root.state.compare-in-library;
+        compare-library-on: root.state.compare-library-on;
         count-all: root.state.count-all;
         count-picks: root.state.count-picks;
         count-rejects: root.state.count-rejects;
@@ -46,6 +49,7 @@ export component MacToolbarWindow inherits Window {
         hud-pos-widest-a: root.state.hud-pos-widest-a;
         hud-pos-widest-b: root.state.hud-pos-widest-b;
         immersive: root.state.immersive;
+        folders-open: root.state.folders-open;
         loading-open: root.state.loading-open;
         maximized: root.state.maximized;
         modal-blocking: root.state.modal-blocking;
@@ -56,10 +60,17 @@ export component MacToolbarWindow inherits Window {
         path-dir: root.state.path-dir;
         path-mid: root.state.path-mid;
         path-text: root.state.path-text;
+        path-tip-text: root.state.path-tip-text;
         sel-open: root.state.sel-open;
         settings-open: root.state.settings-open;
         titlebar-h: root.host-height;
         titlebar-leading-inset: root.state.titlebar-leading-inset;
+        // Back and Forward: their states from the window, their presses to the window's same actions (`toolbar-action`).
+        nav-back-on: root.state.nav-back-on;
+        nav-forward-on: root.state.nav-forward-on;
+        nav-back-label: root.state.nav-back-label;
+        nav-forward-label: root.state.nav-forward-label;
+        nav(forward) => { root.action(forward ? "nav-forward" : "nav-back", 0, root.height / 1px); }
         action(a,x,y) => { root.action(a,x,y); }
         meter-hover(h,x,y) => { root.meter-hover(h,x,y); }
         dbg-chips-log(a,b,c,d,e,f,g,h,i) => { root.dbg-chips-log(a,b,c,d,e,f,g,h,i); }

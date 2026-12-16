@@ -10,11 +10,13 @@
 //!
 //! How (R42). Everything is final at the landing's first frame, exactly as a plain update leaves it: the
 //! list, the strip's place, the grid's scroll and every row. The movement is a paint offset per tile only:
-//! `slide-x` and `slide-y` on the tile's row hold its offset at the start, and one Rust clock the tick
-//! writes to the window, `tile-slide-k`, scales them down to exactly 0 (one write at the end, L48).
-//! Arrivals fade by real opacity, `tile-fade-k`. The offsets are kept here by photo (its index in the list
+//! `slide-x` and `slide-y` on the tile's row hold its offset at the start, and one Rust clock,
+//! `tile-slide-k`, scales them down to exactly 0 (one write at the end, L48). The tick starts and ends the
+//! clock and steps it (`TileSlide::step`); the window gets it once per picture, read from the same curve at
+//! the picture's own time (`TileSlide::picture`), so the tiles have a new place in every picture of a 120 or
+//! 144 Hz screen. Arrivals fade by real opacity, `tile-fade-k`. The offsets are kept here by photo (its index in the list
 //! since the landing, which addresses that photo until the next landing reads them again) and every
-//! rebuild of a row puts them back, so a thumbnail landing mid-slide, which rewrites every row, moves
+//! rebuild of a row puts them back, so a thumbnail landing mid-slide, which writes that photo's row, moves
 //! nothing. Never a per-tile `animate`: Slint restarts one whenever its input is marked dirty, and
 //! thumbnail landings do exactly that.
 //!
@@ -23,20 +25,21 @@
 //! carries on from where the tiles visibly are ([`SlideFrom::read`], `apply_scan`). Placed by each step,
 //! the strip's and the grid's, at its first rebuild after the landing, from the place it has just settled
 //! on ([`TileSlide::place_strip`], [`TileSlide::place_grid`]). Started or skipped once both have run, and
-//! clocked every tick after (`tick::step_tile_slide`).
+//! clocked every tick after (`delete_recover::step_tile_slide`); written to the window before every picture
+//! (`delete_recover::picture_tile_slide`).
 
-use crate::tick::{GRID_CELL_H, GRID_COL_PITCH, GRID_PAD, GRID_ROW_PITCH};
+use crate::folder_grid::{GRID_CELL_H, GRID_COL_PITCH, GRID_PAD, GRID_ROW_PITCH};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::time::Instant;
 
-/// The strip's cell pitch, a 120 px tile and its 8 px gap, as `tick::step_filmstrip` lays the cells out.
+/// The strip's cell pitch, a 120 px tile and its 8 px gap, as `filmstrip::step_filmstrip` lays the cells out.
 pub(crate) const STRIP_PITCH: f32 = 128.0;
 /// R42: "Capped at 2 cells or rows". A tile from further away starts two cells (or rows) from home. The
 /// strip's model and the grid's live window both hold two cells beyond each edge, so a tile drawn from
 /// further off could leave a hole where nothing reaches.
 pub(crate) const CAP: f32 = 2.0;
-/// The strip's chase (`tick::step_filmstrip`): what's left of the way after one 60 Hz frame. R41: "the
+/// The strip's chase (`filmstrip::step_filmstrip`): what's left of the way after one 60 Hz frame. R41: "the
 /// strip's chase curve".
 const CHASE: f32 = 0.65;
 /// It ends when what's left of the largest offset is under a pixel: about 0.19 s for one cell, 0.21 s for
@@ -58,12 +61,15 @@ fn grid_cell(cell: usize, cols: usize, scroll: f32) -> (f32, f32) {
     (GRID_PAD + (cell % cols) as f32 * GRID_COL_PITCH, GRID_PAD + (cell / cols) as f32 * GRID_ROW_PITCH - scroll)
 }
 
-/// What of the strip and the grid is on screen as a landing begins, `old_len` photos and the strip at
-/// `film_pos`: the strip if the filmstrip shows (not immersive, not empty, not hidden), the grid if its dock
-/// is open and laid out, the test its step uses (`tick::grid_refills`).
-pub(crate) fn seen(app: &crate::MainWindow, old_len: usize, film_pos: f32) -> (Option<f32>, Option<GridWas>) {
-    let strip = (!app.get_immersive() && !app.get_empty_state() && app.get_film_visible()).then_some(film_pos);
-    let grid = crate::tick::grid_refills(app, old_len).then(|| {
+/// What of the strip and the grid is on screen as a landing begins, `old_len` photos: the strip if the filmstrip
+/// shows (not immersive, not empty, not hidden), the grid if its dock is open and laid out, the test its step uses
+/// (`folder_grid::grid_refills`). The strip's place is the one the last picture drew (`Film.strip_drawn`): during a
+/// glide a picture is ahead of the tick's `film_pos` by up to a tick of the glide (an arrow and then Delete at once),
+/// and a slide begun from the tick's place would start every tile that far back. `film_pos`: for a strip no picture
+/// has drawn yet.
+pub(crate) fn seen(app: &crate::MainWindow, old_len: usize, film: &crate::film::Film, film_pos: f32) -> (Option<f32>, Option<GridWas>) {
+    let strip = (!app.get_immersive() && !app.get_empty_state() && app.get_film_visible()).then(|| film.strip_drawn.get().unwrap_or(film_pos));
+    let grid = crate::folder_grid::grid_refills(app, old_len).then(|| {
         let cols = app.get_grid_cols().max(1) as usize;
         GridWas { scroll: (-app.get_grid_vp_y()).max(0.0), cols, leading: if crate::photo_open::pending_edges(app).0 { cols } else { 0 } }
     });
@@ -74,7 +80,7 @@ pub(crate) fn seen(app: &crate::MainWindow, old_len: usize, film_pos: f32) -> (O
 pub(crate) struct SlideFrom {
     /// For each photo of the new list, its place in the old one. `None`: it arrived.
     was: Vec<Option<usize>>,
-    /// The strip's place (`film_pos`), if the strip was on screen.
+    /// The strip's place as it was drawn ([`seen`]), if the strip was on screen.
     strip: Option<f32>,
     /// The grid's, if it was open on screen.
     grid: Option<GridWas>,
@@ -95,7 +101,9 @@ impl SlideFrom {
                 *slot = Some(old);
             }
         }
-        let k = running.k;
+        // What is on screen: the clock of the last picture, or the start for a slide no picture has shown yet
+        // (the tiles are still where its landing found them).
+        let k = if running.unseen { 1.0 } else { running.written };
         let now = |offset: f32| offset * k;
         Self {
             was,
@@ -145,10 +153,12 @@ pub(crate) struct TileSlide {
     shows: bool,
     /// The largest offset, which sets when it ends.
     reach: f32,
-    /// The clock: 1 at the landing's first frame, 0 when it's over.
+    /// The clock at the last tick (`last`): 1 at the landing's tick, 0 when it's over.
     k: f32,
-    /// What the window was last given.
+    /// What the window was last given: the clock of the last picture.
     written: f32,
+    /// A slide has begun and no picture has been given its clock yet.
+    unseen: bool,
     last: Option<Instant>,
     watch: Option<Watch>,
 }
@@ -247,13 +257,14 @@ impl TileSlide {
     /// nothing of it would show or `hold` (R43: a held arrow, a scrub, a strip drag, banked wheel notches,
     /// a drag from the grid, or "Interface motion" off), which keep the snap. A slide that's running ends
     /// at once on `hold` or when `watch` differs from where it began, and otherwise follows the strip's
-    /// chase. The clock to write to the window, only when it changed: its last write is exactly 0.
-    pub(crate) fn step(&mut self, now: Instant, hold: bool, watch: Watch) -> Option<f32> {
+    /// chase. Nothing is written to the window here: each picture takes the clock ([`TileSlide::picture`]).
+    pub(crate) fn step(&mut self, now: Instant, hold: bool, watch: Watch) {
         if self.from.take().is_some() {
             if self.shows && !hold {
                 self.k = 1.0;
                 self.last = Some(now);
                 self.watch = Some(watch);
+                self.unseen = true;
             } else {
                 self.end();
             }
@@ -269,10 +280,33 @@ impl TileSlide {
                 }
             }
         }
-        (self.k != self.written).then(|| {
-            self.written = self.k;
-            self.k
+    }
+
+    /// The clock at `now`: the tick's curve read between two ticks, `k * 0.65^(60 dt)` from the last tick's
+    /// `k`, and exactly 0 once what's left of the largest offset is under a pixel, the tick's own end.
+    fn at(&self, now: Instant) -> f32 {
+        if self.k <= 0.0 {
+            return 0.0;
+        }
+        let dt = self.last.map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f32().min(0.25));
+        let k = self.k * CHASE.powf(dt * 60.0);
+        if k * self.reach.max(STRIP_PITCH) < END_PX { 0.0 } else { k }
+    }
+
+    /// Once per picture, drawn at `now`: the clock to write to the window, only when it is not what the window
+    /// has. Its last write is exactly 0.
+    pub(crate) fn picture(&mut self, now: Instant) -> Option<f32> {
+        let k = self.at(now);
+        self.unseen = false;
+        (k != self.written).then(|| {
+            self.written = k;
+            k
         })
+    }
+
+    /// Whether a picture is owed: a slide runs, or the window still holds a clock that is over.
+    pub(crate) fn owes_picture(&self) -> bool {
+        self.k > 0.0 || self.written != 0.0
     }
 
     /// Whether a slide is running: the tick holds its full rate for it (the posture's "tile-slide").
@@ -297,6 +331,7 @@ impl TileSlide {
         self.k = 0.0;
         self.watch = None;
         self.last = None;
+        self.unseen = false;
     }
 }
 
@@ -323,7 +358,7 @@ mod tests {
     }
 
     /// The clock follows the strip's chase and ends at exactly 0 in about 0.2 s for a one-cell slide, with one
-    /// write at the end.
+    /// write at the end. A picture drawn at each tick's time reads the tick's own clock.
     /// FALSIFIER: drop the `END_PX` end: it never reaches 0. Use 0.5 for `CHASE`: it ends in 8 frames. Skip the
     /// write of 0: the frame loop finds nothing to write.
     #[test]
@@ -335,18 +370,22 @@ mod tests {
         slide.place_strip(1.0, -3..5, 2, 4.0);
         assert_eq!(slide.strip_tile(1), (STRIP_PITCH, false), "premise: CAT starts a cell to the right");
         let still = watch(0, t0);
-        assert_eq!(slide.step(t0, false, still), Some(1.0));
+        slide.step(t0, false, still);
+        assert_eq!(slide.picture(t0), Some(1.0));
         let mut frames = 0;
         let mut at = t0;
         while slide.live() {
             at += std::time::Duration::from_millis(16);
             frames += 1;
-            let k = slide.step(at, false, still).expect("the clock moves every frame");
+            slide.step(at, false, still);
+            let k = slide.picture(at).expect("the clock moves every frame");
+            assert_eq!(k, slide.k(), "a picture at the tick's time has the tick's clock");
             assert!(k < 1.0);
             assert!(frames < 30, "it ends");
         }
         assert_eq!(slide.k(), 0.0, "exactly 0");
         assert!((11..=12).contains(&frames), "about 0.2 s for a cell: {frames} frames");
-        assert_eq!(slide.step(at + std::time::Duration::from_millis(16), false, still), None, "nothing more to write");
+        slide.step(at + std::time::Duration::from_millis(16), false, still);
+        assert_eq!(slide.picture(at + std::time::Duration::from_millis(16)), None, "nothing more to write");
     }
 }

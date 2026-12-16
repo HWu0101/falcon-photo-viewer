@@ -87,6 +87,15 @@ def commit_stamp(root, revision):
     return time.gmtime(int(seconds.strip()))[:6]
 
 
+def shader_step(root, mode, exe):
+    started = time.monotonic()
+    result = subprocess.run([sys.executable, '-B', str(root/'scripts/dx12-shaders.py'), mode, str(exe)],
+                            stderr=subprocess.PIPE, text=True)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or f'Shader package {mode} failed')
+    print(f'Shader package {mode}: {time.monotonic() - started:.2f} seconds', flush=True)
+
+
 def package_built(binary, destination, receipt, root=None, stamp=None):
     """Internal staging step, called only with this invocation's successful build."""
     root = root or ROOT
@@ -101,6 +110,8 @@ def package_built(binary, destination, receipt, root=None, stamp=None):
         shutil.copyfile(binary, stage/'Falcon.exe')
         if hashlib.sha256((stage/'Falcon.exe').read_bytes()).hexdigest() != receipt['binary_sha256']:
             raise ValueError('Executable changed after the build')
+        for mode in ('make', 'check'):
+            shader_step(root, mode, stage/'Falcon.exe')
         (stage/'source-revision.txt').write_text(receipt['source_revision']+'\n', encoding='utf-8', newline='\n')
         (stage/'build-receipt.json').write_text(json.dumps({**receipt, 'version': version}, indent=2)+'\n', encoding='utf-8', newline='\n')
         (stage/'Read me.txt').write_text(
@@ -111,8 +122,7 @@ def package_built(binary, destination, receipt, root=None, stamp=None):
             'For file icons/opening, choose Settings > File associations > Add to Open With after\n'
             'placing the app in its intended folder. To update, close Falcon and extract the new\n'
             'zip into the folder that contains this one, replacing its files. If you keep it\n'
-            'elsewhere, open the new copy and choose Update when it asks.\n'
-            'Keep the accompanying licence/notices files.\n\n'
+            'elsewhere, open the new copy and choose Update when it asks.\n\n'
             'Source, issues and updates: https://github.com/HWu0101/falcon-photo-viewer\n'
             'Source rebuilding and the RAW library: REBUILDING.md\n', encoding='utf-8', newline='\n')
         if stamp is None:
@@ -144,4 +154,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('destination', type=Path)
     args = parser.parse_args()
-    package(args.destination)
+    try:
+        package(args.destination)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None

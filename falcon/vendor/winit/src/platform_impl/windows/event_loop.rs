@@ -21,8 +21,8 @@ use windows_sys::Win32::Foundation::{
     GetLastError, FALSE, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, RedrawWindow, ScreenToClient,
-    ValidateRect, MONITORINFO, MONITOR_DEFAULTTONULL, RDW_INTERNALPAINT, SC_SCREENSAVE,
+    GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, ScreenToClient,
+    ValidateRect, MONITORINFO, MONITOR_DEFAULTTONULL, SC_SCREENSAVE,
 };
 use windows_sys::Win32::System::Ole::RevokeDragDrop;
 use windows_sys::Win32::System::Threading::{
@@ -44,10 +44,10 @@ use windows_sys::Win32::UI::Input::Touch::{
 use windows_sys::Win32::UI::Input::{RAWINPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMenu, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
+    GetMenu, LoadCursorW, MsgWaitForMultipleObjectsEx, PostMessageW,
     RegisterClassExW, RegisterWindowMessageA, SetCursor, SetWindowPos, TranslateMessage,
     CREATESTRUCTW, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_STYLE, GWL_USERDATA, HTCAPTION, HTCLIENT,
-    MINMAXINFO, MNC_CLOSE, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, PT_PEN,
+    MINMAXINFO, MNC_CLOSE, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PT_PEN,
     PT_TOUCH, QS_ALLINPUT, RI_MOUSE_HWHEEL, RI_MOUSE_WHEEL, SC_MINIMIZE, SC_RESTORE,
     SIZE_MAXIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WHEEL_DELTA, WINDOWPOS,
     WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
@@ -380,6 +380,12 @@ impl<T: 'static> EventLoop<T> {
         // `MsgWaitForMultipleObjectsEx`.
         //
         runner.prepare_wait();
+        // Falcon patch: a deferred redraw needs an empty probe, even with ControlFlow::Wait.
+        let timeout = if crate::falcon_pump::has_deferred() {
+            Some(Duration::ZERO)
+        } else {
+            timeout
+        };
         wait_for_messages_impl(&mut self.high_resolution_timer, runner.control_flow(), timeout);
         // Before we potentially exit, make sure to consistently emit an event for the wake up
         runner.wakeup();
@@ -405,15 +411,16 @@ impl<T: 'static> EventLoop<T> {
 
         loop {
             unsafe {
-                if PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) == false.into() {
+                let Some(_dispatch_scope) = crate::falcon_pump::peek(&mut msg) else {
                     break;
-                }
+                };
 
                 let handled = if let Some(callback) = self.msg_hook.as_deref_mut() {
                     callback(&mut msg as *mut _ as *mut _)
                 } else {
                     false
                 };
+                _dispatch_scope.handled(handled, &msg);
                 if !handled {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -1268,12 +1275,15 @@ unsafe fn public_window_callback_inner(
         },
 
         WM_NCDESTROY => {
+            crate::falcon_pump::forget(window);
             unsafe { super::set_window_long(window, GWL_USERDATA, 0) };
             userdata.userdata_removed.set(true);
             result = ProcResult::Value(0);
         },
 
         WM_PAINT => {
+            // Falcon patch: sample before the native pending flag clears, only at WM_PAINT delivery.
+            let _paint = crate::falcon_paint::delivery(RootWindowId(WindowId(window)), || userdata.window_state_lock().redraw_requested);
             userdata.window_state_lock().redraw_requested =
                 userdata.event_loop_runner.should_buffer();
 
@@ -1293,7 +1303,7 @@ unsafe fn public_window_callback_inner(
             // after marking `WM_PAINT` as handled.
             result = ProcResult::Value(unsafe { DefWindowProcW(window, msg, wparam, lparam) });
             if std::mem::take(&mut userdata.window_state_lock().redraw_requested) {
-                unsafe { RedrawWindow(window, ptr::null(), 0, RDW_INTERNALPAINT) };
+                unsafe { crate::falcon_pump::request_redraw(window) };
             }
         },
         WM_WINDOWPOSCHANGING => {
@@ -1727,7 +1737,15 @@ unsafe fn public_window_callback_inner(
         WM_MOUSEWHEEL => {
             use crate::event::MouseScrollDelta::LineDelta;
 
-            let value = (wparam >> 16) as i16;
+            // Falcon patch: observe the original message and the exact phase sent below, only
+            // while Diagnostic logging is on. The disabled observer only tests its flag.
+            let raw = (wparam >> 16) as i16;
+            // Falcon patch: only an explicit test variant changes the phase. Delta and delivery stay.
+            let phase = crate::falcon_scroll::phase_for_raw(raw);
+            crate::falcon_scroll::observe(
+                RootWindowId(WindowId(window)), raw, false, phase, window, wparam, lparam,
+            );
+            let value = raw;
             let value = value as f32 / WHEEL_DELTA as f32;
 
             update_modifiers(window, userdata);
@@ -1737,7 +1755,7 @@ unsafe fn public_window_callback_inner(
                 event: WindowEvent::MouseWheel {
                     device_id: DEVICE_ID,
                     delta: LineDelta(0.0, value),
-                    phase: TouchPhase::Moved,
+                    phase,
                 },
             });
 
@@ -1747,7 +1765,15 @@ unsafe fn public_window_callback_inner(
         WM_MOUSEHWHEEL => {
             use crate::event::MouseScrollDelta::LineDelta;
 
-            let value = (wparam >> 16) as i16;
+            // Falcon patch: observe the original message and the exact phase sent below, only
+            // while Diagnostic logging is on. The disabled observer only tests its flag.
+            let raw = (wparam >> 16) as i16;
+            // Falcon patch: only an explicit test variant changes the phase. Delta and delivery stay.
+            let phase = crate::falcon_scroll::phase_for_raw(raw);
+            crate::falcon_scroll::observe(
+                RootWindowId(WindowId(window)), raw, true, phase, window, wparam, lparam,
+            );
+            let value = raw;
             let value = -value as f32 / WHEEL_DELTA as f32; // NOTE: inverted! See https://github.com/rust-windowing/winit/pull/2105/
 
             update_modifiers(window, userdata);
@@ -1757,7 +1783,7 @@ unsafe fn public_window_callback_inner(
                 event: WindowEvent::MouseWheel {
                     device_id: DEVICE_ID,
                     delta: LineDelta(value, 0.0),
-                    phase: TouchPhase::Moved,
+                    phase,
                 },
             });
 
@@ -2488,7 +2514,7 @@ unsafe extern "system" fn thread_event_target_callback(
     let userdata = unsafe { Box::from_raw(userdata_ptr) };
 
     if msg != WM_PAINT {
-        unsafe { RedrawWindow(window, ptr::null(), 0, RDW_INTERNALPAINT) };
+        unsafe { crate::falcon_pump::request_redraw(window) };
     }
 
     let mut userdata_removed = false;
@@ -2498,6 +2524,7 @@ unsafe extern "system" fn thread_event_target_callback(
     // the git blame and history would be preserved.
     let callback = || match msg {
         WM_NCDESTROY => {
+            crate::falcon_pump::forget(window);
             unsafe { super::set_window_long(window, GWL_USERDATA, 0) };
             userdata_removed = true;
             0

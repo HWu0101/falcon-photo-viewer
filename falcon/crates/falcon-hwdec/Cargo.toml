@@ -71,3 +71,6 @@ path = "examples/hwdec_probe.rs"
 [[example]]
 name = "photo_probe"
 path = "examples/photo_probe.rs"
+
+[lints]
+workspace = true

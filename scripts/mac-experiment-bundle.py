@@ -39,8 +39,9 @@ def check_binary(binary, mode):
     has_feature = b"FALCON_MAC_CHROME_EXPERIMENT_" in data
     if has_feature != (mode != "shipping") or (mode != "shipping" and b"FALCON_MAC_CHROME_EXPERIMENT_04" not in data):
         raise ValueError("binary build feature does not match bundle mode")
-    if mode == "shipping" and b"FALCON_MAC_NATIVE_TOOLBAR_01" not in data:
-        raise ValueError("ordinary Mac binary is missing the tested native toolbar")
+    # The normal build's start marker (mac_experiment_native.rs, `start`): its title bar is the one inside its window.
+    if mode == "shipping" and b"FALCON_MAC_WINDOW_TOOLBAR_01" not in data:
+        raise ValueError("ordinary Mac binary is missing the normal build's title-bar start")
 
 
 def diagnostic_plist(info, mode, revision):
@@ -60,6 +61,24 @@ def diagnostic_plist(info, mode, revision):
     return info
 
 
+# The Read me of the normal Mac app: what a person who downloads it needs, as the Windows package's Read me says it
+# for Windows (package-windows.py). The words are the owner's to approve (first written 16 December 2026, when the
+# release scan found that the package carried the internal tester checklist under this name). The tester checklists
+# stay in docs/platforms/macos/ and go into the diagnostic builds only.
+PUBLIC_READ_ME = (
+    "Falcon Photo Viewer for Mac (Apple silicon)\n\n"
+    "Move Falcon.app into your Applications folder, then open it. No installer is needed.\n"
+    "This free build is not notarized by Apple, so macOS blocks its first launch. In that\n"
+    "message choose Done or Cancel (not Move to Trash), then open System Settings > Privacy & Security,\n"
+    "choose Open Anyway for Falcon, and confirm. Keep system-wide security enabled.\n"
+    "To open photos with Falcon from Finder, choose the file types in Falcon's Settings.\n"
+    "To update, quit Falcon and replace Falcon.app with the new one. Falcon's settings are\n"
+    "kept; macOS may ask you to allow the new copy again, and again for access to your folders.\n\n"
+    "Source, issues and updates: https://github.com/HWu0101/falcon-photo-viewer\n"
+    "Source rebuilding and the RAW library: REBUILDING.md\n"
+)
+
+
 def configure(app, mode, revision):
     binary = app / "Contents/MacOS/falcon"
     check_binary(binary, mode)
@@ -77,11 +96,17 @@ def configure(app, mode, revision):
     if mode != "shipping":
         (resources / "experiment-mode.txt").write_text(mode + "\n", encoding="utf-8")
     (resources / "source-revision.txt").write_text(revision + "\n", encoding="utf-8")
-    guide = "release-tester" if mode == "shipping" else "full04-tester"
-    shutil.copyfile(pathlib.Path(__file__).resolve().parents[1] / f"docs/platforms/macos/{guide}.md",
-                    resources / "Tester instructions.txt")
-    shutil.copyfile(pathlib.Path(__file__).resolve().parents[1] / f"docs/platforms/macos/{guide}.zh-cn.md",
-                    resources / "Tester instructions zh-CN.txt")
+    if mode == "shipping":
+        # The normal app carries the public Read me, never a tester checklist (none left from an earlier pass either).
+        for name in ("Tester instructions.txt", "Tester instructions zh-CN.txt"):
+            (resources / name).unlink(missing_ok=True)
+        (resources / "Read me.txt").write_text(PUBLIC_READ_ME, encoding="utf-8", newline="\n")
+    else:
+        (resources / "Read me.txt").unlink(missing_ok=True)  # none left from a pass in shipping mode
+        shutil.copyfile(pathlib.Path(__file__).resolve().parents[1] / "docs/platforms/macos/full04-tester.md",
+                        resources / "Tester instructions.txt")
+        shutil.copyfile(pathlib.Path(__file__).resolve().parents[1] / "docs/platforms/macos/full04-tester.zh-cn.md",
+                        resources / "Tester instructions zh-CN.txt")
     shutil.copyfile(pathlib.Path(__file__).resolve().parents[1] / "docs/third-party/chromium-chrome02.txt",
                     resources / "Chromium notice.txt")
     shutil.copyfile(pathlib.Path(__file__).resolve().parents[1] / "docs/third-party/winit-hosted-view.txt",
@@ -96,7 +121,7 @@ def configure(app, mode, revision):
         (resources/'docs/licenses'/MATERIAL_MARKER).unlink()
         # Keep readable material next to the app as well as inside its signed resources.
         copy_materials(pathlib.Path(__file__).resolve().parents[1], app.parent)
-        shutil.copyfile(resources/'Tester instructions.txt', app.parent/'Read me.txt')
+        shutil.copyfile(resources/'Read me.txt', app.parent/'Read me.txt')
 
 
 if __name__ == "__main__":

@@ -63,7 +63,8 @@ extern "C" {
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
-    // Signatures for shared symbols match support.rs's existing declarations EXACTLY
+    // Signatures for shared symbols match the crate's other declarations of them EXACTLY (clipboard.rs,
+    // display_colour_detect.rs, mac_window.rs, power_modes.rs)
     // (clashing_extern_declarations stays quiet).
     fn CFStringCreateWithBytes(
         alloc: *const c_void,

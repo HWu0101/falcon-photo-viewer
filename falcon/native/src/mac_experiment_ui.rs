@@ -17,7 +17,7 @@ mod tests {
     #[test]
     fn real_probe_controls_deliver_primary_and_secondary_input() {
         std::thread::spawn(|| {
-            i_slint_backend_testing::init_no_event_loop();
+            crate::test_rig::backend();
             let bar = MacExperimentBar::new().unwrap();
             bar.show().unwrap();
             pointer(
@@ -48,8 +48,7 @@ mod tests {
     #[test]
     fn diagnostic_popup_is_gated_off_in_normal_windows_and_dismisses_escape() {
         std::thread::spawn(|| {
-            i_slint_backend_testing::init_no_event_loop();
-            let app = crate::MainWindow::new().unwrap();
+            let app = crate::test_rig::bare();
             app.window().set_size(slint::LogicalSize::new(900., 650.));
             app.show().unwrap();
             assert_eq!(
@@ -92,8 +91,7 @@ mod tests {
     fn probe_refocus_delivers_f_to_the_normal_key_dispatcher() {
         std::thread::spawn(|| {
             use std::{cell::Cell, rc::Rc};
-            i_slint_backend_testing::init_no_event_loop();
-            let app = crate::MainWindow::new().unwrap();
+            let app = crate::test_rig::bare();
             app.set_welcome_open(false);
             app.set_assoc_prompt_open(false);
             app.set_mac_experiment_label("probe".into());

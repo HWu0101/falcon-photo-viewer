@@ -5,8 +5,8 @@
 
 A language pack is one entry in falcon/native/translations/languages.json plus
 falcon/native/translations/<code>.json, keyed by the exact English message. This script finds every
-marked message (Slint `@tr("falcon" => ...)`; Rust `tr(...)`, `tr_format!`, `tr_plural!`,
-`tr_noop!`) and reports, for every pack: missing and stale entries, placeholders that differ from the
+marked message (Slint `@tr("falcon" => ...)`; Rust `tr(...)`, `tr_counted(...)`, `tr_format!`,
+`tr_plural!`, `tr_noop!`) and reports, for every pack: missing and stale entries, placeholders that differ from the
 English, plural forms that do not match the language's rule, and empty translations. It also checks
 the list itself. See docs/development/translations.md. Standard library only; works with Python's
 UTF-8 mode off.
@@ -28,7 +28,7 @@ PLURAL_RULES = {'none': ['other'], 'one_other': ['one', 'other']}
 STRING = r'"(?:[^"\\]|\\.)*"'
 # Every marked Rust form starts with one of these; each is then read argument by argument, and a
 # form the reader cannot handle is reported, never skipped (round-1 review R3).
-RUST_MARK = re.compile(r'(?<![\w$])(?:(fn\s+)?tr\s*\(|(tr_noop|tr_format|tr_plural)!\s*([(\[{]))')
+RUST_MARK = re.compile(r'(?<![\w$])(?:(fn\s+)?(tr|tr_counted)\s*\(|(tr_noop|tr_format|tr_plural)!\s*([(\[{]))')
 # `tr(value)` with a runtime value is the documented way to show text marked elsewhere with
 # tr_noop!; macro bodies pass `$en`. Both are left alone.
 RUNTIME_ARG = re.compile(r'\$?[A-Za-z_][\w.:]*\s*[,)]')
@@ -165,12 +165,13 @@ def rust_marked(text):
         if m.group(1):  # `fn tr(` is the definition, not a use
             continue
         start = m.start()
-        name = m.group(2) or 'tr'
-        if m.group(3) and m.group(3) != '(':
+        name = m.group(2) or m.group(3)
+        if m.group(4) and m.group(4) != '(':
             yield None, start, f'{name}! must be called with parentheses', None
             continue
         i = skip_space(text, m.end())
-        if name == 'tr' and RUNTIME_ARG.match(text, i):
+        # A helper that passes its own arguments on (`fn tr(english)` calling `i18n::tr(english)`) marks nothing.
+        if name in ('tr', 'tr_counted') and RUNTIME_ARG.match(text, i):
             continue
         if name == 'tr_plural':
             comma = skip_expression(text, i)
@@ -185,16 +186,19 @@ def rust_marked(text):
         one, i = first
         i = skip_space(text, i)
         other = None
-        if name == 'tr_plural':
+        if name in ('tr_plural', 'tr_counted'):
             if i >= len(text) or text[i] != ',':
-                yield None, start, 'tr_plural! needs a singular and a plural string literal', None
+                yield None, start, f'{name} needs a singular and a plural string literal', None
                 continue
             second = read_literal(text, skip_space(text, i + 1))
             if second is None:
-                yield None, start, 'tr_plural!: the plural form must be a string literal', None
+                yield None, start, f'{name}: the plural form must be a string literal', None
                 continue
             other, i = second
             i = skip_space(text, i)
+        if name == 'tr_counted' and (i >= len(text) or text[i] != ','):
+            yield None, start, 'tr_counted(singular, plural, count) could not be read after its two forms', None
+            continue
         if name in ('tr', 'tr_noop'):
             if i < len(text) and text[i] == ',':
                 i = skip_space(text, i + 1)
@@ -204,7 +208,7 @@ def rust_marked(text):
         elif i >= len(text) or text[i] not in ',)':
             yield None, start, f'{name}! could not be read after its English text', None
             continue
-        kind = {'tr': 'plain', 'tr_noop': 'plain', 'tr_format': 'format', 'tr_plural': 'plural'}[name]
+        kind = {'tr': 'plain', 'tr_noop': 'plain', 'tr_format': 'format', 'tr_plural': 'plural', 'tr_counted': 'plural'}[name]
         yield kind, start, one, other
 
 

@@ -1,16 +1,18 @@
-//! Shared native Mac toolbar plus explicitly isolated diagnostic variants.
+//! Which title bar a Mac build takes (`bar_for`), the explicitly isolated diagnostic variants, and the launch check's
+//! decisions (`smoke_round_trip`, `launch_report`). A normal build takes the bar inside its window; the separate bar
+//! in Apple's title-bar slot is taken only where a diagnostic build asks for it by its mode.
 //! Bundle mode is frozen before settings/window creation. Every mode has isolated data.
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static NATIVE_TOOLBAR_FAILED: AtomicBool = AtomicBool::new(false);
 
-/// Selection is not health: after attachment fails, every chrome entry point
-/// must use the in-window toolbar's window-button/fullscreen handling again.
+/// Selection is not health: after attaching to the title-bar slot fails, every chrome entry point
+/// must use the window-button/fullscreen handling of the bar inside the window again.
 fn native_toolbar_route(selected: bool, failed: bool) -> bool {
     selected && !failed
 }
+#[cfg(target_os = "macos")]
 pub(crate) fn mark_toolbar_failed() {
     NATIVE_TOOLBAR_FAILED.store(true, Ordering::Release);
 }
@@ -18,18 +20,22 @@ pub(crate) fn mark_toolbar_failed() {
 /// A missing layer is temporary during native transitions. Remember the surface,
 /// not a stale colour choice; retry with the current output profile after it renders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) enum ColourTagResult {
     Applied,
     SurfaceUnavailable,
     TargetRejected,
 }
+#[cfg(any(target_os = "macos", test))]
 impl ColourTagResult {
     pub(crate) fn needs_retry(self) -> bool {
         self == Self::SurfaceUnavailable
     }
 }
 #[derive(Default)]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) struct ColourTagRetry(std::collections::BTreeSet<usize>);
+#[cfg(any(target_os = "macos", test))]
 impl ColourTagRetry {
     pub(crate) fn record(&mut self, surface: usize, result: ColourTagResult) {
         if result.needs_retry() {
@@ -47,8 +53,11 @@ impl ColourTagRetry {
 pub(crate) enum Mode {
     Candidate,
     Control,
+    #[cfg_attr(not(any(all(target_os = "macos", feature = "mac-chrome-experiment"), test)), expect(dead_code, reason = "constructed only by the macOS chrome experiment (feature mac-chrome-experiment); the tests build it on every host"))]
     NativeHost,
+    #[cfg_attr(not(any(all(target_os = "macos", feature = "mac-chrome-experiment"), test)), expect(dead_code, reason = "constructed only by the macOS chrome experiment (feature mac-chrome-experiment); the tests build it on every host"))]
     NativeReference,
+    #[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "read only on macOS; the tests build it on every host"))]
     CompatHost,
 }
 
@@ -62,6 +71,7 @@ impl Mode {
             Self::CompatHost => "compat-host",
         }
     }
+    #[cfg(any(all(target_os = "macos", feature = "mac-chrome-experiment"), test))]
     fn parse(s: &str) -> Option<Self> {
         match s.trim() {
             "candidate" => Some(Self::Candidate),
@@ -105,9 +115,37 @@ pub(crate) fn fixture_only() -> bool {
 pub(crate) fn active() -> bool {
     mode().is_some()
 }
-/// Native toolbar selection is independent of diagnostic bundle identity/profile.
+/// The title bar a Mac build shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarRoute {
+    /// The bar inside the window: the main window mounts `MainToolbar` itself, as on Windows, under a transparent
+    /// system title bar that keeps Apple's three window buttons (`mac_window.rs`, `mac_titlebar`).
+    Window,
+    /// The separate bar: `MainToolbar` in a second Slint window (`MacToolbarWindow`) whose drawing surface sits in
+    /// Apple's title-bar slot (`mac_experiment_native.rs`).
+    Separate,
+    /// A diagnostic probe in Apple's title-bar slot; Falcon's toolbar is not shown.
+    Probe,
+}
+
+/// Which bar each build takes. A normal build has no mode and takes the bar inside the window, so that its bar is
+/// the code Windows runs (the owner, 7 December 2026: "the mac must have consistent looks to the windows version,
+/// and the title bar is not an exception"). The separate bar is taken only by the diagnostic mode `candidate`: it
+/// stays reachable until a Mac has run the bar inside the window, because it is the route known to work in the
+/// Mac's full screen. `control` is the bar inside the window in a diagnostic build; the other three modes are probes.
+fn bar_for(mode: Option<Mode>) -> BarRoute {
+    // `==`, not patterns: a build without the feature constructs `Mode::Control` nowhere else.
+    if mode.is_none() || mode == Some(Mode::Control) {
+        BarRoute::Window
+    } else if mode == Some(Mode::Candidate) {
+        BarRoute::Separate
+    } else {
+        BarRoute::Probe
+    }
+}
+/// Whether Apple's title-bar slot is taken (the separate bar or a probe): the main window then mounts no bar.
 fn native_toolbar_for(mac: bool, mode: Option<Mode>) -> bool {
-    mac && mode != Some(Mode::Control)
+    mac && bar_for(mode) != BarRoute::Window
 }
 pub(crate) fn native_host() -> bool {
     native_toolbar_route(
@@ -115,14 +153,17 @@ pub(crate) fn native_host() -> bool {
         NATIVE_TOOLBAR_FAILED.load(Ordering::Acquire),
     )
 }
+#[cfg(target_os = "macos")]
 pub(crate) fn full_toolbar() -> bool {
     native_toolbar_route(
         full_toolbar_for(cfg!(all(target_os = "macos", not(test))), mode()),
         NATIVE_TOOLBAR_FAILED.load(Ordering::Acquire),
     )
 }
+/// Whether the separate bar is the one in use.
+#[cfg(any(target_os = "macos", test))]
 fn full_toolbar_for(mac: bool, mode: Option<Mode>) -> bool {
-    native_toolbar_for(mac, mode) && matches!(mode, None | Some(Mode::Candidate))
+    mac && bar_for(mode) == BarRoute::Separate
 }
 pub(crate) fn ci_smoke() -> bool {
     cfg!(all(target_os = "macos", not(test)))
@@ -132,6 +173,7 @@ pub(crate) fn associations_allowed() -> bool {
     !active() && !ci_smoke()
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn uses_slint_bar(mode: Mode) -> bool {
     matches!(mode, Mode::Candidate | Mode::NativeHost | Mode::CompatHost)
 }
@@ -221,6 +263,7 @@ pub(crate) fn prepare_settings(settings: &mut crate::support::Settings, diagnost
 /// never to Falcon's 44 pt Windows bar: AppKit fits a trailing title-bar accessory to the title bar
 /// (38 pt in the compact toolbar style on macOS 15.7, 26.6 and 27.0) and clips anything taller.
 /// `None` when the reading is not a plausible title bar (a transition's degenerate rect, NaN).
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn titlebar_band(content_top: f64, layout_top: f64) -> Option<f64> {
     let band = content_top - layout_top;
     (band.is_finite() && (24.0..=80.0).contains(&band)).then_some(band)
@@ -228,6 +271,7 @@ pub(crate) fn titlebar_band(content_top: f64, layout_top: f64) -> Option<f64> {
 
 /// True when AppKit shows less of the toolbar surface than its frame, i.e. part of it is cut off.
 /// Half a point of slack absorbs fractional layout.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn toolbar_clipped(frame_h: f64, visible_h: f64) -> bool {
     frame_h.is_finite() && visible_h.is_finite() && visible_h + 0.5 < frame_h
 }
@@ -237,6 +281,7 @@ pub(crate) fn toolbar_clipped(frame_h: f64, visible_h: f64) -> bool {
 /// or a shortcut apart without revealing typed text. Every other key is `other`, even when macOS
 /// supplies no text for it: a dead key or an unreadable keyboard layout also arrives without text
 /// (Codex review O1, 2026-09-27).
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn diagnostic_key_name(debug_name: &str) -> &str {
     const NAMED: &[&str] = &[
         "ShiftLeft",
@@ -280,6 +325,7 @@ pub(crate) fn diagnostic_key_name(debug_name: &str) -> &str {
 /// The Mac field log line for a key press on the main window. `key` is the physical key's winit
 /// `KeyCode` debug name, `None` when winit could not identify it. Typed text is never logged: only
 /// whether there was any, its length, and whether it was exactly the F shortcut.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn main_key_line(
     key: Option<&str>,
     text: Option<&str>,
@@ -297,6 +343,7 @@ pub(crate) fn main_key_line(
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) enum DonorReadiness {
     Waiting,
     Ready,
@@ -304,6 +351,7 @@ pub(crate) enum DonorReadiness {
     TimedOut,
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn donor_readiness(
     has_window: bool,
     has_appkit: bool,
@@ -321,8 +369,9 @@ pub(crate) fn donor_readiness(
 }
 
 /// One step of the CI launch check's toolbar round trip (`FALCON_MAC_PROBE_SMOKE_OUT` only): press
-/// the toolbar's Grid button, see the grid flip, press again, see it flip back.
+/// the toolbar's Grid button, see the grid flip, press again, see it flip back. Both bars' checks step through it.
 #[derive(Debug, PartialEq, Eq)]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) enum SmokeStep {
     /// The last press has not run yet; look again on the next tick.
     Wait,
@@ -333,16 +382,19 @@ pub(crate) enum SmokeStep {
 }
 
 /// How long the launch check waits for a queued press to run before it fails.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const SMOKE_PRESS_LIMIT_MS: u128 = 10_000;
 
 /// `phase` is 0 before the first press, then the number of presses queued. `delivered` counts the
 /// presses that have run, and `waited_ms` is the time since the first press was queued.
 ///
-/// A press is queued from the timer callback so it runs outside the host's borrow, like a real
+/// The separate bar's press is queued from the timer callback so it runs outside the host's borrow, like a real
 /// click. A due timer can fire before that queued work runs (for example from Slint's display-link
 /// frame tick on macOS 14+, which runs timers outside winit's delivery of queued work), so on a slow
 /// machine the next tick can arrive before the press has run (1.0.12's first cloud run). Each step
-/// therefore waits for its press to be delivered, never for a tick.
+/// therefore waits for its press to be delivered, never for a tick. The bar inside the window has no host to
+/// borrow: its check presses inside its own timer callback, so its press has always run by the next tick.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn smoke_round_trip(
     phase: u8,
     delivered: u32,
@@ -363,6 +415,90 @@ pub(crate) fn smoke_round_trip(
         1 => SmokeStep::Press(2),
         _ => SmokeStep::Finish(grid_open == original),
     }
+}
+
+/// What a start showed about its title bar, for the launch check's report ([`launch_report`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg(any(target_os = "macos", test))]
+pub(crate) enum LaunchBar {
+    /// The bar inside the window.
+    Window {
+        /// The main window mounts its `MainToolbar` (its `tb-bar-shown`).
+        mounted: bool,
+        /// What the last pass over Apple's three window buttons did (`mac_titlebar::center`'s log word): "ok" when
+        /// it placed them in Falcon's bar, "refused" when it could not, "not-ours" when they are AppKit's to place;
+        /// `None` when no pass has run.
+        buttons: Option<&'static str>,
+        /// What the main window's view answers to AppKit's `mouseDownCanMoveWindow`: no since MACTOP (8 December
+        /// 2026; the vendored winit's `view.rs`), so that only Falcon's own bar moves or zooms the window. Reported,
+        /// not judged.
+        mouse_down_moves_window: Option<bool>,
+    },
+    /// Apple's title-bar slot: the separate bar (`full`) or a diagnostic probe.
+    Slot {
+        full: bool,
+        /// AppKit shows less of the bar than its height.
+        clipped: Option<bool>,
+        /// The title bar's height as AppKit laid it out ([`titlebar_band`]).
+        titlebar_height: Option<f64>,
+        /// AppKit can also move the window for the bar's mouse-down (duplicated title-bar handling).
+        mouse_down_moves_window: Option<bool>,
+    },
+}
+
+/// Everything the launch report is built from, gathered by the Mac-only code (`native::finish_smoke`).
+#[derive(Clone, Copy, Debug)]
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct LaunchFacts<'a> {
+    pub(crate) build: &'a str,
+    pub(crate) status: &'a str,
+    /// The start reached its bar; false when attaching to the title-bar slot failed.
+    pub(crate) started: bool,
+    pub(crate) welcome: bool,
+    pub(crate) association: bool,
+    pub(crate) photo_width: u32,
+    /// The Grid press took effect and the second press undid it.
+    pub(crate) roundtrip: bool,
+    pub(crate) bar: LaunchBar,
+    pub(crate) log: Option<&'a str>,
+}
+
+/// The launch check's report (`FALCON_MAC_PROBE_SMOKE_OUT` only), read by `scripts/test-mac-chrome-smoke.py`.
+/// `bar` names the bar the start took ("window", "separate" or "probe"), so the script can refuse a build that took
+/// another bar than its bundle's mode asks for. `ready` is the app's own verdict: no welcome or association dialog,
+/// and for the bar inside the window a mounted bar, placed window buttons and the Grid round trip; for the separate
+/// bar the round trip, a bar AppKit does not cut off and no duplicated mouse-down handling; a probe has no toolbar
+/// of Falcon's to press. Each bar's own facts are `null` under the other bar. `scripts/mac-launch-reports.json`
+/// holds this function's reports for every mode; the scripts' test runs them through the script's validation.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn launch_report(f: &LaunchFacts) -> serde_json::Value {
+    let no_dialog = f.started && !f.welcome && !f.association;
+    let (bar, ready) = match f.bar {
+        LaunchBar::Window { mounted, buttons, .. } => ("window", no_dialog && f.roundtrip && mounted && buttons == Some("ok")),
+        LaunchBar::Slot { full, clipped, mouse_down_moves_window, .. } => (
+            if full { "separate" } else { "probe" },
+            no_dialog && (f.roundtrip || !full) && clipped == Some(false) && mouse_down_moves_window == Some(false),
+        ),
+    };
+    let (window_toolbar, window_buttons, window_mouse_down) = match f.bar {
+        LaunchBar::Window { mounted, buttons, mouse_down_moves_window } => (Some(mounted), buttons, mouse_down_moves_window),
+        LaunchBar::Slot { .. } => (None, None, None),
+    };
+    let (toolbar_clipped, titlebar_height, toolbar_mouse_down) = match f.bar {
+        LaunchBar::Slot { clipped, titlebar_height, mouse_down_moves_window, .. } => (clipped, titlebar_height, mouse_down_moves_window),
+        LaunchBar::Window { .. } => (None, None, None),
+    };
+    serde_json::json!({
+        "build": f.build, "ready": ready, "status": f.status,
+        "welcome": f.welcome, "association": f.association, "photo_width": f.photo_width,
+        "bar": bar, "full_toolbar": matches!(f.bar, LaunchBar::Slot { full: true, .. }),
+        "toolbar_roundtrip": f.roundtrip,
+        "window_toolbar": window_toolbar, "window_buttons": window_buttons,
+        "window_mouse_down_can_move_window": window_mouse_down,
+        "toolbar_clipped": toolbar_clipped, "titlebar_height": titlebar_height,
+        "toolbar_mouse_down_can_move_window": toolbar_mouse_down,
+        "log": f.log
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -404,6 +540,7 @@ mod tests {
     }
     // O2 falsifier: route by selection alone; a failed native host would keep
     // suppressing the in-window toolbar's positioning and fullscreen observers.
+    // The last two rows take the mode that still selects the title-bar slot (`candidate`); a normal build never does.
     #[test]
     fn failed_native_toolbar_routes_all_chrome_calls_to_the_fallback() {
         for (selected, failed, use_native) in [
@@ -414,8 +551,8 @@ mod tests {
         ] {
             assert_eq!(native_toolbar_route(selected, failed), use_native);
         }
-        assert!(!native_toolbar_route(native_toolbar_for(true, None), true));
-        assert!(native_toolbar_route(native_toolbar_for(true, None), false));
+        assert!(!native_toolbar_route(native_toolbar_for(true, Some(Mode::Candidate)), true));
+        assert!(native_toolbar_route(native_toolbar_for(true, Some(Mode::Candidate)), false));
     }
     // Falsifier: clear on an attempted application, or clear all surfaces when
     // one succeeds; a temporary missing layer then loses its retry.
@@ -454,19 +591,185 @@ mod tests {
         retry.record(1, Applied);
         assert!(!retry.pending(1));
     }
-    // Falsifier: require diagnostic mode for native_toolbar_for; normal Mac falls back
-    // to the old traffic-light implementation despite a successful candidate test.
+    // Which bar every build takes. Falsifier: give `bar_for` the selection as it stood until 7 December 2026 (no mode
+    // took the separate bar, as `candidate` does) and the first row fails.
     #[test]
-    fn normal_mac_gets_the_full_toolbar_without_a_diagnostic_identity() {
-        assert!(native_toolbar_for(true, None));
-        assert!(full_toolbar_for(true, None));
-        assert!(!native_toolbar_for(false, None));
-        assert!(!full_toolbar_for(false, Some(Mode::Candidate)));
-        assert!(!native_toolbar_for(true, Some(Mode::Control)));
-        assert!(native_toolbar_for(true, Some(Mode::NativeReference)));
-        assert!(!full_toolbar_for(true, Some(Mode::NativeReference)));
+    fn a_normal_build_takes_the_bar_inside_the_window_and_each_mode_its_own() {
+        use BarRoute::{Probe, Separate, Window};
+        for (mode, bar) in [
+            (None, Window),
+            (Some(Mode::Control), Window),
+            (Some(Mode::Candidate), Separate),
+            (Some(Mode::NativeHost), Probe),
+            (Some(Mode::NativeReference), Probe),
+            (Some(Mode::CompatHost), Probe),
+        ] {
+            assert_eq!(bar_for(mode), bar, "{mode:?}");
+            // On a Mac the title-bar slot is taken exactly when the bar is not the window's own, and the separate
+            // bar's host runs exactly for the separate bar; off the Mac neither ever is.
+            assert_eq!(native_toolbar_for(true, mode), bar != Window, "{mode:?}");
+            assert_eq!(full_toolbar_for(true, mode), bar == Separate, "{mode:?}");
+            assert!(!native_toolbar_for(false, mode) && !full_toolbar_for(false, mode), "{mode:?}");
+        }
         assert!(!requires_fixture(None, false));
         assert!(requires_fixture(None, true));
+    }
+
+    /// A start that shows everything its bar's launch check asks for.
+    fn launch_facts(bar: LaunchBar) -> LaunchFacts<'static> {
+        LaunchFacts {
+            build: LAUNCH_BUILD,
+            status: "",
+            started: true,
+            welcome: false,
+            association: false,
+            photo_width: 960,
+            roundtrip: !matches!(bar, LaunchBar::Slot { full: false, .. }), // a probe has no toolbar to press
+            bar,
+            log: None,
+        }
+    }
+    /// Any label: the script compares the report's with the one in the bundle's Info.plist.
+    const LAUNCH_BUILD: &str = "9.9.9";
+    // The main view's answer about the window's mouse-down is reported and not judged: `true` here, so that a
+    // report passing with it shows that.
+    const WINDOW_BAR: LaunchBar = LaunchBar::Window { mounted: true, buttons: Some("ok"), mouse_down_moves_window: Some(true) };
+    const SEPARATE_BAR: LaunchBar =
+        LaunchBar::Slot { full: true, clipped: Some(false), titlebar_height: Some(38.0), mouse_down_moves_window: Some(false) };
+    const PROBE_BAR: LaunchBar =
+        LaunchBar::Slot { full: false, clipped: Some(false), titlebar_height: Some(38.0), mouse_down_moves_window: Some(false) };
+    fn launch_bar_of(mode: Option<Mode>) -> LaunchBar {
+        match bar_for(mode) {
+            BarRoute::Window => WINDOW_BAR,
+            BarRoute::Separate => SEPARATE_BAR,
+            BarRoute::Probe => PROBE_BAR,
+        }
+    }
+
+    // The app's own verdict, bar by bar. Falsifiers: judge the bar inside the window without `mounted` or without
+    // its window buttons (the two rows named so fail); report the slot's three facts under the bar inside the window,
+    // or the window's under the slot (the `null` rows fail).
+    #[test]
+    fn the_launch_report_judges_each_bar_by_its_own_facts() {
+        use serde_json::{json, Value};
+        let ready = |f: LaunchFacts| launch_report(&f)["ready"].clone();
+        let window = launch_report(&launch_facts(WINDOW_BAR));
+        assert_eq!(
+            (&window["bar"], &window["ready"], &window["full_toolbar"], &window["window_toolbar"], &window["window_buttons"]),
+            (&json!("window"), &json!(true), &json!(false), &json!(true), &json!("ok"))
+        );
+        assert_eq!(window["window_mouse_down_can_move_window"], json!(true));
+        for key in ["toolbar_clipped", "titlebar_height", "toolbar_mouse_down_can_move_window"] {
+            assert_eq!(window[key], Value::Null, "{key} is the separate bar's");
+        }
+        let with = |mounted, buttons| LaunchBar::Window { mounted, buttons, mouse_down_moves_window: None };
+        assert_eq!(ready(launch_facts(with(true, Some("ok")))), json!(true), "the mouse-down answer is not judged");
+        assert_eq!(ready(launch_facts(with(false, Some("ok")))), json!(false), "the window did not mount its bar");
+        for buttons in [None, Some("refused"), Some("not-ours")] {
+            assert_eq!(ready(launch_facts(with(true, buttons))), json!(false), "window buttons {buttons:?}");
+        }
+        let separate = launch_report(&launch_facts(SEPARATE_BAR));
+        assert_eq!(
+            (&separate["bar"], &separate["ready"], &separate["full_toolbar"], &separate["titlebar_height"]),
+            (&json!("separate"), &json!(true), &json!(true), &json!(38.0))
+        );
+        assert_eq!((&separate["toolbar_clipped"], &separate["toolbar_mouse_down_can_move_window"]), (&json!(false), &json!(false)));
+        for key in ["window_toolbar", "window_buttons", "window_mouse_down_can_move_window"] {
+            assert_eq!(separate[key], Value::Null, "{key} is the bar inside the window's");
+        }
+        let slot = |clipped, mouse_down_moves_window| LaunchBar::Slot { full: true, clipped, titlebar_height: Some(38.0), mouse_down_moves_window };
+        for (clipped, moves) in [(Some(true), Some(false)), (None, Some(false)), (Some(false), Some(true)), (Some(false), None)] {
+            assert_eq!(ready(launch_facts(slot(clipped, moves))), json!(false), "clipped {clipped:?}, mouse-down {moves:?}");
+        }
+        // What every bar needs: the start reached its bar, no dialog is up, and (but for a probe) the Grid round trip.
+        for bar in [WINDOW_BAR, SEPARATE_BAR] {
+            let ok = launch_facts(bar);
+            for broken in [
+                LaunchFacts { started: false, ..ok },
+                LaunchFacts { welcome: true, ..ok },
+                LaunchFacts { association: true, ..ok },
+                LaunchFacts { roundtrip: false, ..ok },
+            ] {
+                assert_eq!(ready(broken), json!(false), "{broken:?}");
+            }
+        }
+        let probe = launch_report(&launch_facts(PROBE_BAR));
+        assert_eq!((&probe["bar"], &probe["ready"], &probe["toolbar_roundtrip"]), (&json!("probe"), &json!(true), &json!(false)));
+    }
+
+    /// The launch check's cases, each with whether the check must pass: the bundle's mode, the build its Info.plist
+    /// names, and what the start showed. A mode's own start shows the bar `bar_for` gives it.
+    fn launch_cases() -> Vec<(String, Option<Mode>, &'static str, LaunchFacts<'static>, bool)> {
+        let mut cases = Vec::new();
+        let name = |mode: Option<Mode>| mode.map_or("the normal app", Mode::name);
+        for mode in [None, Some(Mode::Control), Some(Mode::Candidate), Some(Mode::NativeHost), Some(Mode::NativeReference), Some(Mode::CompatHost)] {
+            let ok = launch_facts(launch_bar_of(mode));
+            let mut case = |what: &str, build, facts, passes| cases.push((format!("{}: {what}", name(mode)), mode, build, facts, passes));
+            match bar_for(mode) {
+                // A probe shows no toolbar of Falcon's: the launch check has nothing to pass.
+                BarRoute::Probe => case("its probe, attached", LAUNCH_BUILD, ok, false),
+                bar => {
+                    case("its own bar, everything shown", LAUNCH_BUILD, ok, true);
+                    case("the app judged its start not ready", LAUNCH_BUILD, LaunchFacts { started: false, ..ok }, false);
+                    case("a welcome dialog is up", LAUNCH_BUILD, LaunchFacts { welcome: true, ..ok }, false);
+                    case("an association dialog is up", LAUNCH_BUILD, LaunchFacts { association: true, ..ok }, false);
+                    case("no photo is shown", LAUNCH_BUILD, LaunchFacts { photo_width: 0, ..ok }, false);
+                    case("the Grid press did not take effect or was not undone", LAUNCH_BUILD, LaunchFacts { roundtrip: false, ..ok }, false);
+                    case("the bundle names another build", "9.9.9-other", ok, false);
+                    if bar == BarRoute::Window {
+                        let with = |mounted, buttons| LaunchBar::Window { mounted, buttons, mouse_down_moves_window: None };
+                        case("the mouse-down answer could not be read", LAUNCH_BUILD, LaunchFacts { bar: with(true, Some("ok")), ..ok }, true);
+                        case("the window did not mount its bar", LAUNCH_BUILD, LaunchFacts { bar: with(false, Some("ok")), ..ok }, false);
+                        case("no pass placed the window buttons", LAUNCH_BUILD, LaunchFacts { bar: with(true, None), ..ok }, false);
+                        case("the window buttons' pass refused", LAUNCH_BUILD, LaunchFacts { bar: with(true, Some("refused")), ..ok }, false);
+                        case("the window buttons were AppKit's to place", LAUNCH_BUILD, LaunchFacts { bar: with(true, Some("not-ours")), ..ok }, false);
+                        case("the start took the separate bar", LAUNCH_BUILD, launch_facts(SEPARATE_BAR), false);
+                    } else {
+                        let slot = |clipped, titlebar_height, mouse_down_moves_window| LaunchBar::Slot { full: true, clipped, titlebar_height, mouse_down_moves_window };
+                        case("AppKit cut the bar off", LAUNCH_BUILD, LaunchFacts { bar: slot(Some(true), Some(38.0), Some(false)), ..ok }, false);
+                        case("the bar's clipping could not be read", LAUNCH_BUILD, LaunchFacts { bar: slot(None, Some(38.0), Some(false)), ..ok }, false);
+                        case("AppKit also handles the bar's mouse-down", LAUNCH_BUILD, LaunchFacts { bar: slot(Some(false), Some(38.0), Some(true)), ..ok }, false);
+                        case("the bar's mouse-down answer could not be read", LAUNCH_BUILD, LaunchFacts { bar: slot(Some(false), Some(38.0), None), ..ok }, false);
+                        case("the title bar's height could not be read", LAUNCH_BUILD, LaunchFacts { bar: slot(Some(false), None, Some(false)), ..ok }, false);
+                        case("the title bar's height read as zero", LAUNCH_BUILD, LaunchFacts { bar: slot(Some(false), Some(0.0), Some(false)), ..ok }, false);
+                        // Attaching failed: the bar inside the window stands in, and the report says the start did not reach its bar.
+                        case("attaching failed, the bar inside the window in use", LAUNCH_BUILD, LaunchFacts { started: false, roundtrip: false, ..launch_facts(WINDOW_BAR) }, false);
+                        case("the start took the bar inside the window", LAUNCH_BUILD, launch_facts(WINDOW_BAR), false);
+                    }
+                }
+            }
+        }
+        cases
+    }
+
+    // THE APP'S SIDE AND THE SCRIPT'S SIDE MEET HERE. `scripts/mac-launch-reports.json` holds the reports this code
+    // builds for every mode, each with whether the launch check must pass; `scripts/test-mac-experiment-bundle.py`
+    // runs each through `scripts/test-mac-chrome-smoke.py`'s own `validate_report`. This row fails when the file is
+    // not what the code builds now; after a deliberate change write it again with FALCON_WRITE_MAC_LAUNCH_REPORTS=1
+    // on this row, then run the scripts' test. Falsifier: rename a key in `launch_report`, or give a mode another bar.
+    #[test]
+    fn the_launch_reports_file_holds_what_the_report_builder_gives_for_every_mode() {
+        let cases: Vec<serde_json::Value> = launch_cases()
+            .into_iter()
+            .map(|(name, mode, expected_build, facts, passes)| {
+                serde_json::json!({
+                    "name": name, "mode": mode.map(Mode::name), "expected_build": expected_build,
+                    "passes": passes, "report": launch_report(&facts),
+                })
+            })
+            .collect();
+        let built = serde_json::json!({
+            "about": "Written by falcon-native's test the_launch_reports_file_holds_what_the_report_builder_gives_for_every_mode (FALCON_WRITE_MAC_LAUNCH_REPORTS=1); never edited by hand. Read by scripts/test-mac-experiment-bundle.py.",
+            "cases": cases,
+        });
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/mac-launch-reports.json");
+        if std::env::var_os("FALCON_WRITE_MAC_LAUNCH_REPORTS").is_some() {
+            let text = serde_json::to_string_pretty(&built).expect("the reports as text") + "\n";
+            std::fs::write(&path, text).expect("writing scripts/mac-launch-reports.json");
+        }
+        let text = std::fs::read_to_string(&path).expect("scripts/mac-launch-reports.json");
+        let on_disk: serde_json::Value = serde_json::from_str(&text).expect("scripts/mac-launch-reports.json is JSON");
+        assert_eq!(on_disk, built, "scripts/mac-launch-reports.json is not what `launch_report` builds now");
     }
     #[test]
     fn diagnostic_profiles_cannot_share_shipping_state_or_each_others_state() {

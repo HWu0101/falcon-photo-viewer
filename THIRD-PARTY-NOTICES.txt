@@ -843,7 +843,7 @@ Apache License
 
 ==============================================================================
 Apache License 2.0
-Used by: ab_glyph 0.2.32, ab_glyph_rasterizer 0.1.10, falcon-color 0.0.0, falcon-decode 0.0.0, falcon-gpu 0.0.0, falcon-hwdec 0.0.0, falcon-native 1.1.2, falcon-nvjpeg 0.1.0, falcon-ui 0.0.0, gl_generator 0.14.0, khronos_api 3.1.0, linked_hash_set 0.1.6, owned_ttf_parser 0.25.1, spirv 0.4.0+sdk-1.4.341.0
+Used by: ab_glyph 0.2.32, ab_glyph_rasterizer 0.1.10, falcon-color 0.0.0, falcon-decode 0.0.0, falcon-gpu 0.0.0, falcon-hwdec 0.0.0, falcon-native 2.0.0, falcon-nvjpeg 0.1.0, falcon-ui 0.0.0, gl_generator 0.14.0, khronos_api 3.1.0, linked_hash_set 0.1.6, owned_ttf_parser 0.25.1, spirv 0.4.0+sdk-1.4.341.0
 
 Apache License
 Version 2.0, January 2004
@@ -14850,7 +14850,7 @@ Apache License
 ==============================================================================
 docs/third-party/winit-hosted-view.txt
 
-Falcon's Mac app includes a modified copy of winit 0.30.13.
+Falcon includes a modified copy of winit 0.30.13.
 Upstream: https://github.com/rust-windowing/winit
 Published source revision: e9809ef54b18499bb4f2cac945719ecc2a61061b
 License: Apache License 2.0 (bundled as winit LICENSE.txt).
@@ -14873,12 +14873,26 @@ Falcon modifications, 2026-09-25:
 Additional Falcon modification, 2026-10-05:
 - Hosted views refuse AppKit's mouseDownCanMoveWindow propagation. The toolbar
   owns its buttons, background drag and double-click, so AppKit cannot also
-  move or zoom the main window for the same mouse event. Unhosted views retain
-  the superclass behavior.
+  move or zoom the main window for the same mouse event.
+
+Additional Falcon modifications, 2026-12-08:
+- Unhosted views refuse it too: the main window draws its own title bar inside
+  its content and handles its buttons, drag and double-click itself.
+- A window created with a transparent title bar has no title-bar separator line.
 
 Normal and diagnostic Mac builds share the tested toolbar. Only its hidden
-window opts in. Windows and other non-Mac backend source files are unchanged.
-The full source and the recorded upstream file hashes are in the Falcon repository.
+window opts in. A separate Windows-only observer records original wheel amounts,
+axis, receive time, window ID, whole-notch classification and forwarded phase while
+Diagnostic logging is On. Its disabled path only tests a flag; it changes no event
+phase or amount itself. A Windows test instrument, FALCON_SCROLL, is selected once
+at startup and named in a boot line: unset or glide keeps Moved; touchpad uses
+Cancelled for raw amounts not divisible by 120; direct uses Cancelled for every
+message. Unknown values keep the glide. Both axes keep their amounts and sign
+rules, and Falcon's own wheel callbacks keep their deltas and motion. The observer
+records the actual selected phase. The Mac backend is unchanged by these Windows
+paths; this instrument does not change the default or provide an 80 ms ease in every list.
+The full source, FALCON-CHANGES.md and the recorded upstream file hashes are in the
+Falcon repository.
 
 
 
@@ -14925,6 +14939,121 @@ The following is the upstream repository licence, reproduced without changes:
 
 
 ==============================================================================
+falcon/vendor/winit/FALCON-CHANGES.md
+
+# Falcon's winit changes
+
+This is winit 0.30.13, published source revision
+`e9809ef54b18499bb4f2cac945719ecc2a61061b`, under its Apache 2.0 licence.
+The original licence remains in `LICENSE`.
+
+## The Mac toolbar's drawing surface
+
+The `falcon-macos-hosted-view` feature and the explicit per-window
+`with_falcon_hosted_view(true)` opt-in let Falcon move its toolbar's drawing surface
+into the main window's title bar. The window delegate keeps that surface alive,
+reads its size and coordinate system from its current host, preserves the original
+event addresses, and avoids making a hosted view its hidden window's first responder.
+Every view refuses AppKit's window-drag propagation (`mouseDownCanMoveWindow` is
+false, hosted or not): Falcon draws its own title bar and handles its buttons, drag
+and double-click itself, so AppKit never also moves, zooms or minimises the window
+for the same mouse event. A window created with a transparent title bar (Falcon's
+main window) has no title-bar separator line (`titlebarSeparatorStyle` none).
+
+Changed files: `Cargo.toml`, `src/platform/macos.rs`,
+`src/platform_impl/macos/view.rs`, `src/platform_impl/macos/window_delegate.rs`.
+Details and native verification: `docs/platforms/macos/winit-hosting.md` in Falcon.
+
+## Diagnostic Windows wheel observation
+
+`src/falcon_scroll.rs`, exported through `src/lib.rs`, provides an application-installed
+observer. `src/platform_impl/windows/event_loop.rs` calls it once for each
+`WM_MOUSEWHEEL` and `WM_MOUSEHWHEEL` message, before forwarding the wheel event. It
+preserves the receiving window ID, monotonic receive time, original signed raw
+amount, axis, whole-notch classification and exact phase passed on. Horizontal raw
+amounts are observed before winit's existing sign inversion.
+
+Falcon enables the observer only while Diagnostic logging is On. The disabled
+source path is a relaxed flag check, without a clock read, allocation or TLS lookup.
+The enabled source path allocates nothing per message. The observer measures input;
+it changes no event amount or phase itself. It records the selected phase described below. The Mac backend never
+calls it. Falcon uses fixed-memory episode arithmetic and writes the completed
+episode into `glass-perf.log`.
+
+`scripts/winit-upstream-sha256.json` in Falcon records the 217 original package
+files. `scripts/test-winit-hosted-patch.py` allows exactly the declared modified
+and added paths and requires every other original file to retain its upstream bytes.
+
+## Windows scroll test instrument
+
+Falcon initializes `FALCON_SCROLL` once at startup through `src/falcon_scroll.rs`
+and logs the returned `boot:` line. Unset or `glide` keeps `TouchPhase::Moved`.
+In `touchpad`, the first raw amount that is not a multiple of 120 and every subsequent message
+map to `TouchPhase::Cancelled` until 300 ms pass without input, the scroll trace's gap between episodes.
+Whole-notch scrolls keep `Moved`. A first fractional notch interrupts any glide already running.
+`direct` maps every message to `Cancelled`. Any other value keeps `Moved` and the boot line says
+it is unknown. Only `touchpad` reads a clock and keeps the last immediate message's time on the
+event thread. The default only reads the cached mode and returns `Moved`.
+
+Both `WM_MOUSEWHEEL` and `WM_MOUSEHWHEEL` select the phase before the diagnostic
+observer and forward that same phase. Original deltas, normalization, horizontal
+sign inversion, modifiers and event dispatch are unchanged. Slint 1.17 applies
+`Cancelled` wheel input to its Flickable lists at once instead of starting its
+180 ms glide. Falcon's own wheel callbacks still get the same deltas and keep
+their motion. This is a test instrument, not a new default or a saved setting;
+it does not provide an 80 ms mouse-wheel ease in every list. The module is exported
+only on Windows, and no Mac backend source or behavior changes.
+
+The module's mapping, exact boot words and startup-only selection have Rust rows;
+each is checked against a compiling deliberately broken variant. The rows do not
+prove the feel of a variant or results on other hardware.
+
+## Windows message order and scroll diagnostics
+
+Windows gives repaint messages priority over the thread timer that delivers Precision Touchpad
+coasting. Continuous repaints can delay the next scroll. In `src/falcon_pump.rs`, the normal
+Windows loop checks for a waiting `WM_TIMER` first. If none waits, or on the turn after a timer,
+the loop asks Windows for any message. Normal repaint requests go straight to `RedrawWindow`.
+
+Falcon reads `FALCON_PUMP` once before its first window. Unset and `timers` select the normal
+order. An unknown value does the same and the boot line lists the choices. In `off`, every
+retrieval is unfiltered and repaint requests are immediate. In `yield`, every retrieval is
+unfiltered and repaint requests wait until winit finds the queue empty. In `both`, the loop uses
+timer priority and waits for an empty queue to release repaints. A pending deferred request keeps
+winit from sleeping. Cross-thread deferred requests use winit's owning-thread executor, and
+destroying the window removes its pending request.
+
+The diagnostic retrieval seam uses one relaxed combined flag read per turn. Its bounded scroll
+record includes source and extra-info, retrieved versus sent wheel delivery, queue age on Windows'
+tick clock, monotonic episode times, retrieval gaps, timer/input/paint/post queue observations,
+dispatched paints and a census by identifier/window class, including the 400 ms before long-gap
+wheels. It reads no window title or device path. The HID boot census only counts usage 0x0D/0x05.
+The source bridge adds these samples to `RawWheel`; Falcon attaches the completed pump record to
+its existing scroll line. Logging Off resets the diagnostic record without changing a variant.
+
+The module's rows use native internal paints on an unseen private desktop. They check the
+waiting timer under continuous repaint, Windows' order in `off`, the unfiltered turn after
+a timer, and the timer, wheel and paint sequence in `timers` and `both`. The diagnostic rows
+check queue age, source, census, timer queue status and nested identical wheel messages.
+
+Changed source: `src/falcon_pump.rs`, `src/falcon_scroll.rs`, `src/lib.rs`,
+`src/platform_impl/windows/event_loop.rs`, `src/platform_impl/windows/window.rs` and `Cargo.toml`
+(the private-desktop Windows API feature).
+
+Falcon patch: `falcon_paint.rs` exposes a diagnostic-only, window-scoped WM_PAINT delivery identity
+and whether winit has an app redraw pending before its native flag clears. Nested deliveries restore
+the outer identity. The Windows WM_PAINT branch creates this scope before forwarding RedrawRequested.
+When diagnostics are off the scope returns at one relaxed flag test and does not read window state.
+This does not request, delay or suppress a paint. Slint uses the evidence to distinguish an unsolicited
+Windows paint from an unexplained or coalesced application frame.
+
+`Cargo.toml` also sets `[lints.rust] warnings = "allow"`: Cargo does not cap a path dependency's
+lints, and this copy's own warnings are not Falcon's to fix (Falcon's lint table covers only its
+workspace members). It changes no code. Keep it on a newer version.
+
+
+
+==============================================================================
 falcon/vendor/zune-jpeg/FALCON-CHANGES.md
 
 # Falcon's zune-jpeg changes
@@ -14956,6 +15085,113 @@ developer's local profile path. This edit changes a comment only.
 The complete original file inventory is in `scripts/zune-jpeg-upstream-sha256.json` at the
 repository root. The accompanying patch check rejects undeclared changes or missing files.
 
+`Cargo.toml` also sets `[lints.rust] warnings = "allow"`: Cargo does not cap a path dependency's
+lints, and this copy's own warnings are not Falcon's to fix (Falcon's lint table covers only its
+workspace members). It changes no code. Keep it on a newer version.
+
+
+
+==============================================================================
+falcon/vendor/jpeg-decoder/FALCON-CHANGES.md
+
+# Falcon changes to jpeg-decoder 0.3.2
+
+Falcon vendors the 17 Rust source files from the published upstream crate, its README and
+both original licence notices. The local Cargo manifest retains the upstream package
+information, runtime dependency and features. Its upstream-only test and benchmark targets
+and development dependencies are omitted. The manifest declares the upstream `asmjs` target
+name to Cargo's configuration checker so its portable worker branches remain intact.
+Upstream source and history are available at
+[image-rs/jpeg-decoder](https://github.com/image-rs/jpeg-decoder).
+
+* `src/allocation.rs` reserves before growing picture and marker buffers. Size overflow and
+  reservation failure return an I/O out-of-memory error, which Falcon's JPEG selectors already
+  recognise. The optional `allocation-test-probe` feature exercises these reservations and
+  both worker choices from the consuming crate's tests.
+* `src/parser.rs`, `src/huffman.rs` and `src/decoder.rs` use fallible storage for marker payloads,
+  Huffman data, retained ICC markers and profile assembly. Comments are skipped on the reader.
+  `try_icc_profile` distinguishes a failed reservation from a missing or invalid profile.
+* `src/decoder.rs` and its thumbnail and lossless modules reserve ordinary and compact
+  coefficients, MCU rows, lossless differences, component planes and packed samples before use.
+  The immediate and Rayon workers reserve each IDCT plane, including the secondary scale.
+  Unfinished progressive scans hand off at most eight rows per batch. Without Rayon the
+  component worker receives a preallocated plane and queues at most one waiting message.
+* `src/upsampler.rs` and the workers reuse fallibly allocated row buffers for colour conversion,
+  one set for the serial pass or one per parallel fold. In `src/worker/rayon.rs` the inverse DCT
+  writes directly into each component plane using its row stride, as in the immediate worker.
+  For the parallel pass, `src/allocation.rs` requests zeroed packed output from the global
+  allocator so the calling thread need not clear the whole image first. It checks the layout
+  and returns the same memory error on a null allocation. The serial pass and the
+  `platform_independent` build keep the checked vector reservation and fill.
+
+The Library can ask for a 256 px thumbnail and a larger version of the same embedded camera
+JPEG during one visit. The two outputs can need different inverse DCT sizes. Both use the
+same Huffman-decoded coefficients.
+
+For sequential JPEGs, a synchronous IDCT worker returns the completed component row to
+the scan reader. The reader clears and reuses that buffer for the next MCU row. A worker
+that sends a row to another thread keeps it, so the reader allocates a replacement there.
+This avoids repeated medium-sized heap allocations and frees during preview decoding
+when the photo view holds thousands of thumbnails. The coefficient values, DCT scaling,
+secondary output and progressive scan storage follow their existing paths.
+
+* `src/decoder.rs` adds the opt-in `Decoder::decode_with_secondary` operation. The selected
+  primary scale and a requested smaller scale each use upstream's component sizing, IDCT,
+  upsampling and colour conversion. A scan's component index maps its rows back to the correct
+  output plane. The additional output accepts sequential 8-bit DCT only.
+* `src/worker/immediate.rs` can process a borrowed coefficient row. This lets the smaller
+  IDCT run before ownership of the row passes to the ordinary worker for the larger IDCT.
+* `src/worker/mod.rs` exposes that immediate worker within the crate.
+* `src/decoder.rs`, `src/parser.rs` and `src/huffman.rs` support an opt-in 10-bit AC
+  coefficient lookup for finished-file previews. It combines the Huffman code and the
+  coefficient bits in one step when both fit. Each AC table uses a bounded 4 KiB heap
+  allocation. Code ranges are checked before filling them. The ordinary 8-bit tables and
+  long-code fallback remain available for every default decoder.
+* `src/huffman.rs` marks `HuffmanDecoder::decode_fast_ac` `#[inline(always)]`. Inside Falcon's
+  preview path the compiler otherwise leaves this AC lookup as a separate call, made once per AC
+  symbol. The tables, the arithmetic, the marker checks and the output are unchanged.
+* `src/decoder/thumbnail.rs`, `src/decoder.rs` and `src/huffman.rs` add compact
+  progressive decoding for a main-image thumbnail after preview selection. It is opt-in
+  through `try_decode_progressive_thumbnail` after scaling, and requires the actual
+  1x1 IDCT on every component. Its storage lives inside that request. The ordinary
+  parser and bit reader validate all scans. DC values and AC significance masks replace
+  the full coefficient planes. Compact initial scans use the same Huffman reader
+  and record which AC positions are significant. Ordinary decoding keeps its
+  original initial-block loop and decoder layout. Refinements on the compact
+  path consume the correction bits for the significant positions. Unusual
+  scan scripts can make Falcon rewind the same source and use ordinary coefficients.
+  A memory refusal ends the request before this retry. Colour conversion, upsampling and IDCT use the same
+  worker as an independent standard decode.
+
+The Falcon reader limits combined work to suitable bounded JPEG ranges and a total of
+three mebipixels across both scaled outputs. Single-size embedded previews use the single-output decoder.
+The Falcon regression `paired_preview_matches_both_independent_sizes_and_keeps_early_soft`
+compares both displayed sizes with independent reads and counts the compressed bytes read.
+
+For a progressive JPEG, `src/decoder.rs` offers a temporary eighth-size picture after the
+initial DC scans cover every component. Both regular and compact reads use the same
+one-sample inverse transform in `src/idct.rs` and normal colour conversion. The callback
+can decline before allocating the component planes. It leaves the scan reader and
+coefficients in place for the requested picture.
+
+Falcon can stop decoding a JPEG when its result is no longer needed.
+
+* `src/decoder.rs` adds the opt-in `Decoder::set_stop_flag`. The decoder checks the flag before each
+  marker, while skipping stray or fill bytes, at each MCU row of a scan, between groups of eight
+  rows during the final IDCT for unfinished progressive components, and per row when compacting
+  single-component output. A set flag ends decoding with `Error::Io` of kind `Other`.
+* `src/decoder/lossless.rs` checks the flag per scan, prediction and interleave row and between
+  bands of 16,384 samples while converting output. The interleave runs by rows and the 8/16-bit
+  conversion by bands, with the same output.
+* `src/worker/mod.rs` and `src/worker/rayon.rs` pass the flag through to the output routines and
+  check it per output row.
+
+Without a flag, the decoder runs to completion or a decode error.
+
+`Cargo.toml` also sets `[lints.rust] warnings = "allow"`: Cargo does not cap a path dependency's
+lints, and this copy's own warnings are not Falcon's to fix (Falcon's lint table covers only its
+workspace members). It changes no code. Keep it on a newer version.
+
 
 
 ==============================================================================
@@ -14966,19 +15202,38 @@ falcon/vendor/femtovg/FALCON-CHANGES.md
 Source: the published femtovg 0.25.1 crate, licensed under MIT OR Apache-2.0.
 The original licence files and source notices are retained.
 
-2026-10-04: keep cached wgpu scene pipelines across clear/target-only flushes.
-Slint's rendering notifier performs a preparatory flush before drawing the scene.
-The original per-flush cache eviction removes the scene pipelines at that point,
-causing them to compile again on every frame. The patch executes/submits the clear
-normally, and prunes/resets access bits only after actual scene drawing. It does
-not retain photo textures, change shaders or alter rendering order.
+Each entry says what the change is, why it is there, and what to put back on a newer FemtoVG. Every
+changed place in the source carries a comment that starts `Falcon patch`.
 
-Upstream report and maintainer confirmation:
-https://github.com/slint-ui/slint/issues/12030
+2026-10-04, rewritten 2026-11-18 (the laptop's small fixes): the wgpu renderer never prunes its pipeline cache
+(`src/renderer/wgpu.rs`).
+Upstream's `render` ends every flush by dropping each cached render pipeline that flush did not use
+(`retain` on an `accessed` flag). Slint's rendering notifier makes a clear-only flush before the scene, so
+the scene's pipelines were compiled again every frame (https://github.com/slint-ui/slint/issues/12030;
+Falcon's first patch, 4 October, skipped clear-only flushes, and from 12 November mid-frame flushes too). Even
+then a frame's last flush dropped every pipeline that frame had not drawn with, so a hover, a menu or a panel
+that came back compiled its pipelines again inside a frame: on a slow driver a hitch each time (the owner's
+laptop, an Intel integrated GPU on Vulkan). Now a pipeline, once compiled, lives as long as the renderer: no
+`retain`, no `accessed` flag, no `clear_only` test. The cache is bounded: its key (`PipelineState`) is the
+shader type, whether a glyph texture is bound, whether the target is a texture, the colour target (its format
+and the blend of the composite operation), the topology, the cull mode and the stencil state, and each kind of
+draw fixes most of them, so an app reaches a few dozen keys at most. A hidden
+`WGPURenderer::pipelines_compiled()` counts the pipelines compiled in the process, for Falcon's rows
+(`native/platform-tests/backdrop.rs`). It does not retain photo textures, change shaders or alter rendering
+order; what is drawn is unchanged (Falcon's 106 reference frames byte for byte).
+To re-apply: remove the `retain` at the end of `render` and the `accessed` field of `CachedPipeline` (and its
+two uses in `update_renderpass`), and add the counter (the static `PIPELINES_COMPILED`, its `fetch_add` where a
+pipeline is materialized, and `pipelines_compiled`). On a newer FemtoVG, check whether its cache is still pruned
+per flush before dropping this.
 
-The production pruning helper has a CPU regression included in Falcon's native
-test binary. This avoids upstream unit tests that require an example font absent
-from the published crate. Metal execution remains a separate platform check.
+2026-11-12 (Falcon's glass trial, stage 5a): `Canvas::flush_partial_to_output`, a flush in the middle of a
+frame that renders exactly as `flush_to_output` does but leaves the per-frame caches alone (gradient textures
+are not released, the ephemeral glyph atlas is kept; they age on the frame's last flush; since 18 November the
+wgpu renderer's vertex buffer also goes on from where the partial flush stopped, `PARTIAL_FLUSH`), and
+`Canvas::pending_bounds`, where the commands recorded since the last flush can draw. Both serve the patched
+Slint renderer's backdrop hook (`vendor/i-slint-renderer-femtovg/FALCON-CHANGES.md`). Neither is called when
+the hook is unused. (A partial flush once also kept the pipeline cache from ageing; the cache is never pruned
+now, see the 2026-10-04 entry.)
 
 2026-11-14: stop creating GPU binding objects for every draw call (wgpu renderer,
 `src/renderer/wgpu.rs` and the new `src/renderer/wgpu/binding_cache.rs`).
@@ -14989,20 +15244,1033 @@ a frame for a 500-tile grid, most of the interface thread's frame time. Now:
 - each image keeps its default texture view, made when it is allocated or imported;
 - a flush's fragment uniforms go into one shared buffer, bound with a dynamic
   offset (stride: the record rounded up to `min_uniform_buffer_offset_alignment`),
-  filled through a per-flush staging buffer copied at the start of the same
-  command buffer, so a command buffer submitted after a later flush still reads
-  its own records (`queue.write_buffer` would not);
+  each flush into its own range of it (since 18 November, see the fewer-passes
+  entry; until then through a per-flush staging buffer copied to its start), so
+  a command buffer submitted after a later flush still reads its own records;
 - bind groups are kept per (image, glyph image) pair until either image goes:
   at once when it is deleted, at the next deletion or flush when it is replaced
   by `realloc`; a grown uniform buffer starts a new set;
 - viewport bind groups and stencil views are kept too.
-Shaders, blending, render order, the image flags' effect and the 2026-10-04
-pipeline-cache patch are unchanged. Output was identical byte for byte to the
+Shaders, blending, render order, the image flags' effect and the pipeline
+cache are unchanged. Output was identical byte for byte to the
 original renderer in Falcon's drawing tests (a scene through every command type on
 Vulkan and DirectX 12, and the grid test program's snapshots). Upstream FemtoVG made
 the same kind of change in 0.27.0; Slint 1.17 pins 0.25.x. The bookkeeping logic has
 CPU tests in Falcon's native test binary. Metal execution remains a separate
 platform check.
+
+2026-11-16 (Falcon's rendering round, A10 R1): the shapes' anti-alias fringe apart from `dpi`
+(`src/lib.rs`, `src/renderer/params.rs`).
+`set_size(w, h, dpi)` sets the anti-alias fringe of filled and stroked paths to `1 / dpi` and
+the curve tolerance to `0.25 / dpi`, which is one screen pixel only for a canvas scaled by
+`dpi`. Slint draws in screen pixels on an unscaled canvas and passes the scale factor rounded
+up (2 at 125 to 200 %), so without this every shape's edge ramps over half a pixel: hard steps
+on curves, round ends that look square. `Canvas::set_path_antialias(fringe_width, tess_tol)` sets
+the two for paths until the next `set_size`; the scissor's soft edge keeps `1 / dpi` (a new
+`scissor_fringe` field, applied by `Params::with_scissor_fringe` to the fill and stroke
+parameters), and text and `dpi` are untouched. Without a call nothing changes. Re-apply:
+the field, the setter, the four `.with_scissor_fringe(...)` calls in `fill_path_internal`
+and `stroke_path_internal`, and the helper in `params.rs`.
+
+2026-11-16 (Falcon's rendering round, A10 R2): rounded rectangles by their exact coverage
+(`src/lib.rs`, `src/renderer.rs`, `src/renderer/params.rs`, `src/renderer/wgpu.rs`,
+`src/renderer/wgpu/shader.wgsl`).
+New Why: the path route insets a bordered rectangle's outline by half the border and ramps its edge
+by the fringe, so a rounded rectangle's edge pixels are 0.05 to 0.11 from their exact coverage
+and a bordered switch is drawn narrower than asked (the measurements are in the Slint renderer's
+entry for R2, `vendor/i-slint-renderer-femtovg/FALCON-CHANGES.md`).
+`Canvas::fill_rounded_rect_exact(x, y, w, h, radii, border_width, fill, border) -> bool`:
+one quad (the rectangle grown by a pixel) drawn with a new shader type `RoundRect` (10). Per
+pixel the shader takes the rounded rectangle's distance (four radii; a radius under half a
+pixel is a square corner, the product of its two edges' coverages) and the edge's normal, and
+computes the exact share of a one-pixel square on the inner side of the edge's tangent line
+(linear in the middle, quadratic near the ends): exact for straight edges at any angle, within
+a few thousandths on arcs. The border is CSS's (inside the edge, inner radii less its width):
+fill * inner + (border over fill) * (outer - inner), so an opaque border of the fill's colour
+leaves no seam. The radii ride in the fragment record's last vec4 (offset 208), which upstream
+allocates and leaves unused (14 vec4s), so the record's size and every other field are unchanged.
+Returns false (draws nothing) when the transform is not a translation with a uniform positive
+scale. The OpenGL renderer has no such shader type (Falcon draws with wgpu only).
+Re-apply: `ShaderType::RoundRect` (10) in `renderer.rs`; `Params::rrect_radii` in `params.rs`;
+the method in `lib.rs` (it ends with the same `.with_scissor_fringe(...)` call as R1's four);
+`set_rrect_radii` and its call in `wgpu.rs`; in `shader.wgsl` the radii field, the constant
+`SHADER_TYPE_RoundRect` and its `case`.
+
+2026-11-17 (Falcon's rendering round, A10 R3): the glyphs' rasteriser handed to the caller (`src/lib.rs`).
+`pub use swash::zeno` (with the `swash` feature): the area-coverage rasteriser the glyph pictures are
+made with, so that Falcon's Slint renderer can draw small paths the way letters are drawn (its
+`exact_paths.rs`) without a second copy of the crate. Nothing in femtovg's own drawing changes.
+To re-apply: the one `pub use` line after `pub use text::TextContext;`.
+
+2026-11-17 (Falcon's rendering round, A10 step 8, B): the blur filter's whole bell (`src/renderer/wgpu.rs`,
+`src/renderer/wgpu/shader.wgsl`).
+Upstream's `GaussianBlur` filter cuts the bell at 1.5 sigma with at most 11 taps a side and counts the taps from a
+sigma capped at 8 (a GLES 2 limit that wgpu does not have), so a blur ends abruptly at about 1.2 sigma and its two
+passes give squarish corners. `gaussian_blur_filter` now hands the shader the whole sigma, and
+`renderFilteredImage` takes its taps out to 3 sigma (ceil(3 sigma) + 1), at most 96 a side. Its one user is
+Falcon's Slint renderer's box shadow (`draw_box_shadow`, see `vendor/i-slint-renderer-femtovg/FALCON-CHANGES.md`):
+a 12 px shadow now reads 1 to 2 levels of 255 from the Gaussian its blur asks for at 100 to 200 % (upstream 16 to
+43). The cost was not measurable (a shadow's texture is blurred once and kept). The OpenGL renderer is not
+changed. The owner's pick, 17 November 2026.
+To re-apply: in `gaussian_blur_filter`, `blur_params.image_blur_filter_sigma = sigma;` for upstream's
+`sigma.min(8.)`; in `shader.wgsl`'s `renderFilteredImage`, `sampleCount` = `ceil(3.0 * sigma) + 1.0` and
+`sampleLimit` = 96 for upstream's `ceil(1.5 * sigma)` and the loop's bound 12.
+
+2026-11-18 (the lost-device fix, from the crash on the owner's laptop): no buffer of the wgpu renderer is mapped
+(`src/renderer/wgpu.rs`).
+On the laptop the driver answered "out of memory" to one request; wgpu then marks the whole device lost, and the
+frame being drawn reached `render`, which made its vertex buffer with `create_buffer_init`. That buffer is mapped
+at creation; on a lost device it is invalid, and wgpu's `get_mapped_range` PANICS on it (it does not report the
+error to the uncaptured-error handler), so the app ended before it could show its restart prompt. The fragment
+uniforms' per-flush staging buffer (`mapped_at_creation: true`) and the viewport uniform (`create_buffer_init`)
+had the same flaw. Now:
+- the vertices go to ONE kept buffer (`VertexBuffer`), made unmapped and written with `queue.write_buffer`. Each
+  flush of a frame writes its own range, one after the other (a frame has several flushes since the backdrop
+  cut, and a flush's command buffer may be submitted after a later flush has written: a write lands at the next
+  submit); the frame's last flush sends the next frame back to the start. A flush that does not fit makes a
+  buffer twice as large (at least 256 KiB, at least the flush) and starts at its start; the old buffer lives on
+  inside wgpu while a command buffer encoded with it does. A refusal drops the buffer and resets its write offset;
+- the fragment uniforms are written with `queue.write_buffer` (since the fewer-passes change, straight into the flush's
+  own range of the kept uniform buffer: no staging buffer and no copy);
+- the viewport uniform is made unmapped and written with `queue.write_buffer`.
+Falcon patch: when creation on a lost device refuses a buffer, the renderer skips that flush and signals a frame retry. The device-lost callback reports the loss to Falcon.
+What is drawn is unchanged: the same vertices and uniforms reach the same draws (Falcon's 106 reference frames
+byte for byte; rows in `native/platform-tests/backdrop.rs`: a flush after `device.destroy()`, two flushes of one
+frame encoded before either is submitted, a frame that grows the buffer).
+To re-apply: the `VertexBuffer` struct and its `write` / `end_frame`, the `vertices` field, the frame-end cursor resets
+in `render`, the uniforms' `write_buffer` (see the fewer-passes entry), the
+`queue` field and parameter of `RenderPassBuilder` (and of `viewport_bind_group` / `create_viewport_bind_group`),
+and the vertex range in `begin_pass` (upstream's `recreate_render_pass`). On a newer femtovg, look for any buffer
+its wgpu renderer still maps (`create_buffer_init`, `mapped_at_creation: true`) before dropping this.
+
+2026-11-18 (the glass log's every part, from the laptop's frames whose parts added up to a third of their time): an
+optional source of GPU timestamp writes for the wgpu renderer's render passes (`src/renderer/wgpu.rs`,
+`src/renderer.rs`).
+Falcon's glass log times every part of a frame on the GPU; this renderer's own drawing (the photo, text, rectangles,
+layers) had no timestamp. Each WGPU canvas exposes its own source slot (`pass_timestamp_target`, `PassTimestampTarget::set`).
+The window being measured owns the slot, so its pre-frame clear and later passes reach the same source, even when
+another window renders on this thread between frames. The main window’s query set belongs to its own device.
+`encode_commands` borrows the slot once per non-empty flush and calls `flush` when a source is installed. The pass
+builder borrows that source for the flush. At each actual pass, one option check selects its stamps and statistics.
+With Diagnostic logging off there is no lookup by window, device or thread per pass. No draw, pass or submit is added.
+To re-apply: the trait, the renderer’s slot and canvas accessor, the source borrow in `encode_commands` and
+`RenderPassBuilder`, its `pass` call and `timestamp_writes` in `begin_pass`, and the exports in `src/renderer.rs`.
+
+2026-11-18 (fewer render passes, the second laptop build): hidden counters of what the wgpu renderer makes
+(`src/renderer/wgpu.rs`, `src/renderer.rs`).
+`WGPURenderer::render_counts()` returns a `RenderCounts`: the flushes with commands, the render passes begun, the
+device buffers made while drawing (a kept vertex or uniform buffer grown, a viewport uniform for a new target size;
+until the fewer-passes change also a uniform staging buffer per flush),
+the buffer copies recorded (always 0 now: the renderer records no copy since the fewer-passes change, so there is no
+counter behind it; the field stays for the rows that pin no copy), and the views of a render output's texture made
+(`WGPURenderOutput::from(&wgpu::Texture)`).
+Each of the others is one relaxed atomic add where the thing is made, for Falcon's rows (`native/platform-tests/backdrop.rs`,
+`stage_look_passes.rs`); hidden from the docs, not part of femtovg's API. Nothing drawn changes.
+To re-apply: `RenderCounts`, the `counts` module and the `counts::add` calls (in `From<&wgpu::Texture>`, `render`,
+the two buffer growths, the viewport uniform and the pass begin), `render_counts`, and the `pub use` in
+`src/renderer.rs`.
+
+2026-11-18 (fewer render passes, the second laptop build): no render pass is begun until something is drawn into it
+(`src/renderer/wgpu.rs`, `RenderPassBuilder`).
+Upstream's `render` began a pass on the screen before its first command, and every target switch began a pass at
+once (`recreate_render_pass`), also when the next command switched again: an empty pass (two raw command buffers
+inside wgpu-core's `finish`, a barrier, and a load and a store of the whole target). Such passes came at the start of
+a flush whose first command switches to an image (a layer drawn again right after a mid-frame flush) and after every
+blur (`gaussian_blur_filter` goes back to the previous target, and a drop shadow then switches to the blurred image at
+once). Now the setters only record the target (view, stencil view, viewport, load op) as `pending`; the pass is begun
+by the first draw or clear that needs it (`ensure_pass`, called by `update_renderpass` and `draw`), with the same
+state as before (the vertex range, the viewport, the viewport's bind group, nothing bound at group 1). Leaving a
+target (`leave_target`, at every switch and at the flush's end) ends its pass; a pending pass asked to CLEAR that
+received no draw is begun and ended there, so the clear still happens (femtovg records none today: the blur's two
+clearing passes are drawn into at once); a pending pass that loads and received no draw is never begun. The optional
+timestamp source is asked only for a pass really begun, and is still told of every flush with commands.
+Nothing drawn changes (Falcon's 106 reference frames byte for byte). Rows in `native/platform-tests/backdrop.rs`: a
+flush that begins on an image costs 2 passes, not 3; a drop shadow drawn again 5, not 7, and its blurred image is
+still cleared under junk; and the pinned counts of `stage_look_passes.rs` (one pass fewer in every frame there).
+To re-apply: the `pending` field, `leave_target`, `ensure_pass` and `begin_pass` (upstream's `recreate_render_pass`
+with its load op taken from `pending`), the setters' first and last lines, the `ensure_pass` calls in `draw` and
+`update_renderpass`, and `leave_target` before the builder is dropped at the end of `render`.
+
+2026-11-18 (fewer render passes, the second laptop build): a flush's uniform records in their own range of the kept
+uniform buffer (`src/renderer/wgpu.rs`, `BindingCache::reserve_uniforms`).
+Each flush made a device buffer "Fragment Uniform Staging", wrote its records there with `queue.write_buffer` and
+recorded a `copy_buffer_to_buffer` into the uniform buffer's start ahead of its passes: a buffer made and dropped per
+flush, and one more raw command buffer (the copy runs outside a pass). The copy existed so that a command buffer
+submitted after a later flush still reads its own records (each flush's copy ran in its own command buffer, in queue
+order). Now the records go straight into THEIR OWN RANGE of the kept uniform buffer, exactly as the kept vertex
+buffer's (`VertexBuffer`): `reserve_uniforms` returns where the flush's range starts (room for the counted upper bound
+of its records; a multiple of the stride, so of the dynamic-offset alignment), every draw's dynamic offset is that base
+plus the record's place, the records are written there once recorded (they land at the next submit, before this
+command buffer runs), the next flush of the frame writes after them, and the frame's last flush sends the next frame
+back to the start. That keeps the promise the copy kept: no later flush of the frame writes a range an earlier one
+reads, and the contract the vertex buffer already has (a frame's command buffers are submitted before the next
+frame's first flush; Slint submits each flush at once) covers the return to the start. A flush that does not fit
+makes a buffer at least twice as large and starts at its start; every cached bind group binds the old buffer, so they
+are dropped with it, and the old buffer lives on inside wgpu while a command buffer encoded with it does, holding the
+records written there. Nothing drawn changes (Falcon's 106 reference frames byte for byte). Rows in
+`native/platform-tests/backdrop.rs`: three flushes of a frame encoded before any is submitted each read their own
+records, in that frame and the next, with no buffer made and no copy recorded from the second frame on (3 and 3 a
+frame before); a frame over the buffer grows it and draws right, also for a flush encoded before the growth.
+To re-apply: the `uniform_offset` field, `reserve_uniforms` (upstream's `ensure_uniform_capacity` with the offset) and
+`end_frame_uniforms`, the `uniform_base` of `CommandToPipelineAndBindGroupMapper` added in `update_renderpass`, and in
+`render` the reservation, the `write_buffer` into the range after the commands, the offset's advance and its reset at
+the frame's end (also in the early return); remove the staging buffer, its copy and its `write_buffer`.
+
+2026-11-18 (fewer render passes, the second laptop build): a flush's offscreen blocks are recorded ahead of its screen
+draws, so its screen draws share one render pass (`src/renderer/wgpu.rs`, `offscreen_first`).
+Upstream records a flush's commands as they came, so a layer drawn again in the middle of the screen's drawing costs
+two passes: into its texture, and a new screen pass to go on. Screen draws write only the screen, so within ONE
+`render` call the offscreen work can go first. `offscreen_first` orders the commands: an offscreen block is the whole
+stretch from a switch to an image up to the switch back to the screen that ends it (a layer inside a layer stays
+inside its block, in its order), or a blur recorded on the screen; the blocks go first, in their order, then the
+screen draws, in theirs. THE RULE THAT KEEPS IT EXACT: a screen draw reads images (its `image`, which is also a
+gradient's texture, and its `glyph_texture`); a block that writes an image (each image it switches to, a blur's
+`target_image`) which an earlier screen draw of the same stretch reads cuts the flush there: what came before goes out
+as blocks then screen draws, and a new stretch begins. The stretch's reads are kept once each (`Plan::read`: a text run
+reads one glyph page thousands of times, and every block looked through them all; only membership decides a cut, so
+the order is the same). Nothing moves across a `render` call (the glass reads the frame
+between flushes). Every command is recorded as before (its load op, the clears inside layers, each target's stencil,
+the vertex and uniform ranges, and after each switch the state a pass begins with), so each draw lands on its target
+as it did, in the same order there; a screen draw after a block that never went back to the screen (a flush ending
+inside one) switches back first. A layer drawn again then costs one pass, and a flush one screen pass per stretch.
+`WGPURenderer::set_offscreen_first(false)` (hidden, not femtovg API) records the commands as they came; only Falcon's
+row calls it, to compare the two orders; the app never does.
+Nothing drawn changes (Falcon's 106 reference frames byte for byte, the EDGE lane, the big-panel lanes, the Library
+alone). The row `a_flush_draws_its_offscreen_blocks_first_and_its_screen_in_one_pass`
+(`native/platform-tests/backdrop.rs`) drives one flush with two layers drawn again between screen draws, a nested
+layer, a screen draw that reads a layer a later block writes (the cut), a drop shadow and a blur recorded on the
+screen: byte for byte the target of the order recorded, in 14 passes instead of 19.
+To re-apply: `OFFSCREEN_FIRST`, `offscreen_first` (with `Plan::read`) and `set_offscreen_first`; in `render`, the
+`order`, the commands taken by index, and the switch back to the screen before a screen draw.
+
+2026-11-18 (the laptop log, the second laptop build's job 3): the wgpu renderer's per-flush command encoder carries a
+label, `falcon-ui-flush` (`src/renderer/wgpu.rs`, `render`).
+The owner's laptop lost its graphics device to an "out of memory" raised inside a flush's `encoder.finish()`, and wgpu's
+error named only an unlabelled encoder. With the label, the app log's out-of-memory line (which carries the error's
+whole text) names the UI renderer's flush. A label changes nothing drawn or allocated. To re-apply: the descriptor's
+`label: Some("falcon-ui-flush")` in `render`'s `create_command_encoder`, in place of `CommandEncoderDescriptor::default()`.
+
+2026-11-18 (the laptop log, the second laptop build's job 3): what each render pass drew, told to the optional timestamp
+source when the pass ends (`src/renderer/wgpu.rs`; `PassInfo`, `PASS_KINDS`, `PassTimestamps::pass_ended`).
+The laptop's frames spent 13 to 14.5 ms in this renderer's passes, of which reading explained about 4; the log now says
+what the slowest passes drew. While a source is set (`PassTimestampTarget::set`; none: nothing below runs beyond one branch
+per draw on a field that is None), `begin_pass` starts a `PassStats` with the target (the screen or an image), its
+size and the load op; `update_renderpass` notes the draws' kind (the shader type) and whether the stencil test is on;
+`draw` counts the draw, its kind, a stencil draw, its vertices, and the pixels its vertices' bounding box covers,
+clipped to the target and active hardware scissor (a walk over that draw's vertices); and `end_pass` (now the one place a pass ends: `leave_target`
+and `begin_pass` call it) hands the record to `PassTimestamps::pass_ended`, a provided method that does nothing by
+default. The source's `pass` is asked as before (one option check per pass decides both). Nothing drawn changes. Row:
+`the_renderers_passes_say_what_they_drew_only_with_a_source` (`native/platform-tests/backdrop.rs`): a layer's pass and
+the screen's, with their sizes, load ops, draws, kinds, vertices and covered pixels (a full-target quad covers the
+target, a quad half outside covers half), a blur's passes with their clear, and nothing told without a source.
+To re-apply: `PassInfo`, `PASS_KINDS`, `pass_kind`, `PassStats`, the trait's `pass_ended`, the
+`pub use` in `src/renderer.rs`; in `RenderPassBuilder` the `verts` and `stats` fields (and `render` passing `verts`),
+`end_pass`, the stats begun in `begin_pass`, the note in `draw`, and the kind noted in `update_renderpass`.
+
+2026-11-18 (laptop renderer recovery). `checked_buffer` creates each drawing buffer outside an error
+scope so the application receives the native OOM signal. A scoped zero-byte queue write tests its handle
+without allocating staging memory. Only validated vertex buffers, uniform buffers and viewport bind groups
+enter their caches. A refused replacement clears the corresponding capacity, offset and dependent groups.
+`encode_commands` stops before using a refused handle. If earlier passes in this flush have already
+reserved timestamps, it finishes the valid prefix with its own uniforms so those writes still execute.
+The canvas latches any refusal across the frame's flushes until Slint consumes it, when any partially drawn glyph sheet is cleared. Browser WebGPU keeps
+its asynchronous upstream buffer path; the synchronous validation probe is for native wgpu-core.
+
+2026-11-18 (draws cut to their clip). FemtoVG's scissor is a mask in the fragment shader. Without a
+hardware scissor the GPU shades the draw's whole geometry, including four window-sized quads for the
+four corner backgrounds. In `src/renderer/wgpu.rs`, `command_scissor` bounds the support of
+the final WGSL scissor mask in canvas coordinates, including its soft fringe. For an axis-aligned mask it
+rounds the bounds out to whole target pixels. With additive blending, an empty source changes nothing
+when both destination factors evaluate to one: One, OneMinusSrcAlpha or OneMinusSrcColor. Of the named
+operations these are SourceOver, Atop, DestinationOver, DestinationOut, Lighter and Xor. Other blends
+keep shading the full draw. The two conic-gradient shaders return before the mask. They, plain copies,
+clears, filters and rotated masks keep their original path. A compound fill or stroke uses the colour
+step's one rectangle throughout its stencil, fringe, cover and reset. The pass builder binds it only on
+a change, flips its Y bounds on image targets, and starts each target without inherited pass state.
+A flush with no clipped draws issues no hardware scissor command. The first unclipped command after a
+clipped one restores the full target once. The shader, draw sequence, pipelines and passes stay the same. Diagnostic draw boxes intersect the same rectangle in canvas coordinates.
+`WGPURenderer::set_hardware_scissor(false)` selects the shader-only reference for Falcon's offscreen rows.
+
+2026-12-01 (first-use work: fewer pipelines, and pipelines prepared ahead). Two changes in `src/renderer/wgpu.rs`
+and one new file, `src/renderer/wgpu/warm.rs`.
+
+1. The pipeline key is what the pipeline is made from. Upstream's `PipelineState` also held the draw's shader type
+   and whether it reads a glyph page; `materialize` reads neither (one fragment shader picks its branch from a
+   uniform, and the bind group layout is the same with or without a glyph page), so every shader type, with and
+   without text, compiled its own copy of the same pipeline inside the picture that first drew it. The two fields
+   are gone from the key. Same pixels (the pipelines are the ones made before, each once). Measured on the real main
+   window, 4K at 150 %, walking every menu, panel, dialog, hover, the Library and a front page: 20 pipelines
+   compiled in the legacy look and 23 to 26 in the new glass before, 15 after (in one walk; across walks 21, because
+   which surface first meets a stroke or a concave shape varies by run); in the window's first picture 16 to 17
+   before, 9 after.
+2. Pipelines prepared ahead of their first picture. `Canvas::warm_pipelines(&[WarmKey])` returns a `WarmJob` for the
+   keys the renderer has not compiled; the caller runs it on a thread of its own, one pipeline a `step`. The
+   renderer takes the finished ones into its cache at the start of its next flush (`warm::Shared::take_into`: a swap
+   of a flag when there is nothing). A draw that misses the cache asks the job first (`Shared::claim`): a finished
+   pipeline is used; a key still on the job's list leaves the list and is compiled by the draw, as before; only the
+   key the job is compiling at that moment is compiled by both (the draw never waits; counted by
+   `WGPURenderer::pipelines_raced`). A `WarmKey` names a kind of draw (`WarmDraw`: plain triangles or strips, the
+   clear, the three passes of a stroke through the stencil, the three of a concave fill), where it goes
+   (`WarmTarget`: the screen in the format last drawn to, an RGBA image, a blur's first pass) and the composite
+   operation; `WarmKey::state` builds the same `PipelineState` the draw functions build. A key that no longer
+   matches its draw function is simply never used: the caller's guard (Falcon's first-use lane) then sees the draw
+   compile its own.
+
+Hidden counters for Falcon's rows and its lag recorder, none part of femtovg's API: `pipeline_compile_nanos` and
+`pipelines_compiled_keys` (the time and the keys of the compiles `pipelines_compiled` counts, which stay "compiled
+by a draw, inside a picture"), `pipelines_prepared`, `pipeline_prepare_nanos`, `pipelines_raced`. `blend_of` is
+`blend_state`'s body, shared with `WarmKey::state`. `src/renderer.rs` exports `WarmDraw`, `WarmJob`, `WarmKey` and
+`WarmTarget`. On a newer femtovg: check that its key still holds only what its pipeline descriptor reads, put back
+`warm.rs`, the two fields of the renderer (`warm`, `screen_format`), the `take_into` at the start of
+`encode_commands` and the `claim` in `update_renderpass`.
+
+`Cargo.toml` also sets `[lints.rust] warnings = "allow"`: Cargo does not cap a path dependency's
+lints, and this copy's own warnings are not Falcon's to fix (Falcon's lint table covers only its
+workspace members). It changes no code. Keep it on a newer version.
+
+
+
+==============================================================================
+falcon/vendor/i-slint-renderer-femtovg/FALCON-CHANGES.md
+
+# Falcon changes to i-slint-renderer-femtovg 1.17.0
+
+Source: the published i-slint-renderer-femtovg 1.17.0 crate (Slint's FemtoVG renderer), licensed under
+GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0; Falcon uses it under
+the Slint Royalty-free licence 2.0, which allows modification and distribution of a modified copy as part
+of an application. The original licence files (`LICENSES/`) and source notices are retained.
+
+Each entry says what the change is, why it is there, and what to put back on a newer version of the
+renderer. The changed places in the source carry a comment that starts `Falcon`.
+
+2026-11-12 (Falcon's glass trial, stage 5a): a mid-frame "backdrop" hook for the wgpu backend.
+
+- `backdrop.rs` (new): an application registers wgpu textures as markers and a hook. When the item
+  renderer reaches an `Image` whose source is a marker, it asks the hook which part of the frame it reads,
+  flushes what has been drawn so far only if something drawn since the last flush lies in that part
+  (femtovg's `Canvas::pending_bounds`), lets the hook record its commands, and submits the flush and the
+  hook's commands in one `queue.submit`; the image is then drawn as usual. A marker inside a Slint layer
+  is reported to the hook (`in_layer`) and never flushed for. A registered marker whose picture was not made
+  in the frame (the hook declined, the frame cannot be read, a layer) is not drawn in that frame.
+- `itemrenderer.rs`: the marker check in `draw_image_impl` (one thread-local read when nothing is
+  registered) and the `backdrop_marker` method.
+- `lib.rs`: the module; `GraphicsBackend::backdrop_target`, `submit_with_backdrop` and
+  `submit_backdrop_only` (defaults that do nothing); the two closures handed to the item renderer.
+- `wgpu.rs`: the window and texture backends hand out the frame when it can be copied; the window's
+  swapchain carries `COPY_SRC` only while the application asks for it (`backdrop::set_frame_copy_wanted`,
+  applied before the next frame is acquired) and the surface offers it. Otherwise it is configured exactly
+  as upstream does.
+
+With no marker registered nothing of this runs and the pictures are the unpatched renderer's, byte for
+byte (pinned by `falcon/native/platform-tests/backdrop.rs`). It needs femtovg's partial flush
+(`vendor/femtovg/FALCON-CHANGES.md`). Upstream Slint 1.19 (unreleased at the time) does the same thing for
+its own `backdrop-blur`; no public mid-frame hook exists in any released version.
+
+2026-11-12 (Falcon's glass trial, stage 5b): the window's rounded corners without a layer.
+
+- `backdrop.rs`: `set_window_corner_erase(Some((radius, background)))`. A frameless window whose content
+  sits under one rounded clip puts everything, every marker included, into a Slint layer (a clip with a
+  corner radius renders into a layer), where the hook cannot read. The application drops that clip and
+  asks for this instead.
+- `lib.rs`: after every item of the frame and before the drag image, it calls
+  `backdrop::draw_window_corner_erase`, which gives the edge what the clip's layer gave it.
+  Nothing is drawn unless the application asks for it.
+- `backdrop.rs`: `draw_window_corner_erase` restricts shading to the four corner squares and their soft
+  edges. With the shader mask alone, each corner background shades a window-sized quad. The hardware
+  rectangle limits that work to the corner square including its soft edge. Each corner draws its outside, anti-aliased, with `DestinationOut` (alpha 1 beyond the fringe,
+  one minus the rounded rectangle's coverage on it: the frame is kept by that coverage), its arc built
+  as femtovg's `rounded_rect` builds it (the same cubic, the same direction and end tangents) and
+  oriented as a solid, so it is flattened to the same points; then the clipping element's background
+  under the edge with `DestinationOver`: the window's rounded rectangle by its exact coverage
+  (femtovg's `Canvas::fill_rounded_rect_exact`, the route the element's own background takes since R2
+  below), held to the corner's square by femtovg's wgpu hardware scissor around its shader mask; under a rotated canvas, where that route does not
+  draw, the corner square's part of the rounded rectangle as a path.
+  The picture is the clip's wherever the content at the edge is opaque, and nothing outside the four
+  corner squares changes even over translucent content (pinned by `platform-tests/backdrop.rs` at 100,
+  125, 150, 175, 200 and 225 %).
+
+2026-11-12 (Falcon's glass trial, after wave 5c): a marker's main-thread time, split.
+
+- `backdrop.rs`: `MarkerStat` also carries `flush_micros` (the renderer's flush of what was drawn before
+  the marker), `build_micros` (the hook's `encode`) and `submit_micros` (the `queue.submit`), each timed
+  inside the existing total `micros`.
+- `itemrenderer.rs`, `lib.rs`: the flush-and-submit closure returns the flush's and the submit's times;
+  the item renderer times the hook's `encode`. Nothing else changes, and nothing runs with no marker.
+
+2026-11-12 (Falcon's glass trial, after wave 5c): optional device features.
+
+- `backdrop.rs`: `set_optional_device_features` (Falcon asks for `TIMESTAMP_QUERY` at every launch, for
+  its performance log), `request_device_with_optional`, and `init_instance_adapter_device_queue_surface`:
+  for a window with an `Automatic` wgpu configuration while optional features are set, i-slint-core's own
+  `Automatic` path step for step (the same instance, surface, adapter selection and device descriptor,
+  and the same panics), with the required features plus whichever optional ones the adapter Slint's
+  selection picked offers. Any other configuration, or no optional features, goes to i-slint-core's
+  function unchanged. Upstream knows only required features, which panic on an adapter without them.
+- `wgpu.rs`: `set_surface` calls the function above instead of i-slint-core's.
+
+2026-11-15 (Falcon's new look, step A2): a stroked `Path`'s fit offset in physical pixels.
+
+- `itemrenderer.rs` (`draw_path`): Slint fits a path into its element less the stroke width and returns an
+  offset of half the stroke width in logical pixels; the path's points are multiplied by the scale factor
+  before drawing. Upstream applies the offset without the scale factor, so a 1.4 px stroked path sits 0.7
+  physical pixels from its element's corner at every scale instead of 0.7 times the scale (0.35 physical
+  pixels up and left of its place at 150 %, 0.7 at 200 %; right at 100 %). Falcon multiplies the offset by
+  the scale factor like the points. Fills without a stroke (offset 0) and every other item are as
+  upstream draws them; at 100 % nothing differs. To re-apply: the scale factor wherever `draw_path`
+  uses the fit's offset (the path route's `translate`, and R3's mask route below).
+
+2026-11-16 (Falcon's rendering round, A10 R1): every shape's anti-alias rim one real pixel wide.
+
+- `lib.rs`: after each `femtovg_canvas.set_size(.., scale)` (the frame's and the one after the
+  BeforeRendering notifier), when `scale` (the scale factor rounded up) is above 1, call
+  `set_path_antialias(1.0, PATH_TESS_TOL)` (Falcon's femtovg patch): the coordinates are in
+  physical pixels, so the fringe is one physical pixel, not `1 / scale` (half a pixel at 125
+  to 200 %, the cause of stepped curves, square-looking round ends and narrow switches'
+  ends), and curves are flattened to `PATH_TESS_TOL = 0.0025` (a chord strays at most about
+  0.017 px from a circle of radius 3 to 60 px; upstream's 0.125 let it stray 0.05 px on a
+  10 px radius and 0.1 px on a 20 px one). At 100 % nothing is called and nothing changes,
+  byte for byte. Measured (Falcon's `stage_look` shapes set, against an 8 x 8 supersampled
+  reference): a flat edge a quarter into a row reads 0.251 (exact 0.251; before 0.000); a
+  60 px circle's largest error 0.047 to 0.055 at 125 to 200 % (before 0.26 to 0.28).
+
+2026-11-16 (Falcon's rendering round, A10 R2): rectangles in plain colours by their exact coverage.
+
+- `itemrenderer.rs` (`draw_border_rectangle`): when the background and the border are each a plain
+  colour or transparent, the rectangle goes to Falcon's femtovg `Canvas::fill_rounded_rect_exact`
+  (the CSS border model, four radii) before the path route; a gradient, or a canvas transform
+  other than a translation with a uniform scale (rotated windows), keeps the path route (with
+  R1's one-pixel fringe). Measured (Falcon's `stage_look` shapes set against its 8x reference):
+  rounded rectangles with and without a border within 0.012 to 0.020 at 100 to 200 % (path route
+  0.05 to 0.11 with R1), the on switch 69.00 real px wide at 150 % (exact 69.00; the path route,
+  which insets the outline by half the border for fill and stroke, gave 66.7) with no notch.
+- `backdrop.rs` (`draw_window_corner_erase`): the background pass under the window's rounded edge
+  is the same exact rounded rectangle (see the corner erase's entry above), so the erase gives the
+  rounded clip's picture with the clip element's own background drawn by the exact route.
+To re-apply: the block in `draw_border_rectangle`, before the path route, that tries the exact
+route and returns when it drew, and the exact pass in `draw_window_corner_erase`.
+
+2026-11-17 (Falcon's rendering round, A10 R3): small paths in plain colours drawn as letters are.
+
+- `exact_paths.rs` (new), `itemrenderer.rs` (`draw_path`, `set_exact_paths`), `lib.rs` (the store in
+  `FemtoVGRenderer`, `begin_frame` before each frame's item renderer, `forget` in `reset_canvas`
+  and at the window's teardown; `set_exact_paths`, `exact_paths_stats`, `reset_exact_paths_stats`
+  and `ExactPathsStats` exported for Falcon's tests). A `Path` whose fill and stroke are plain
+  colours, with `anti-alias` on, under a pure translation, whose box with its stroke's reach is at
+  most 128 real pixels a side, is outlined by zeno (femtovg's re-export: fill with its rule, or
+  stroke with its width, ends, joins and miter limit) four times larger than drawn and averaged,
+  at its place in 64ths of a pixel, kept as an alpha mask in a 1024 x 1024 Gray8 atlas page, and
+  drawn as one tinted quad on whole pixels through femtovg's glyph route (so the scissor, the
+  opacity and the composite operation apply as for text). Anything else takes the path route as
+  before: a gradient, `anti-alias: false`, a scaled or rotated canvas, a larger path (the start
+  screen's 60 px folder from 225 %), and a path whose key changed on three draws in a row (an
+  animated shape or a slide through sub-pixel places) until it is drawn with the same key again.
+  A frame in which a path took the path route for that reason asks the window for one more frame
+  (`draw_path`, `ExactPaths::streak_fell_back`; once a frame) and marks the layer it was drawn
+  into to be drawn again then, so a shape that has come to rest is drawn by its mask in the next
+  frame instead of staying on the path route until something else repaints; a frame with no such
+  path asks for nothing. A full page is retired and deleted at a later frame's start, never overwritten (quads already
+  queued read it). zeno bevels every miter join sharper than a right angle whatever the limit:
+  a path of closed straight outlines (the rating star) is stroked here as the even-odd fill of
+  its two offset outlines, mitred as SVG mitres; any other path with such a join takes the path
+  route. Measured (Falcon's `stage_look` shapes set, 48 icons at three sub-pixel places against
+  the 8x reference drawn by the path route): the largest error 0.051 / 0.063 / 0.051 / 0.059 /
+  0.067 at 100 / 125 / 150 / 175 / 200 % (the path route: 0.31 to 0.37); the speed icon within
+  0.014 px of its exact centre (the path route: up to 0.155); a path changing every frame for 120
+  frames made 3 masks and then took the path route.
+- `itemrenderer.rs` (`draw_path`, the path route): which contours are holes. femtovg is told per
+  contour whether it is a solid or a hole and puts the anti-alias rim accordingly. Upstream called
+  every contour of one fixed direction a hole (and left the closing edge out of its sum), so a
+  shape drawn clockwise, alone, was filled as a hole: its rim lay outside it, a whole rim's width
+  too big on every side (a filled pennant's half-covered top row read 0.62, exact 0.50). Now the
+  path's largest contour is a solid whichever way it was drawn, and every other contour is a solid
+  if it runs the same way and a hole if it runs the other way. The filled region itself (the
+  fill rule) is unchanged; only the rim's side. This is also what makes the 8x reference of
+  Falcon's shapes set exact for filled icons.
+To re-apply: add the module and its three hooks in `lib.rs`; in `draw_path` replace upstream's
+`OrientationCalculator` loop by the two passes, and put the mask block before the `save_with`,
+with its request for one more frame (the field `paths_moving` of `GLItemRenderer`).
+
+2026-11-17 (Falcon's rendering round, A10 R4): the menus' row icons fitted to the pixel grid.
+
+- `exact_paths.rs` (`FIT_MITER`, `Fit`, `fit`, `fit_snap`; `ExactPaths::draw` takes `fitting`),
+  `itemrenderer.rs` (`draw_path` reads the signal). A `Path` with ROUND joins whose
+  `stroke-miter-limit` is exactly `FIT_MITER` (-2.0) is a row icon of a list-like menu (Falcon's
+  `MenuGlyph`, `native/ui/glyphs.slint`, `fit-signal`: the one component that sets it). In the
+  mask route, where the true device place is known, its commands are fitted as a font's hinting
+  fits a letter, before the mask is made: every straight axis-aligned segment of at least 3 app px
+  is moved across itself so that the line is crisp (its centre on a pixel's middle when
+  floor(width + 0.25) is odd, on a pixel's edge when even; a tie goes away from the element's
+  centre); every point on the same line moves with it, a curve's control point next to a moved
+  point too; a subpath with no such segment that touches a moved line moves whole; then, for a
+  stroked path, square corners between two such segments are rounded by 0.6 app px on the line's
+  centre. So Falcon keeps ONE drawing per icon (centred, unsnapped, square corners) at any scale.
+  The signal is private: a miter limit means nothing to round joins, so the path route (a row icon
+  larger than 128 px, or one sliding through sub-pixel places) and upstream draw the unfitted
+  drawing unchanged, and a path without the signal is drawn exactly as R3 draws it.
+  Measured: at 150 % at the menus' place the 23 fitted pictures are within 0.062 of the owner's
+  set "E" rasterised independently; at 100 to 200 %, at four places, the flag's pole and the
+  minimise icon's three level strokes are as few pixels wide as the line allows, the same on both
+  sides, and weigh the line's width (Falcon's `stage_look` shapes set, `r4`).
+To re-apply: the constants, `Fit`, `fit` and `fit_snap` in `exact_paths.rs`, the `fitting` argument
+of `draw` (the fit runs first, on the commands plus the canvas's translation), and in `draw_path`
+the `fitting` value built from the join, the miter limit, the stroke width and the element's size.
+
+2026-11-17 (Falcon's rendering round, A10 R5): layers on whole real pixels.
+
+- `itemrenderer.rs` (`LayerImage`, `layer_place`, `layer_for_here`; `create_layer_target`,
+  `render_into_layer`, `visit_clip`, `render_and_blend_layer`), `lib.rs` (the exports). A layer is
+  the texture that a clip with a radius, an opacity or a cached `Layer` draws its children into.
+  Upstream draws the children from the layer's own origin and draws the texture back at that
+  origin; when the origin is a part of a real pixel (a host at an odd place at 125, 150 or 175 %,
+  or on half a pixel at any scale) the texture is resampled and everything in it, text and icons
+  first, is smeared over two pixels. Now, under a plain translation, the children are drawn into
+  the texture under the CURRENT translation less a whole number of pixels (so every position in
+  the layer has the fraction it has on screen, and text and the row icons' fitting snap as they
+  do when drawn directly), the texture is one texel larger each way, and it is drawn back from a
+  whole pixel, one texel on one pixel. The cache's image type carries that phase
+  (`LayerImage::phase`). i-slint-core's layer cache knows what the children read, not where the
+  host is, so `layer_for_here` compares the cached phase with the current one: a host that is
+  MOVING (another phase than at the last frame: a grid scrolling, a panel dragged) gets its cached
+  layer back as it is, resampled as upstream does, and one more frame is asked for
+  (`Window::request_redraw`); a host that has come to REST has its layer drawn again for that
+  place, into the same texture; a layer that holds a resampled inner layer (`unsettled`; also a
+  path drawn into it by R3's path route for its streak) is drawn again in the next frame. So one frame after anything stops (two for a layer in a layer), it is
+  on whole pixels. Under a rotation or a scale a layer is drawn as upstream draws it.
+  `set_aligned_layers(false)` gives upstream's way (Falcon's tests: timings, the falsifier), and
+  `layer_stats` counts layers drawn, drawn again at rest, and drawn back resampled.
+  Measured (Falcon's `stage_look` shapes set, `r5`): text and icons in a panel, a menu and a grid
+  tile against the same drawn directly, at 100 to 200 % at an even place, an odd one and half a
+  pixel: at most 1 of 255 (before: up to 203 of 255 on thousands of pixels at every place that is
+  a part of a pixel). Drawing every moved layer again in every frame was measured first: a
+  scrolling grid's frame went from 2.3 to 9.4 ms (70 tiles a frame), hence the rule for a moving
+  host; with it the grid's and the filmstrip's scroll, Settings and the info panel opening and
+  closing and the photo menu opening cost what they did (within the 0.3 ms between runs).
+  NOT changed: the shadow image of `draw_box_shadow` is still drawn back from its own origin (a
+  blurred edge resampled by a part of a pixel differs by under 1 of 255, and a phase in its cache
+  key would run the blur again whenever a host moves).
+To re-apply: the `LayerImage` type and the layer cache's alias, the four fields of `GLItemRenderer`
+(`layer_spare`, `layers_moving`, `layer_unsettled`, `layer_frame`), `layer_place` and
+`layer_for_here`, the padding and the spare texture in `create_layer_target`, the translation and
+the returned image in `render_into_layer`, and `layer_for_here` with `drawn_from` in the two
+callers.
+
+2026-11-17 (Falcon's rendering round, A10 step 8, D): plain rectangles by their exact coverage.
+
+- `itemrenderer.rs` (`draw_rectangle`): a plain rectangle (no radius, no border) in a plain colour goes the
+  route of R2, `Canvas::fill_rounded_rect_exact` with radius 0, so an edge that lies a part of a real pixel in
+  gives that pixel the share the rectangle covers. Upstream fills it without anti-aliasing (a pixel is in when
+  its centre is), so such an edge snapped to the next whole pixel. A gradient, or a canvas transform the exact
+  route does not draw, keeps upstream's fill. Measured (Falcon's `stage_look`, the row `rect_edges`): two 1 px
+  lines one app px apart and a 20 px block, at a whole place and 0.37 app px from it, every thickness and edge
+  within 0.01 real px at 100 to 200 % (upstream: the lines 2 and 1 real px thick at 125 %, 1 and 2 at 150 %,
+  2 and 2 at 175 %, edges up to 0.50 real px off). In the window: at 125, 150 and 175 % one-pixel rows and
+  columns at bars' and panels' straight edges change (largest 45 levels of 255); nothing at 100 and 200 %. Cost:
+  the main window with the grid at 150 %, a median frame of 7.16 / 7.15 ms upstream's way, 6.97 / 7.23 ms this way.
+  The owner's pick, 17 November 2026.
+To re-apply: the block at the top of `draw_rectangle`, after the transparent check, that tries the exact route
+for a plain colour and returns when it drew.
+
+2026-11-17 (Falcon's rendering round, A10 step 8, B): a shadow's whole fall.
+
+- `itemrenderer.rs` (`draw_box_shadow`): the shadow's texture leaves 1.5 times the blur round the shape (`pad`, 3
+  sigma) for upstream's blur (2 sigma), so the longer fall of femtovg's whole-bell blur filter (see
+  `vendor/femtovg/FALCON-CHANGES.md`) is not cut. Upstream's filter cut the bell at about 1.2 sigma, so a 12 px
+  shadow ended 5.5 to 8.8 app px from its shape for 17 and its outer corners were squarish (16 to 43 levels of 255
+  from the Gaussian at 100 to 200 %). Measured (Falcon's `stage_look`, the row `shadow_falloff`): 1 to 2 levels at
+  every scale, the shadow ending 15.3 to 16.5 app px out, the corner's 5 % contour 0.85 of the side's distance, as
+  the Gaussian's. Cost at 150 %, a 480 x 640 app px shape: the first frame (the texture made and blurred) 5.28 /
+  5.33 ms upstream's way, 5.28 / 5.25 ms this way; a steady frame 1.05 to 1.07 ms both. It shows with Glass off (a
+  panel's shadow) and on the tiles' hover lifts and glows; on the glass the glass draws its own shadow. The
+  owner's pick, 17 November 2026.
+To re-apply: `pad` in `draw_box_shadow` (the texture's size, the shape's place in it, the translation when it is
+drawn) as `blur * 1.5`.
+
+2026-11-18 (the lost-device fix): `pub use femtovg;` (`lib.rs`, hidden from the docs), so Falcon's renderer rows
+(`native/platform-tests/backdrop.rs`) can drive the vendored femtovg's flushes directly, two flushes encoded before
+either is submitted, which Slint's own path never does. Nothing the app runs uses it. To re-apply: the one
+`pub use` line after `pub use wgpu::FemtoVGWGPURenderer;`.
+
+2026-11-18 (the glass log's every part): for Falcon's glass log, which now times every part of a frame on the GPU and
+counts the frame's submits. `wgpu.rs`: a plain per-thread count of the frame submits (`note_submit` beside the
+`queue.submit` of `submit_commands`, `submit_with_backdrop` and `submit_backdrop_only`, in both graphics backends; the
+snapshot’s read-back is not counted), read with `submits()`. At first rendering setup and after canvas replacement,
+the WGPU backends register the window and its canvas by weak reference. `backdrop::pass_timestamp_target` looks up that
+window’s own femtovg timestamp slot when the application creates its GPU state. The main window’s clear and ordinary
+passes use this slot. A toolbar or another canvas remains independent, including on the same device.
+To re-apply: the thread-local submit counter and its six `note_submit()` calls in `wgpu.rs`; the
+`register_timestamp_canvas` setup call in `lib.rs` and its window and texture backend implementations in `wgpu.rs`;
+the weak window/canvas registry, lookup and public exports in `backdrop.rs`. See `vendor/femtovg/FALCON-CHANGES.md`.
+
+Falcon patch: Windows requests one queued frame for input responsiveness. macOS keeps the released
+request of two because one is untried there. On either platform, `FALCON_FRAME_LATENCY=1` or `=2`
+selects that request. The shared default lives in `wgpu.rs` (`default_frame_latency` and
+`DEFAULT_FRAME_LATENCY`). In `backdrop.rs`, `set_frame_latency`
+sets the request before window creation. In `wgpu.rs`, `set_surface` stores the request in
+`desired_maximum_frame_latency`. Resizes, changes to `COPY_SRC` and recovery after a surface loss
+reuse that configuration. The driver clamps the request to the range it supports.
+To re-apply: keep the shared platform default in `wgpu.rs`. In `backdrop.rs`, keep the
+`FRAME_LATENCY` static and its `set_frame_latency` and
+`frame_latency` functions. In `wgpu.rs`, copy the request into the configuration in `set_surface`
+before calling `surface.configure`.
+
+2026-11-18 (fewer render passes, the second laptop build): an element at opacity exactly 0 is not drawn
+(`itemrenderer.rs`, `visit_opacity`).
+Upstream draws an `Opacity` item whose value is not 1 and whose element has children into a layer of its own
+(`render_into_layer`: a pass into the texture, a whole-layer clear, the children, a pass back) and blends it at its
+opacity, also at 0; one without children is drawn with its children at global alpha 0. Both leave the target as it
+was (a premultiplied source-over blend at alpha 0 writes the destination back unchanged). Every thumbnail of Falcon's
+folder grid holds two corner badges resting at opacity 0 with children, so a tile drawn again cost six render passes
+where two show anything, and a grid refill about 200 in one frame: the frames in which the owner's laptop lost its
+graphics device (each pass is two raw command buffers inside wgpu-core's `finish`). Now, when the opacity (the
+property's value after its animation; an ended animation lands exactly on its target) is exactly 0.0, the item
+releases its cached layer, if any, and returns `ContinueRenderingWithoutChildren`: no layer, no draw, the children
+not visited. 0.001 is drawn as before. What the skipped visit did besides drawing, and why nothing needs it:
+- the cached layer: released, as the function already does for an element that needs no layer, so the layer is drawn
+  from its current content when the element shows (keeping it would hold a texture and its stencil for every hidden
+  badge, and rest on a dependency tracker the skipped frames did not re-read);
+- a backdrop marker inside: none of Falcon's 56 lies under an opacity that reaches 0; a marker image whose own
+  opacity is 0 is childless, and at global alpha 0 `backdrop_marker` already declined it without a record, so the
+  hook sees the same;
+- pictures, glyphs and small-path masks inside are made at the element's first visible frame instead of while hidden
+  (uploads land at that frame's submit, before its draws);
+- `LAYER_STATS` no longer counts the hidden layers.
+Falcon's 106 reference frames are unchanged byte for byte; rows in `native/platform-tests/backdrop.rs`
+(`an_element_at_opacity_0_costs_no_pass_and_leaves_the_target_as_without_it`,
+`a_layer_shown_again_after_opacity_0_draws_its_current_content`) and the pinned pass counts of
+`native/platform-tests/stage_look_passes.rs`.
+To re-apply: the `if opacity == 0.0` block at the top of `visit_opacity`.
+
+2026-11-18 (fewer render passes, the second laptop build): one view of the window's frame per frame (`wgpu.rs`).
+`WGPUWindowSurface::render_output` converted the acquired frame's texture into femtovg's `WGPURenderOutput` at every
+call, which makes a new texture view (`From<&wgpu::Texture>`), and it is called at every flush of a frame (the clear
+before the scene, each mid-frame flush of the backdrop hook, the frame's last). Now `WGPUWindowSurface::Surface` holds
+the frame and an empty `OnceCell`; `render_output` makes the first view after `RenderingSetup` installs the
+application's handlers, and subsequent flushes share it;
+the view is dropped before the frame is presented. The `WGPURenderSource` enum is gone. The snapshot and the texture
+backends already held their output. Nothing drawn changes. A real swapchain frame cannot be acquired headless, so the
+row `the_window_surface_makes_one_view_of_its_frame_per_frame` (`native/platform-tests/backdrop.rs`) reads this file.
+To re-apply: the second field of `Surface`, its use in `render_output`, `backdrop_target` and `present_surface`, and
+the empty output cell made when the frame is acquired.
+
+2026-11-18 (the laptop log, the second laptop build's job 3): what Falcon's glass log needs to say what the interface's
+drawing costs and why frames are drawn (`backdrop.rs`, `itemrenderer.rs`, `wgpu.rs`). Nothing drawn or allocated changes.
+- `backdrop.rs` re-exports femtovg's `PassInfo` and `PASS_KINDS` (what each render pass drew, told to the timestamp
+  source when a pass ends; `vendor/femtovg/FALCON-CHANGES.md`), `itemrenderer::path_redraws`, and adds `ui_flushes()`
+  (femtovg's count of flushes with commands, one command encoder each).
+- `itemrenderer.rs`: `PATH_REDRAWS`, a thread-local count of the frames a path drawn by the path route asked for (one
+  add beside that `request_redraw`, at most once a frame; a moving layer's request is already counted by
+  `LAYER_STATS.resampled`). Read by the glass log's "why each frame was asked for".
+- `wgpu.rs` notes the present mode of each configuration it makes (`set_surface`, with the modes the surface offers,
+  and `resize`) in `backdrop::note_present_mode`; `backdrop::present_mode()` gives the mode in force, resolving
+  `AutoVsync` and `AutoNoVsync` as wgpu-core 29 does (`present_mode_in_force`), for the glass log's start line.
+To re-apply: the re-exports and `ui_flushes` in `backdrop.rs`; `PRESENT_MODE`, `note_present_mode`,
+`present_mode_in_force` and `present_mode` there; the two `note_present_mode` calls after `surface.configure` in
+`wgpu.rs`; `PATH_REDRAWS`, `path_redraws` and the add beside the path route's `request_redraw` in `itemrenderer.rs`.
+
+2026-11-18 (laptop renderer recovery). After the rendering notifier finishes the frame, `lib.rs` checks
+whether any flush of this canvas encountered a refused drawing buffer. On refusal it clears cached layers
+and item graphics and holds the acquired window image without presenting it. Falcon patch: a per-renderer
+timer requests one redraw after 16 ms, doubling the delay on repeated refusals up to 500 ms. Other redraw
+requests skip acquisition and drawing during the wait. The first completed frame resets the delay.
+The retry redraws the held image and restores its backdrop copy capability and format for this thread.
+Reconfiguration and teardown release it first. Reusing the image also avoids consuming another swapchain
+image on each retry on Vulkan, whose native discard is a no-op.
+A texture target has no presentation step. Its retry redraws the caller's texture.
+To re-apply: in `lib.rs`, keep `refusal_timer` and `refusal_wait_ms` in both renderer constructors.
+In `internal_render_with_post_callback`, check the timer before acquiring a surface, start it on
+refusal and reset the delay after `present_surface` succeeds. In `clear_graphics_context`, stop
+the timer and clear the delay.
+
+Falcon patch: `frame_trace.rs` keeps diagnostic demand by window adapter identity. The first actual
+request supplies one primary class; later requests are counted as coalesced demand. Caller scopes
+nest and apply only to requests for that window. Diagnostic toggles and adapter drop discard stale
+demand. `lib.rs` scopes each render before acquisition and marks a frame drawn only after its size
+and canvas checks. `wgpu.rs` wraps both real get_current_texture calls and the actual st.present
+call. Acquisition attempts remain separate in the completed frame and sum per frame in Falcon's
+log. A real present reports immediately after it returns; a texture-only draw reports at draw end
+without surface times. Held retries and snapshots perform no acquisition call. The disabled paths
+return before clocks, window inspection or TLS. These hooks change no scheduling or drawing.
+The two Falcon-specific path/layer settling requests in `itemrenderer.rs` carry the `Falcon`
+caller class at their actual request sites. They retain the existing path and layer counters as
+supplementary evidence and request the next frame exactly as before.
+`frame_trace::interval` exposes the enabled epoch so completed-frame consumers discard requester
+and surface-call aggregates from a previous diagnostic interval without resetting ordinary glass
+measurements.
+
+Falcon patch (1 December 2026, the recorder for late pictures): a completed frame record also carries
+`requested_at`, the instant of its first demand (one clock read at the first request for a frame, only
+while the trace is enabled). Falcon's recorder (`native/src/late_frames.rs`) measures a picture's wait
+from it. No scheduling or drawing changes.
+
+Falcon patch: completed frame records also carry a unique draw identity and the actual present
+completion instant. `surface_call` captures that instant immediately after the native present
+returns and before observer work. `current_frame` lets glass evidence qualify only its own draw;
+texture-only draws, refused frames and diagnostic resets cannot qualify a different present.
+These fields add no clock when Diagnostic logging is off and change no presentation behavior.
+
+2026-11-22 (the corner audit's findings 4 and 8): a shadow outside its shape only (`itemrenderer.rs`,
+`draw_box_shadow`, `OUTSIDE_ONLY_SPREAD`, `OUTSIDE_ONLY_OPAQUE_EDGE_SPREAD`, `push_rect_with_radius`).
+A drop shadow whose `spread` is exactly one of two values is drawn only outside its element's rounded rectangle: the
+cached shadow texture is filled through a path made of its own rectangle with the element's rounded rectangle as a
+hole (femtovg's stencil fill, in the same pass), so the shadow reaches the rounded corner. `OUTSIDE_ONLY_SPREAD` (-1/64
+logical px): nothing is drawn at the shape's edge, so the hole is anti-aliased and the edge pixels keep 1 - coverage of
+the shadow. `OUTSIDE_ONLY_OPAQUE_EDGE_SPREAD` (-1/32): an opaque frame is drawn over the edge with its coverage, so the
+hole lies half a real pixel inside the edge with radii half a pixel less and is not anti-aliased: the shadow lies whole
+under every pixel the shape covers in part and under none it covers wholly, as under an opaque element (with the
+anti-aliased hole, an edge pixel half covered kept only a quarter of the shadow under the frame: 158 where legacy
+blur's shadow gives 168 on the filmstrip's half-covered bottom row at 125 %). The spreads are private signals, as R4's
+miter limit: femtovg draws no spread, so the values mean nothing else here; Falcon's `SlotShade`
+(`native/ui/filmstrip.slint`, `to-curve`, `opaque-edge`) is the one element that sets them, for the photo view's grid, the filmstrip and the Review panel's tiles on glass (before, four
+bands of square clips round the tile left the corner between its box and its curve unshaded). At 100 % the hole's curve
+is flattened to `PATH_TESS_TOL` (R1's tolerance) for this one fill and the canvas's 0.25 is put back after it; from 125 %
+up the canvas already uses it. Every other shadow is drawn as before. `rect_with_radius_to_path` now builds its path
+with `push_rect_with_radius` (the same subpath, added to a given path).
+To re-apply: the constant, the helper, and the block before the shadow's `fill_path` in `draw_box_shadow`.
+
+2026-11-22 (the title bar's frame cost): a clip with no area skips its children (`itemrenderer.rs`, `visit_clip`;
+`lib.rs`, `hidden_clips`).
+An enabled clip whose own logical width or height is zero (or less) admits no pixel under any transform, so
+`visit_clip` returns `ContinueRenderingWithoutChildren` for it (and releases a layer cached for it) before anything
+else. Slint hides an element (`visible: false`) by standing it in such a clip; upstream built the clip's path, asked
+the canvas for its bounds (a path flatten), intersected the scissor to nothing and visited every child under it, on
+every frame, for every hidden element of a window: Falcon measures text with hidden `Text` elements (the title bar's
+row of folder names alone has three a name). Measured in the title bar's lane (`FALCON_LOOK_TBWAYS`, a debug build,
+150 %, 1800 x 1200, 6 rounds of 100 frames a way, alternating): about 0.04 ms a hidden element a frame; the photo
+view's frame with "Today" 1.63 to 1.37 ms, the two alternatives' cost over it +0.92 / +0.81 to +0.29 / +0.20 ms
+(before the row's digit patterns added eight hidden elements: +0.63 / +0.45), the Library's "Today" 1.43 to 1.11 ms.
+Nothing a child does while visited under an empty scissor is needed (it draws nothing; a cached layer's entry is kept
+valid by its property tracker, not by a visit; the clip's own size and `clip` are read, so the frame in which it has
+area, or the hidden element shows, is asked for and visits the children as before; no backdrop marker inside was
+drawn). One difference, in no element of Falcon's (a visibility clip never grows, it turns off): a cached layer whose
+content changed while its clip had no area is drawn on the clip's first frame with area instead of while hidden, so in
+a clip that grows from zero it settles with the growth (Falcon's layer settling, `layer_for_here`); the first frame
+with area and every settled frame are as before. `hidden_clips::take` gives the renderer rows two counts: clips with
+no area skipped, and clip paths built for a rectangle with no area (`combine_clip`). Held by the renderer row
+`a_clip_with_no_area_skips_its_children_and_opens_exactly` (`native/platform-tests/backdrop.rs`) and the title bar's
+`FALCON_LOOK_TBHIDDEN` lane (`native/platform-tests/stage_look_tbways.rs`).
+To re-apply: the early return at the top of `visit_clip` (after `geometry`), the count in `combine_clip`, and the
+`hidden_clips` module in `lib.rs`.
+
+`Cargo.toml` also sets `[lints.rust] warnings = "allow"`: Cargo does not cap a path dependency's
+lints, and this copy's own warnings are not Falcon's to fix (Falcon's lint table covers only its
+workspace members). It changes no code. Keep it on a newer version.
+
+2026-11-27 (the Review jump list's zoom, ZOOMFIX): the textures layers let go, kept by exact size.
+
+- `layer_pool.rs` (new): a window's `LayerPool`. A layer (a clip with a radius, an opacity, a cached `Layer`) draws
+  its children into a texture of its own size, and Slint reuses that texture only while the size stays the same. The
+  jump list's entries change size in every frame of its zoom, so each frame made a colour texture and the stencil
+  texture femtovg keeps beside a render-target image, for every entry the zoom touched, and deleted the old pair: a
+  quarter of the interface thread's time at 4K (measured 27 November 2026), and the deletion is the graphics kernel's
+  free, which waits while photos upload. Now a texture a layer lets go is kept by its exact size, and the next layer
+  of that size draws into it (the sizes come back: each entry passes through the sizes its neighbour had a moment
+  before). Kept textures not taken again within a second go at the start of a frame, at most two a frame; at most
+  32 MB is kept, the oldest going first; the pool is emptied where the caches are cleared and forgotten with the
+  canvas. A window at rest draws no frame, so it keeps what its last frames let go until its next one.
+- `images.rs`: `Texture::for_layer` (a kept texture of exactly the size, or a new one) and a field that sends a
+  layer's texture back to the pool when it is dropped; every other texture is deleted at once, as upstream does.
+- `itemrenderer.rs`: `create_layer_target` takes its new texture from `Texture::for_layer`.
+- `lib.rs`: the renderer's `layer_pool` beside `layer_cache`, the frame-start trim beside the exact paths' one, the
+  pool emptied or forgotten at the cache clears; `layer_textures`, `reset_layer_textures` and `set_layer_pool` (the
+  counters and the switch to upstream's way) for Falcon's renderer rows only.
+
+Nothing drawn changes: a kept texture is exactly the size a new one would be, made with the same flags, and a layer
+clears its whole texture before drawing, as it does when it redraws into its own texture. A larger texture was not
+used: a layer drawn back resampled (its host moving) would read, at its far edge, a cleared texel where an exact
+texture repeats its edge texel. Pinned by `native/platform-tests/layer_pool.rs` (frame by frame against upstream's way,
+byte for byte). On a newer renderer: put back `layer_pool.rs`, the `pool` field and its drop in `Texture`, and the
+three call sites.
+
+2026-12-01 (the lag round, LAG3): one texture for each run-time picture, shared and kept.
+
+- `picture_cache.rs` (new): a window's `PictureCache`. A run-time picture is an image made from pixels in memory
+  (`Image::from_rgba8`, `from_rgb8`, `from_rgba8_premultiplied`): every thumbnail, cover and preview Falcon shows.
+  Slint gives it no cache key (`ImageCacheKey::Invalid`), so upstream uploaded a texture for each ELEMENT that showed
+  it, inside the frame being drawn, and deleted it with the element. An element made again, a row written again and
+  a list rebuilt or reopened each uploaded again what was on the card a frame earlier; the same photo in the
+  filmstrip, the grid and the Review panel was three textures. Now a window keeps one texture per pixel buffer. The
+  key is the buffer's identity (the address of its pixels, its size, its pixel format) with the sampling and the
+  tiling the element asks for (texture flags). The entry holds a clone of the buffer: while the entry lives the
+  pixels cannot be freed, so no other buffer can get that address, and they cannot be changed in place (a shared
+  buffer is copied on write); when the entry goes the buffer goes with it, so a later buffer at the same address
+  finds no entry. A texture is in use while an element's cache entry holds it; at the end of a frame the ones no
+  element holds become kept, in the order they were let go, and the oldest go while more than `KEEP_BYTES` (24 MiB)
+  is kept. Two kinds are not kept. A picture larger than an eighth of the budget (one large picture let go would
+  push every small one out). And a picture whose buffer nobody but the cache holds any more: nobody can ask for that
+  buffer again, so its texture and its pixels would be held for nothing (the frames of an animated picture that was
+  left, a picture the application unpacks into a new buffer for each showing); it goes at the end of the frame in
+  which that is first so, kept already or not. So the keep holds no pixels in ordinary memory that the application
+  has let go of. Slint's shared buffers count their handles but have no function that says the count and no weak
+  handle, so `owners` reads the count where it stands: `SharedPixelBuffer`, `SharedVector` and the vector's header
+  are `#[repr(C)]` in i-slint-core 1.17.0 (the layout Slint's C++ interface reads); what is read is checked against
+  the buffer's own size, and a header that is not where expected means the picture is kept as any other.
+  `release_kept_graphics` lets go of everything kept at once (Falcon's background release and the Mac's
+  memory-pressure hold call it every tick they hold, `native/src/memory_pressure.rs`, `shed_work`). Called while a
+  frame is being drawn (a rendering callback between the item walk and the flush, where a queued command may name a
+  texture only the keep holds), it is done after that frame's flush (`drawing`, `Drawing::flushed`). It deletes
+  textures outside a frame, which the wgpu backends allow; the OpenGL backend (compiled here, not used by Falcon)
+  would need its context made current first.
+- `images.rs`: `Texture::picture_bytes` (a run-time picture's bytes, counted out again in its drop), `on_canvas` and
+  `deletable`.
+- `itemrenderer.rs`: `draw_image_impl` and `draw_image_direct` ask the window's `PictureCache` first; any image that
+  is not a run-time picture goes upstream's way (`TextureCacheKey`, the shared image cache), unchanged.
+- `lib.rs`: the renderer's `picture_cache` beside `texture_cache`, its end-of-frame step after the frame's flush, its
+  clear at every place the caches are cleared or the canvas replaced; `GraphicsBackend::Renderer: 'static` (a
+  window's keep is registered for `release_kept_graphics`). For lag1's recorder, plain statics with one accessor
+  each: `pictures_created`, `pictures_created_bytes`, `pictures_shared`, `pictures_kept_bytes`,
+  `pictures_live_bytes`. For Falcon's rows only: `set_shared_pictures` (off: upstream's way, a texture for each
+  element), `set_picture_keep_bytes`, `set_picture_twin_check` with `pictures_twins` (textures made for pixels that
+  were already on the card under another buffer: a call site that copies the same pixels into a new buffer defeats
+  the sharing), `kept_graphics_releases`.
+- `wgpu.rs`: `FemtoVGWGPURenderer::render_to_texture_with` (for Falcon's rows only): `render_to_texture` with a
+  call between the frame's item walk and its flush, where the winit backend's post-render callback runs.
+
+Measured on 1 December 2026 in the real main window drawn offscreen at 3840 x 2160 and 150 %, thumbnails 256 x 170
+(170 KiB) and covers 480 x 320 (600 KiB), `FALCON_LOOK_PICTURES=1` (`native/platform-tests/stage_look_pictures.rs`),
+textures made in the frames after each step, upstream's way then this way:
+
+| step | upstream's way | shared and kept |
+|---|---|---|
+| a cold folder's 48 thumbnails land with the grid open (the strip shows 15 of them too) | 60 textures, 10 200 KiB | 45 textures, 7 650 KiB |
+| one filmstrip step | 15 textures, 2 550 KiB | 1 texture, 170 KiB (the photo that entered) |
+| the step back | 15 textures | 0 |
+| one fold in the Folders panel's tree (82 folders) | 23 textures, 3 910 KiB | 3 textures, 510 KiB (the rows that came into view) |
+| the Folders panel closed and opened again | 23 textures | 0 |
+| the title bar's folder menu, second open (82 folders) | 29 textures, 4 930 KiB | 0 |
+| a front page of 100 cards scrolled by one row | 60 textures, 36 000 KiB | 15 textures, 9 000 KiB (the row that entered) |
+| scrolled back by that row | 60 textures, 36 000 KiB | 0 |
+
+Graphics memory in the heaviest case (the front page after scrolling): 36 000 KiB of covers in use both ways, plus
+24 000 KiB kept (the budget) this way. The budget is 144 thumbnails or 40 covers. Ordinary memory does not grow: a
+picture is kept only while the application still holds its buffer. Leaving an animation of six frames leaves 0 of
+their bytes kept after the next frame (`shared_pictures.rs`).
+
+Nothing drawn changes: the texture is made by the same call with the same flags from the same pixels
+(`Texture::new_from_image`). Pinned by `native/platform-tests/shared_pictures.rs` on Vulkan and on DirectX 12 (every
+frame against upstream's way, byte for byte; a buffer freed and a new one at its address, with the row's own
+allocator handing the freed block to the next buffer; the keep's budget and order; a picture nobody else holds is
+not kept and one the application holds is; a release inside a frame). On a newer renderer: put back
+`picture_cache.rs`, the three additions to `Texture`, the two lookups in `itemrenderer.rs`, in `lib.rs` the field,
+the end-of-frame step, the clears and the `drawing` pair round the frame, and `render_to_texture_with` in `wgpu.rs`.
+Before `owners` is put back, read `SharedPixelBuffer` and `SharedVector` in that version's i-slint-core: it relies
+on their layout (the row `a_picture_nobody_else_holds_is_not_kept` fails if the count is not read).
+
+2026-12-01 (the lag round, LAG3): a shadow's blurred shape is kept, so a colour change does not blur it again.
+
+- `shadow_masks.rs` (new): a window's `ShadowMasks`. Upstream makes a shadow's texture in three steps in one
+  texture (the shape in white, the blur, the colour laid over it with `SourceIn`) and keeps it with the element
+  until something of it changes. The colour is part of it, so a shadow whose colour fades (a tile's shadow under
+  the pointer eases back over 120 ms) was drawn and blurred again in every frame of the fade, for every such tile:
+  two textures made and deleted and the blur's passes each time. Slint also marks every shadow whose colour reads a
+  shared property (`i == root.hot`) for redrawing when that property changes, with the same colour as before. Now
+  the blurred shape before its colour (the mask) is kept per geometry: width, height, blur and the four corner radii
+  in real pixels. A shadow whose mask is kept copies the mask, texel for texel, into a texture from the layer pool
+  and lays its colour over the copy with upstream's own last step. A mask is made and kept when an element's shadow
+  is made AGAIN with the geometry it had (the element's cache entry says so: `ItemGraphicsCacheEntry::Shadow`); a
+  shadow made for the first time goes upstream's way and keeps nothing, so shadows at rest cost and hold what they
+  did. At most `MASK_BYTES` (4 MiB) of masks is kept, the ones used longest ago going first; a mask over a quarter
+  of that is never kept, and none is kept when a mask used in the same frame would have to go for it.
+  `release_kept_graphics` lets go of them with the kept pictures. A mask is used only at the scale factor it was
+  made at: how a rounded shape is cut into straight pieces follows the scale factor (the canvas' settings in
+  `lib.rs`), so every mask goes when a frame starts at another one (`ShadowMasks::begin_frame`).
+  What the 4 MiB does not count: a shadow drawn from a mask has its own coloured texture, taken from the layer pool
+  and given back to it when the shadow goes (upstream deleted a shadow's texture), so it stays within the pool's own
+  limit (32 MiB, a texture unused for a second let go) and is not let go by `release_kept_graphics`.
+- `itemrenderer.rs`: `draw_box_shadow`'s render closure (the three branches) and `colour_shadow_from_mask`; the
+  `Shadow` variant of `ItemGraphicsCacheEntry`, named in `draw_cached_pixmap`'s match beside `ColorizedImage` (a
+  shadow's entry is never drawn as a pixmap).
+- `lib.rs`: the renderer's `shadow_masks`, cleared where the caches are and asked at each frame's start for the
+  scale factor; `shadows_blurred`, `shadows_coloured`, `shadow_masks_kept_bytes` (counters) and `set_shadow_masks`
+  (off: upstream's way) for Falcon's rows.
+
+Measured on 1 December 2026 (`native/platform-tests/shadow_masks.rs`, Vulkan and DirectX 12, 100 % and 150 %): a
+pointer sweep over a row of 8 tiles, 36 frames: 243 shadow shapes drawn and blurred upstream's way (30.4 a tile), 3
+this way (one for each geometry whose colour changed) and 240 coloured from a kept mask; the tiles' masks together
+63 KiB at 100 % and 140 KiB at 150 %. The first frame in which a geometry's colour changes costs one more small fill
+than upstream's (the copy); every later one loses the blur.
+
+Nothing drawn changes: the copy is one texel on one texel, and the colour step is upstream's. Pinned by that file's
+rows (every frame of the sweep against upstream's way, byte for byte, with uneven corners, both offsets, the two
+outside-only shadows and sizes that are no whole number of real pixels; the budget; a large shadow keeps none; the
+same shadow in real pixels at 200 % after a fade at 100 %; a release inside the frame that makes the masks), by
+the 106 reference frames and by the lanes drawn both ways (`FALCON_LOOK_UPSTREAM_TEXTURES=1`). On a newer renderer:
+put back `shadow_masks.rs`, the `Shadow` variant (with its arm in `draw_cached_pixmap`), the two early branches in
+`draw_box_shadow` and `colour_shadow_from_mask`, and in `lib.rs` the field, its clears and its `begin_frame`.
+
+2026-12-01 (first-use work). `backdrop.rs`: `warm_pipelines(window, keys)` returns femtovg's `WarmJob` for the
+window's own renderer (`femtovg::Canvas::warm_pipelines`, see femtovg's `FALCON-CHANGES.md` of the same day), found
+through the existing `WINDOW_CANVASES` lookup; None while the canvas is being drawn to. Falcon's `first_use.rs` calls
+it once, when its work done ahead starts.
+
+2026-12-02 (first-use work, the reviews' fix). `backdrop.rs`: `presented_pictures()`, the count of pictures this
+process's renderers have presented, raised in `lib.rs` right after `present_surface` returns (one relaxed add per
+picture). A picture whose buffers were refused is retried later and not counted. Falcon starts its work done ahead
+only after a picture has reached the screen: the rendering notifier's `AfterRendering` runs before the refusal check
+and before the present, so it cannot say that by itself. Nothing else changes.
+
+2026-12-02 (WAKEFIX, Codex review 121). `lib.rs`: the hidden module `before_draw`. `before_draw::set(Some(f))` names
+a function that every draw on this thread runs first, given the window being drawn: in
+`internal_render_with_post_callback`, after the skip while
+memory is refused and before the frame trace's render scope, the surface's acquire and `WindowInner::draw_contents`
+(where Slint makes the item tree and runs the pending `changed` handlers, before it tells the rendering notifier
+`BeforeRendering`). Falcon runs there the tick an input woke from rest (after letting Slint make what the input
+opened, through `WindowInner::ensure_tree_instantiated`, the call `draw_contents` starts with), so what that tick
+writes, also what a `changed` handler applies, is in the same picture; from the `BeforeRendering` notification it
+missed what goes through a handler. Every draw reaches the call: the winit adapter's draw (Windows, and the Mac display link) and
+`render_to_texture`. Unset (the start) it is one thread-local read per draw and nothing else; nothing drawn changes.
+On a newer renderer: put back the module and its one call.
+
+**Practice frame metadata.** A texture-backed renderer can opt into reporting the practice target's
+format and copy capability before BeforeRendering, as the native renderer does for its swapchain.
+The renderer can record submissions while a frame is sampled. Falcon removed the old glass quality
+transition capture and overlay when it removed the automatic level selection.
+
+
+
+==============================================================================
+falcon/vendor/i-slint-backend-winit/FALCON-CHANGES.md
+
+# Falcon changes to i-slint-backend-winit 1.17.0
+
+This copy preserves the locked upstream source and LICENSES directory.
+
+- `event_loop.rs`: while Diagnostic logging is on, an active-animation request carries that cause at the decision that asks for it.
+- `winitwindowadapter.rs`: the real request seam records property or animation demand and any scoped Falcon caller. Draw entry takes pending diagnostic demand before clearing Slint's pending flag. Windows paint provenance comes from winit's actual delivery scope. Drop removes stale demand before an adapter address can be reused.
+- `winitwindowadapter.rs` and `lib.rs`: `falcon_draw_requested()` says whether the draw in progress followed a redraw request (Slint's or the app's) or is a paint the platform delivered with none pending (Windows delivers one after a present). It is set at draw entry from the pending flag and reset when the draw ends; it changes nothing the backend does. Falcon's glass ease reads it so such a paint never counts as a change under its glass.
+- `frame_throttle.rs` (27 November 2026, ZOOMFIX): the timer throttle's two decisions are `FalconPacer` (exported from `lib.rs` for Falcon's rows). An ask after a quiet spell (no frame asked of the window for a whole period) is drawn at once, and the period runs from it; upstream waited a whole period, so the first frame of every hover, click or wheel turn came a period late. At each tick a frame is asked only while one is pending, and the first tick with none pending stops the timer; upstream asked the window at every tick before it looked, so every run of frames ended with one frame nobody asked for. The pace while frames are wanted is upstream's (the period re-armed at each tick; a frame longer than the period is followed at once, a cheaper one waits for the tick and the swapchain's vsync). Measured on 27 November 2026: asking at the end of every frame gave no more frames a second than the timer, so the timer stays.
+- `falcon_interaction.rs` (new), `event_loop.rs` and `winitwindowadapter.rs` (27 November 2026, ZOOMFIX part 2): when the person last drove a frame. An input event reaching a window (the pointer, a button, the wheel, a key, a touch or a gesture) marks the thread; the next draw stamps the time if it was marked. `falcon_interaction_age` (exported from `lib.rs`) answers how long ago that was, on any thread; `falcon_input` and `falcon_frame` are exported for Falcon's rows only. Falcon's speculative loading steps back while that frame is recent (its publish gate's `Driven` row). It changes nothing the backend does.
+- `drag_resize_window.rs` and `lib.rs` (27 November 2026, EDGES): a hole in the borderless window's resize zone. `falcon_set_resize_hole` names one rectangle (logical px) where the zone does not apply; `falcon_resize_direction` (exported for Falcon's rows) is upstream's direction less the hole, and the cursor-move handler uses it, so a pointer in the hole gets no resize cursor and its left press reaches the app. The zone's top and bottom bands (upstream's own tests) are never in the hole, so the corners always resize. Falcon names the Library's scroll bar, which lies in the zone. Without a hole (the start) nothing changes.
+- `falcon_mac_pointer.rs` (new), `event_loop.rs` and `lib.rs` (8 December 2026, MACTOP): two pointer rules applied on a Mac only. A Control-click is the Mac's secondary click: `FalconSecondaryClick` (exported for Falcon's rows) turns a left press made with physical Control held (winit's modifiers, which the event loop now keeps from `ModifiersChanged`) into a right press, Command or other keys held too, and its release into a right release whether or not Control is still held; a real right button and a left press without Control are untouched. The rule acts on the press Slint is given; the raw handlers (a custom application handler, the window's event filter) still hear winit's left press and release. A window drag whose release never comes: Falcon calls `falcon_window_drag_began` after asking the system to move a window from its title bar (AppKit may never send that mouse-up). The drag can begin only while Slint hears the buffered cursor move, so on a Mac, for a window the backend tracks (an event of any other window goes only to the custom application handler, as upstream), the event loop hands that move to Slint before a window event's handlers (upstream does it after them; a cursor move or an axis motion is not preceded by a hand-over) and then asks `falcon_window_drag_ended`, as it does after the flush before the loop waits; when it answers, ONE reset follows before anything else runs, in this order: the event loop drops its pressed flag and its Control-click latch, `falcon_end_pointer` gives Slint an Exit (the press, the grab and the hover end, the click count starts again, and Falcon's bar hears a cancel), and the drag's missing left release goes to the raw handlers (where Falcon counts held buttons). Only a drag whose own release (a left release of that window) is the very event after the hand-over is left to that release; a release that comes in any other order comes after the reset, and the raw handlers hear both. Whether AppKit's drag call returns before the drag ends is not known: if it does, the reset comes while AppKit still moves the window, which touches nothing of AppKit's, and a release that comes later finds nothing held in Slint or the event loop, unless another button was pressed in the meantime. On other platforms nothing changes.
+- The diagnostic calls use the vendored renderer's `frame_trace`; none changes throttling, drawing, timers, pixels or presentation order. Every disabled entry returns at its flag test.
+
+To re-apply, keep the marked Falcon patch blocks at the animation request, draw entry, request_redraw and adapter drop, `FalconPacer` with its two uses in the timer throttle, the interaction clock's mark (input events) and stamp (draw entry), the resize hole's check in `handle_cursor_move_for_resize`, and the Mac lines in `event_loop.rs` that call `falcon_mac_pointer.rs` (the modifiers kept, the button decided at a press and at its release, the buffered move handed over before a window event's handlers, and the drag's end right after each hand-over: `falcon_end_window_drag`, called at the start of `window_event` and after the flush in `about_to_wait`). The upstream version and licences stay unchanged. The manifest adds only `[lints.rust] warnings = "allow"`: Cargo does not cap a path dependency's lints, and this copy's own warnings are not Falcon's to fix (Falcon's lint table covers only its workspace members).
+
+
+
+==============================================================================
+falcon/vendor/wgpu-hal/FALCON-CHANGES.md
+
+# Falcon changes to wgpu-hal 29.0.3
+
+Source: the published wgpu-hal 29.0.3 crate, licensed under MIT OR Apache-2.0.
+The original licence files and source notices are retained. Registry package checksum:
+`31f8e1a9e7a8512f276f7c62e018c7fa8d60954303fed2e5750114332049193f`.
+
+Each entry says what the change is, why it is there, and what to put back on a newer wgpu-hal.
+Every changed place in the source carries a comment that starts `Falcon patch`.
+The patches cover `src/vulkan/` and `src/dx12/`. Metal, GLES and shared HAL source remain upstream bytes.
+Falcon does not patch wgpu-core or wgpu, or change the device's memory-block hints here.
+
+2026-11-18 (laptop graphics investigation, phase 1): preserve original Vulkan allocation refusals
+before the existing error conversions fold host and device exhaustion into one out-of-memory error.
+`src/vulkan/falcon_diag.rs` provides a single fixed, immutable first-refusal record, published with
+an atomic state, and an atomic later-refusal count. A reader never waits for a writer. The recorder
+allocates nothing, takes no lock, logs nothing and calls no driver code. Allocate, begin and end
+command-buffer errors include a stable process-unique pool ID, its actual owned handle count,
+the live-pool count at failure, and up to 96 UTF-8 bytes of the label HAL received. Labels are optional;
+unlabelled raw buffers have no inferred purpose. End may report a failure from earlier recording.
+
+The direct Vulkan-result error mappings in command, device, adapter, sampler, fence, queue and native
+swapchain code observe the original result before retaining the upstream mapping and control flow.
+Descriptor pool/descriptor-set and pipeline creation are observed before their intermediate errors
+discard the original Vulkan result. The record includes host/device OOM, descriptor pool OOM and
+descriptor fragmentation mapped to OOM. It does not fabricate a Vulkan result for HAL resource-limit
+refusals or for gpu-allocator errors: that dependency already discarded the original result before
+HAL receives it. No allocator dependency, panic-only call, or error-propagation policy is changed.
+
+The same module supplies independently sampled process-wide Vulkan counters: command pools
+created/destroyed/alive; raw command buffers allocated/freed/alive/on free lists; largest single-pool
+handle count ever seen (a historical high-water, including destroyed pools); reclaimed handles and
+successful pool-memory releases.
+The pool's owned count includes handles removed from its free list even if begin/end fails; destroying
+a pool counts Vulkan's implicit freeing of all its remaining buffers. These are handle counts, not
+driver-private byte estimates, and concurrent counters are not a transactional snapshot.
+
+To re-apply: carry the diagnostics module and its public Vulkan-only read API; add the Pool field,
+successful-create/allocation/free-list-return/destruction hooks to CommandEncoder; retain the error
+observers immediately before each direct Vulkan error conversion. Recheck the newer allocator and
+all call sites first, particularly any changed ownership rules on failed begin/end and retirement.
+Keep callbacks limited to reading the preallocated record and atomics. Never add driver calls or a
+blocking lock to the read API. Falcon's app formats those values in `native/src/hal_diag.rs`.
+
+2026-11-18 (command pool reclamation): each Vulkan encoder tracks the maximum number of returned
+and discarded command buffers over its last 64 completed resets. It retains that demand plus
+the greater of one batch (16) or 25% rounded up, rounded again to a whole batch. It allocates
+only on demand. A short dip therefore keeps the recent peak available. After a burst of 460 with
+20 per subsequent reset, the first eligible release frees 416 of 464, keeping 48. The cooldown
+of 256 resets of the same encoder separates driver releases across repeated bursts. Unused cached
+encoders accumulate no resets. The bound applies to successful recording and continued reuse.
+
+In `src/vulkan/command.rs`, only `reset_all` can free surplus handles. Its caller provides a
+closed encoder and every live command buffer, after pending GPU use has finished. It frees the
+tail of the collected free list and requests `RELEASE_RESOURCES` on that reset alone. Diagnostics
+count each freed handle immediately. They count a releasing reset only if the driver accepts it,
+and record a reset refusal with the pool identity and no buffer label. Upstream reset error
+propagation stays the same. The driver decides how many bytes it can give back.
+
+To re-apply, recheck the newer HAL's encoder ownership, retirement contract and allocation batch.
+Keep the `falcon_reclaim` history on the individual encoder. Advance it at the existing retirement
+point, after both returned and discarded buffers have joined the list. Count explicit frees before
+pool destruction and distinguish a successful releasing reset from an ordinary or failed one.
+
+2026-11-18. The Windows headless renderer tests enable the dev-dependency feature
+`falcon-test-buffer-refusal`. A thread-local label makes exactly one matching Vulkan buffer creation
+return `DeviceError::OutOfMemory` before calling the driver. wgpu-core handles the real error and
+constructs the invalid buffer as usual. The ordinary Falcon build has no injection code.
+
+Falcon patch: `src/dx12/startup_trace.rs` exposes one calling-thread preparation scope through
+`wgpu::hal`. The DX12 shader loader times specialization and Naga HLSL translation before the
+stage-cache lookup, records cache hits, and times compilation only on a miss. The loaded compiler
+container supplies FXC's DLL name, static DXC, or dynamic DXC's basename, including a custom DLL
+basename. No external path enters the record. Successful stages and native pipeline states count
+even if a later operation fails. The native stream, fallback graphics and compute PSO calls share
+the same disjoint timing category. A scope performs no logging and measures no other thread;
+without a scope these hooks take no clock. Falcon opens it only around the UI thread's first
+Diagnostic glass preparation. Preparation order, shader bytes and driver calls stay the same.
+To re-apply, retain the scope and the hooks before the stage-cache lookup, around the compiler,
+and around all three native PSO routes; keep the compiler identity on the loaded container.
+
+The optional packaging observer in `startup_trace` sees successful shader compiler calls from
+every device and thread. It receives the label, generated source, entry point, target and time.
+Only a packaging run installs it. Keep this hook at the compiler call after the memory cache.
+
+The FXC branch of `load_shader` tries `shipped` after the device cache. The read-only package
+file checks its own record boundaries, unique keys, bytecode markers and payload checksum.
+Length-delimited keys cover the format version and the D3DCompile request, including the source
+label and its nullness. The producer DLL version and both file digests describe the build.
+Only the packaging tool reads the executable and compiler to obtain those digests.
+Diagnostic logging times the shader file from open until its table is ready. A refused file or unmatched request takes the usual compiler
+path. Both sources populate the device cache. The optional packaging sink records successful FXC
+results across threads and devices. Keep flag calculation shared with the real compiler call.
+
+2026-11-27 (ZOOMFIX, the Review jump list's zoom while a folder loads): textures are destroyed on a thread of the
+device's own. Destroying a texture is a call into the graphics kernel (the free of its GPU address range, inside
+`vkDestroyImage` on the owner's NVIDIA driver; the release of its resource and heap range on DX12), and the kernel makes
+that call wait while it is busy, for example with a folder's uploads: 50 to 140 ms in the owner's runs. wgpu-core calls
+`destroy_texture` on whichever thread lets go of a texture's last reference, which is very often the interface thread
+in the middle of a frame (a layer, an image cache entry or a picture the window showed going, or a frame's submit
+finding an earlier submission done). wgpu-core calls it only once the GPU no longer uses the texture, so it may go at
+once, wherever.
+
+- `src/vulkan/falcon_reap.rs` (new): each device starts a reaper thread. `Device::destroy_texture` hands an owned image
+  and its memory to it, which destroys the image and frees the memory in upstream's order; the caller returns at once.
+  A texture with a drop guard, or memory wgpu does not own, is destroyed in place as upstream does; with no reaper
+  (its thread could not start) everything is destroyed in place. `Device::mem_allocator` is an `Arc<Mutex<..>>` so the
+  reaper can free into it; the reaper is a `Device` field before `shared`, and its drop joins the thread, which lets go
+  of the allocator before the device. Counters for Falcon's rows: `reaped()`, `destroyed_in_place_on_this_thread()`.
+- `src/dx12/falcon_reap.rs` (new): the same for DX12. `suballocation::free_parts` is `free_resource`'s body apart
+  from its context (`free_resource` calls it), so the reaper frees exactly as upstream frees in place.
+- `src/vulkan/{mod,adapter,device}.rs`, `src/dx12/{mod,device,suballocation}.rs`: the fields, their construction and
+  the two `destroy_texture`s; each changed place carries a `Falcon patch` comment.
+
+Pinned by `native/platform-tests/layer_pool.rs` (`a_texture_a_frame_lets_go_is_not_destroyed_on_the_drawing_thread`:
+on Vulkan and DX12, a zooming column's layer textures are destroyed by the reaper, none on the drawing thread). On a
+newer wgpu-hal: put back the two modules, the shared allocator and the reaper field (Vulkan), the reaper field and
+`free_parts` (DX12), and the two `destroy_texture` branches.
+
+`Cargo.toml` also sets `[lints.rust] warnings = "allow"`: Cargo does not cap a path dependency's
+lints, and this copy's own warnings are not Falcon's to fix (Falcon's lint table covers only its
+workspace members). It changes no code. Keep it on a newer version.
 
 
 

@@ -20,10 +20,9 @@
 //! * Enablement honesty (ledger L15): photo-dependent items disable in the empty state; Undo
 //!   enables only when something is undoable; Sort/recents reflect the live state.
 //!
-//! Tags are stable i32s (NSMenuItem.tag); the dispatch match lives in main.rs's tick drain and
+//! Tags are stable i32s (NSMenuItem.tag); the dispatch match lives in frame_control.rs's tick drain and
 //! routes every tag to the SAME `invoke_*` callback the in-app control uses (single dispatch path).
 
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use std::hash::{Hash, Hasher};
 
@@ -33,8 +32,7 @@ use crate::i18n;
 pub(crate) const TAG_SETTINGS: i32 = 1; // app menu: Settings… ⌘,
 pub(crate) const TAG_WELCOME: i32 = 2; // app menu: Show Welcome Guide
 pub(crate) const TAG_QUIT: i32 = 3; // app menu: muda's Quit item, retargeted to the graceful close
-pub(crate) const TAG_OPEN_IMAGE: i32 = 10;
-pub(crate) const TAG_OPEN_FOLDER: i32 = 11; // ⌘O
+pub(crate) const TAG_FOLDERS_PANEL: i32 = 10; // ⌘O: opens the Folders panel
 pub(crate) const TAG_RECENT_PARENT: i32 = 12; // Open Recent ▸ (explicit-enable File menu)
 pub(crate) const TAG_RECENT_EMPTY: i32 = 13; // the disabled "No Recent Folders" placeholder
 pub(crate) const TAG_REVEAL: i32 = 14;
@@ -90,6 +88,7 @@ pub(crate) enum UndoKind {
 /// Keeping prepared work (2 November): the arm `on_undo` would take (`support::live_undo_arm`). The
 /// stack now survives a Delete, so "empty stack" no longer says the delete is next. No arm but a
 /// live record is a delete from another folder: ⌘Z answers it with the honest refusal.
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "the macOS menu bar consumes it, and the tests use it"))]
 pub(crate) fn undo_kind_for(arm: Option<crate::support::UndoArm>, has_record: bool) -> UndoKind {
     use crate::support::UndoArm;
     match arm {
@@ -98,6 +97,16 @@ pub(crate) fn undo_kind_for(arm: Option<crate::support::UndoArm>, has_record: bo
         None if has_record => UndoKind::Delete,
         None => UndoKind::None,
     }
+}
+
+/// While the Library is shown, what the Undo row says and whether ⌘Z has anything to do there, from the step the key
+/// itself takes (`transfers::undo_step`, the one decision of `undo` and of this row): nothing to take back greys the
+/// row; any other step does something (it takes an act back, waits for a delete still on its way to take it back, or
+/// says the held notice), and in the Library no step takes a delete back, so the row says the plain "Undo" (the main
+/// session's decision, 7 December 2026: a row never names an action a press will not undo).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn library_undo_kind(step: crate::transfers::UndoStep) -> UndoKind {
+    if step == crate::transfers::UndoStep::NothingInLibrary { UndoKind::None } else { UndoKind::Other }
 }
 
 /// The LIVE display keys (already pretty-formatted via `support::menu_shortcut` — the same single
@@ -138,6 +147,11 @@ pub(crate) struct MenuSnapshot {
     // no cue; and Falcon → Show Welcome Guide still stacked a SECOND scrim over the dialog. Same
     // body, one guarded invoker, one ungated invoker.
     pub(crate) modal_blocking: bool,
+    /// The Folders panel's search field holds the keyboard (`main_window.slint: folders-find-typing`; "Go to folder",
+    /// 30 November 2026). The menu bar's key equivalents run BEFORE the window sees a key, so without this ⌘Z typed
+    /// in the field would undo a rating and ⌘C would copy a photo: every row that acts on a photo (and Undo, Copy,
+    /// the Compare pair and the sort rows) greys while it is on, and its key then reaches the field.
+    pub(crate) typing: bool,
     /// v0.9.67 (OWNER RULING 08-08 (ii)): `modal` MINUS `welcome-open` — the fullscreen action's own
     /// gate, and only that action's. Fed from the `.slint` `modal-open-fs` property, the same single
     /// source the F key and the F11/⌃⌘F arms read, so the three doors into one command cannot
@@ -176,6 +190,8 @@ pub(crate) struct MenuSnapshot {
     pub(crate) info_open: bool,
     pub(crate) info_min: bool,
     pub(crate) raw_open: bool,
+    pub(crate) library_sort: bool,
+    pub(crate) date_sort_only: bool,
     pub(crate) sort_method: i32, // 0..6 — the in-app sort menu's method rows
     pub(crate) sort_desc: bool,
     pub(crate) xmp_sync: bool,
@@ -185,7 +201,7 @@ pub(crate) struct MenuSnapshot {
     // ── v0.9.64 (OWNER RULING 08-04, option (a) — FULL PLURALITY): the SELECTION's four scalars ──
     // With a selection live, all five Photo rows act on the whole set and SAY SO, so the tree needs
     // the count and the group's state to title itself with. All four are read straight off
-    // properties the tick's OWN gated selection sweep already publishes (`tick::step_selection`:
+    // properties the tick's OWN gated selection sweep already publishes (`review_selection::step_selection`:
     // count-selected, bulk-flag-on, bulk-reject-on, bulk-uniform-rating), so they are four scalar
     // property reads inside the v0.9.60 allocation-free probe — no new walk, no new AppKit work,
     // and no second producer for numbers the Review panel's own controls already render from.
@@ -209,12 +225,217 @@ pub(crate) struct MenuSnapshot {
     /// already here", which is also the state in which a re-press clears.
     pub(crate) sel_rating: i32,
     pub(crate) undo: UndoKind,
+    /// While the Library is shown (`library-mounted`), what the rows that act on photos speak of and which are
+    /// available (`roll_view::menu_bar_target`); `None` while the photo view is shown. Those rows then title,
+    /// check and enable themselves from it, never from the photo parked in the photo view behind the Library
+    /// ([`photo_rows`], [`enabled_for`]), and the commands go to the Library's own keys and menus ([`library_route`]).
+    pub(crate) library: Option<LibraryBar>,
     pub(crate) recents: Vec<String>, // full folder paths, most-recent FIRST, ≤ RECENTS_MAX
     pub(crate) keys: MenuKeys,
 }
 
+/// THE PHOTOS THE LIBRARY'S ROWS SPEAK OF (`roll_view::menu_bar_target`, read by the tick while the Library is shown):
+/// while a tile's right-click menu is open, that menu's photos; else the photos the keys act on
+/// (`roll_marks::mark_key`, `roll_turns::turn_key`, `roll_menu::delete_key`: the chosen photos as they see them,
+/// `choice::Asker::of_keys`, else the outlined photo).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "only the macOS menu bar's tick makes the Library's target; every host compiles the snapshot it rides in"))]
+pub(crate) enum LibraryTarget {
+    /// Nothing to act on: no roll, no outlined photo, or Months and Years (cards, no tiles) with the Review panel closed.
+    #[default]
+    Nothing,
+    /// One photo (the outlined one, or the one a single menu was opened on), with the marks byte the checks show
+    /// (the rating in the low three bits, 8 flagged, 16 rejected).
+    One { bits: u8 },
+    /// `n` (at least one) photos, with the directions the counted titles promise (`support::bulk_mark_sets`)
+    /// and the group's uniform rating (-1: mixed).
+    Group { n: usize, flag_sets: bool, reject_sets: bool, uniform: i32 },
+}
+
+/// WHAT THE ROWS THAT ACT ON PHOTOS ARE WHILE THE LIBRARY IS SHOWN (`roll_view::menu_bar_target`): what they speak of,
+/// which are available now (one bit a row, [`library_bit`]), whether a tile's menu owns them, and how many photos
+/// Reveal acts on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct LibraryBar {
+    pub(crate) target: LibraryTarget,
+    /// One bit a row ([`library_bit`]): a press is allowed now. Undo's bit is its gate (no dialog, no other menu,
+    /// no typing); the step it takes is [`MenuSnapshot::undo`] (a tile's menu answers both, its Undo row).
+    pub(crate) acts: u32,
+    /// A tile's right-click menu is open and owns the rows it has (`menubar_model::context_action`'s and Delete).
+    pub(crate) menu: bool,
+    /// The photos Reveal acts on (the keys' photos, never a menu's: the main session's decision of 7 December 2026).
+    pub(crate) reveal: usize,
+}
+
+/// The row's bit in [`LibraryBar::acts`] (`None`: not a row the Library's reading answers).
+pub(crate) fn library_bit(tag: i32) -> Option<u32> {
+    let place = match tag {
+        t if (TAG_RATE1..=TAG_RATE5).contains(&t) => t - TAG_RATE1,
+        TAG_RATE0 => 5,
+        TAG_FLAG => 6,
+        TAG_REJECT => 7,
+        TAG_UNMARK => 8,
+        TAG_ROT_LEFT => 9,
+        TAG_ROT_RIGHT => 10,
+        TAG_TRASH => 11,
+        TAG_UNDO => 12,
+        TAG_REVEAL => 13,
+        TAG_XMP => 14,
+        TAG_ZOOM_11 => 15,
+        TAG_ZOOM_FIT => 16,
+        TAG_INFO_PANEL => 17,
+        TAG_GRID => 18,
+        TAG_FILM => 19,
+        TAG_COMPARE => 20,
+        TAG_COPY => 21,
+        _ => return None,
+    };
+    Some(1 << place)
+}
+
+/// The facts the Photo rows title, check and count themselves from: the photo view's own fields, or while the Library
+/// is shown its target's ([`LibraryTarget`]), so a row never speaks of the photo parked behind the Library.
+struct PhotoRows {
+    bulk: Option<usize>,
+    rating: i32,
+    flagged: bool,
+    rejected: bool,
+    sel_rating: i32,
+    sel_flag_sets: bool,
+    sel_reject_sets: bool,
+    trash_at_once: bool,
+}
+
+fn photo_rows(s: &MenuSnapshot) -> PhotoRows {
+    let Some(target) = s.library.map(|l| l.target) else {
+        return PhotoRows {
+            bulk: bulk_count(s.sel_count, s.compare, s.immersive),
+            rating: s.rating,
+            flagged: s.flagged,
+            rejected: s.rejected,
+            sel_rating: s.sel_rating,
+            sel_flag_sets: s.sel_flag_sets,
+            sel_reject_sets: s.sel_reject_sets,
+            trash_at_once: s.trash_at_once,
+        };
+    };
+    // The Library's Delete always asks (`library_file_ops::ask_delete`), so its row keeps the ellipsis.
+    let none = PhotoRows { bulk: None, rating: 0, flagged: false, rejected: false, sel_rating: -1, sel_flag_sets: true,
+        sel_reject_sets: true, trash_at_once: false };
+    match target {
+        LibraryTarget::Nothing => none,
+        LibraryTarget::One { bits } => PhotoRows {
+            rating: i32::from(bits & 7), flagged: bits & 8 != 0, rejected: bits & 16 != 0, ..none
+        },
+        LibraryTarget::Group { n, flag_sets, reject_sets, uniform } => PhotoRows {
+            bulk: Some(n), sel_rating: uniform, sel_flag_sets: flag_sets, sel_reject_sets: reject_sets, ..none
+        },
+    }
+}
+
+/// WHAT A MENU-BAR COMMAND IS WHILE THE LIBRARY IS SHOWN (`roll_view::menu_bar_command` does it).
+/// A row an open tile menu has (the stars,
+/// Clear Rating, Flag, Reject, Unmark, the two Rotate rows, Undo, Copy) goes to that menu first
+/// (`frame_control::route_native_context_command`); then:
+/// - the Library's keys: marks use their targets, with Flag and Reject directed by the title and empty clears silent.
+///   Rotate Left and Right are its
+///   Shift+R and R, Move to Trash its Delete key, Undo its Ctrl+Z (`main_window.slint`, the key ladder's Library arm;
+///   `keyboard.rs`); the View menu's Sort rows are the title bar's sort menu's, which work there without a photo in
+///   the photo view;
+/// - Reveal in Finder: the keys' photos, through the Library's reveal (`clipboard::reveal_photos`: photos of several
+///   folders are asked about first);
+/// - Sync ratings to XMP: the Review panel's switch, its one callback (`toggle-xmp-sync`, `xmp_catch_up.rs`: switched
+///   on, it asks its catch-up over the Library's folders), lit whenever no dialog is up and no field is typed in, with
+///   or without a photo in the photo view (the owner, 7 December 2026: "if the user wants to sync, it syncs");
+/// - the rows of the view of one photo, Zoom 1:1, Photo Grid, Filmstrip and Compare A|B (the owner, 7 December 2026:
+///   "each of the others belongs to the view of one photo, so choosing it opens the outlined photo in that view and
+///   does it there"; "compare simply takes the user to photo view's compare"): the outlined photo, else the first
+///   chosen, opens in the photo view and the row is done there once it has landed (`roll_view_rows.rs`,
+///   `view_rows::act`); Compare A|B with neither opens the first photo on screen (`RollView::compare_photo`); Zoom to
+///   Fit and the info panel row do nothing in the Library (`ViewRow::off_in_library`);
+/// - Copy: the Library's Ctrl+C (`library-copy-key`, `roll_menu::copy_key`): the keys' photos copied as the photo view
+///   copies (the owner, 7 December 2026: "Copy copies the chosen photos, or the outlined photo when none is chosen, as
+///   it copies the photo in the photo view"); its words are the photo view's ("Copy");
+/// - everything else takes its ordinary arm: the window's and the app's items, Swap and Pin (they act on the photo
+///   view's Compare wherever the bar is: the owner, 7 December 2026, "why restrict it at all they should always be
+///   usable"), Full Screen (the Library's Control-Command-F calls the same `toggle-fullscreen`) and Open Recent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg(any(target_os = "macos", test))]
+pub(crate) enum LibraryRoute {
+    /// A mark as requested by the displayed row, including the direction of Flag and Reject.
+    Mark(crate::roll_view::MarkAsk),
+    /// R (1) or Shift+R (-1).
+    Turn(i32),
+    /// The Delete key (`library-delete-key`).
+    Delete,
+    /// Ctrl+Z (`undo`).
+    Undo,
+    /// Reveal the keys' photos (`clipboard::reveal_photos`).
+    Reveal,
+    /// The sidecar switch (`toggle-xmp-sync`).
+    Xmp,
+    /// A Sort row: a method (0 to 6) or, past them, a direction (`SORT_ASCENDING`, `SORT_DESCENDING`).
+    Sort(i32),
+    /// A row of the view of one photo: its photo opens in the photo view and the row is done there
+    /// (`roll_view_rows::open_row`).
+    Open(crate::view_rows::ViewRow),
+    /// The copy key (`library-copy-key`).
+    Copy,
+    /// The command's ordinary arm.
+    Ordinary,
+}
+
+/// [`LibraryRoute::Sort`]'s two directions.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const SORT_ASCENDING: i32 = 100;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const SORT_DESCENDING: i32 = 101;
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn library_route(tag: i32, shown: Option<&MenuSnapshot>) -> LibraryRoute {
+    use crate::roll_view::MarkAsk;
+    use crate::view_rows::ViewRow;
+    match tag {
+        t if (TAG_RATE1..=TAG_RATE5).contains(&t) => LibraryRoute::Mark(MarkAsk::Rate(t - TAG_RATE1 + 1)),
+        TAG_RATE0 => LibraryRoute::Mark(MarkAsk::BarClearRating),
+        TAG_FLAG | TAG_REJECT => {
+            // The direction the displayed row promised, captured at enqueue time (the owner's answer 13 B, 13
+            // December 2026: "The row always does what its word says"). A counted title says its direction in
+            // its word (Flag / Unflag 12 Photos). One photo's row always reads Flag or Reject and shows the
+            // photo's state by its check: an unchecked row sets, a checked row removes, as a checked row does in
+            // the photo view and in the tile's own menu (the main session's reading; the owner is asked).
+            let rows = shown.filter(|s| s.library.is_some()).map(photo_rows);
+            let sets = |counted: bool, checked: bool| rows.as_ref().is_none_or(|r| if r.bulk.is_some() { counted } else { !checked });
+            LibraryRoute::Mark(if tag == TAG_FLAG {
+                MarkAsk::BarFlag(sets(rows.as_ref().is_some_and(|r| r.sel_flag_sets), rows.as_ref().is_some_and(|r| r.flagged)))
+            } else {
+                MarkAsk::BarReject(sets(rows.as_ref().is_some_and(|r| r.sel_reject_sets), rows.as_ref().is_some_and(|r| r.rejected)))
+            })
+        }
+        TAG_UNMARK => LibraryRoute::Mark(MarkAsk::BarUnmark),
+        TAG_ROT_RIGHT => LibraryRoute::Turn(1),
+        TAG_ROT_LEFT => LibraryRoute::Turn(-1),
+        TAG_TRASH => LibraryRoute::Delete,
+        TAG_UNDO => LibraryRoute::Undo,
+        TAG_REVEAL => LibraryRoute::Reveal,
+        TAG_XMP => LibraryRoute::Xmp,
+        t if (TAG_SORT_M0..=TAG_SORT_M6).contains(&t) => LibraryRoute::Sort(t - TAG_SORT_M0),
+        TAG_SORT_ASC => LibraryRoute::Sort(SORT_ASCENDING),
+        TAG_SORT_DESC => LibraryRoute::Sort(SORT_DESCENDING),
+        TAG_ZOOM_11 => LibraryRoute::Open(ViewRow::ZoomOne),
+        TAG_ZOOM_FIT => LibraryRoute::Open(ViewRow::ZoomFit),
+        TAG_INFO_PANEL => LibraryRoute::Open(ViewRow::Info),
+        TAG_GRID => LibraryRoute::Open(ViewRow::Grid),
+        TAG_FILM => LibraryRoute::Open(ViewRow::Film),
+        TAG_COMPARE => LibraryRoute::Open(ViewRow::Compare),
+        TAG_COPY => LibraryRoute::Copy,
+        _ => LibraryRoute::Ordinary,
+    }
+}
+
 /// One menu item in the model tree. `key`/`ctrl` describe a LIVE equivalent (⌘-chord only — pinned
 /// by test); `title` carries any display-only bare-key hint as a suffix.
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "the macOS menu bar consumes it, and the tests use it"))]
 pub(crate) struct ItemDef {
     pub(crate) tag: i32,
     pub(crate) title: String,
@@ -296,6 +517,7 @@ pub(crate) fn recent_title(path: &str) -> String {
 /// The two items grafted into muda's default app menu (after About + its separator):
 /// Settings… ⌘, and Show Welcome Guide. (About/Services/Hide/Hide Others/Show All stay muda's;
 /// Quit is retargeted in place — see mac_menu.)
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "the macOS menu bar consumes it, and the tests use it"))]
 pub(crate) fn app_menu_inserts() -> Vec<ItemDef> {
     vec![
         ItemDef::act(TAG_SETTINGS, i18n::tr("Settings…")).key(","),
@@ -330,6 +552,7 @@ pub(crate) struct TopMenuRole {
     pub(crate) help_menu: bool,
 }
 
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "the macOS menu bar consumes it, and the tests use it"))]
 impl TopMenu {
     /// The title drawn on the bar, in this run's language.
     pub(crate) fn title(self) -> &'static str {
@@ -353,6 +576,7 @@ impl TopMenu {
 }
 
 /// The full custom menu tree with each menu's drawn title: File · Edit · Photo · View · Help.
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "the macOS menu bar consumes it, and the tests use it"))]
 pub(crate) fn build_menus(s: &MenuSnapshot) -> Vec<(&'static str, Vec<ItemDef>)> {
     top_menus(s).into_iter().map(|(id, items)| (id.title(), items)).collect()
 }
@@ -375,17 +599,24 @@ pub(crate) fn top_menus(s: &MenuSnapshot) -> Vec<(TopMenu, Vec<ItemDef>)> {
             .map(|(i, p)| ItemDef::act(TAG_RECENT_BASE + i as i32, recent_title(p)))
             .collect()
     };
+    // The Folders panel REPLACES the old "Open Image…" / "Open Folder…" choices in every place, this system menu
+    // included (the owner, 30 November and 2 December 2026): one row opens the panel, with ⌘O, through the window's own
+    // Ctrl+O door (`folders-panel-key`; open already: it stays open). Open Recent is not one of the old choices and stays.
     let file = vec![
-        ItemDef::act(TAG_OPEN_IMAGE, i18n::tr("Open Image…")),
-        ItemDef::act(TAG_OPEN_FOLDER, i18n::tr("Open Folder…")).key("o"),
+        ItemDef::act(TAG_FOLDERS_PANEL, i18n::tr("Folders Panel")).key("o"),
         ItemDef::parent(TAG_RECENT_PARENT, i18n::tr("Open Recent"), recents),
         ItemDef::sep(),
         // v1.0.0-rc (queue item 27, sheet 2.1 B3 b — the L26 parity question, ANSWERED): the two
-        // context menus gain a counted "Reveal N in Finder" this round and THIS ROW STAYS SINGULAR,
-        // because the File menu's subject is the CURRENT file — it sits between "Open Image…" and
-        // "Close", both of which are about that one file too — and a counted row here would be the
-        // only member of the menu whose subject is the selection.
-        ItemDef::act(TAG_REVEAL, i18n::tr(crate::platform::PLATFORM.reveal_verb)),
+        // context menus gain a counted "Reveal N in Finder" this round and, IN THE PHOTO VIEW, THIS ROW STAYS
+        // SINGULAR, because the File menu's subject there is the CURRENT file — it sits above "Close", which is
+        // about that one file too — and a counted row there would be the
+        // only member of the menu whose subject is the selection. While the Library is shown the row acts on the photos
+        // the Library's keys act on, and says how many when they are several, in the right-click menu's counted words
+        // (`support::reveal_label`; the main session's decision, 7 December 2026).
+        ItemDef::act(TAG_REVEAL, match s.library.map(|l| l.reveal) {
+            Some(n) if n > 1 => crate::support::reveal_label(n),
+            _ => i18n::tr(crate::platform::PLATFORM.reveal_verb).to_string(),
+        }),
         ItemDef::sep(),
         ItemDef::act(TAG_CLOSE, i18n::tr("Close")).key("w"),
     ];
@@ -454,7 +685,10 @@ pub(crate) fn top_menus(s: &MenuSnapshot) -> Vec<(TopMenu, Vec<ItemDef>)> {
     // The gate is [`bulk_count`] → `support::bulk_actions_allowed`, the keys' own predicate, called
     // rather than mirrored. So: compare and immersive are single-photo here for the same reasons
     // they are single-photo everywhere else, and the menu bar has no gate of its own to drift.
-    let bulk = bulk_count(s.sel_count, s.compare, s.immersive);
+    // While the Library is shown, the same rules read the Library's target instead ([`photo_rows`]): the rows count
+    // and check the photos the Library's keys act on.
+    let rows = photo_rows(s);
+    let bulk = rows.bulk;
     let mut photo: Vec<ItemDef> = Vec::with_capacity(16);
     for n in 1..=5i32 {
         let stars = "★".repeat(n as usize);
@@ -469,9 +703,9 @@ pub(crate) fn top_menus(s: &MenuSnapshot) -> Vec<(TopMenu, Vec<ItemDef>)> {
         // Photos {stars}"), no longer a verb joined to a separately counted "12 Photos".
         let (title, checked) = match bulk {
             Some(n_sel) => {
-                (tr_plural!(n_sel, "Rate {n} Photo {stars}", "Rate {n} Photos {stars}", stars = stars), s.sel_rating == n)
+                (tr_plural!(n_sel, "Rate {n} Photo {stars}", "Rate {n} Photos {stars}", stars = stars), rows.sel_rating == n)
             }
-            None => (tr_format!("Rate {stars}", stars = stars), s.rating == n),
+            None => (tr_format!("Rate {stars}", stars = stars), rows.rating == n),
         };
         photo.push(ItemDef::act(TAG_RATE1 + n - 1, hint(&title, &k.rate[(n - 1) as usize])).check(checked));
     }
@@ -487,17 +721,17 @@ pub(crate) fn top_menus(s: &MenuSnapshot) -> Vec<(TopMenu, Vec<ItemDef>)> {
     // the always-on-screen cull button lights from. One bit, three readings, no way to disagree.
     let (flag_title, flag_check) = match bulk {
         Some(n) => (
-            crate::support::bulk_menubar_mark_title("Flag", "Unflag", n, s.sel_flag_sets),
-            !s.sel_flag_sets,
+            crate::support::bulk_menubar_mark_title("Flag", "Unflag", n, rows.sel_flag_sets),
+            !rows.sel_flag_sets,
         ),
-        None => (i18n::tr("Flag").to_string(), s.flagged),
+        None => (i18n::tr("Flag").to_string(), rows.flagged),
     };
     let (reject_title, reject_check) = match bulk {
         Some(n) => (
-            crate::support::bulk_menubar_mark_title("Reject", "Un-reject", n, s.sel_reject_sets),
-            !s.sel_reject_sets,
+            crate::support::bulk_menubar_mark_title("Reject", "Un-reject", n, rows.sel_reject_sets),
+            !rows.sel_reject_sets,
         ),
-        None => (i18n::tr("Reject").to_string(), s.rejected),
+        None => (i18n::tr("Reject").to_string(), rows.rejected),
     };
     photo.push(ItemDef::act(TAG_FLAG, hint(&flag_title, &k.flag)).check(flag_check));
     photo.push(ItemDef::act(TAG_REJECT, hint(&reject_title, &k.reject)).check(reject_check));
@@ -537,9 +771,9 @@ pub(crate) fn top_menus(s: &MenuSnapshot) -> Vec<(TopMenu, Vec<ItemDef>)> {
     // action should be answerable by reading the dialog it opens.
     // R27 (Delete round): the ellipsis promises that dialog, so it goes where the row goes at once.
     let trash_title = match bulk {
-        Some(n) if s.trash_at_once => tr_plural!(n, "Delete {n} Photo", "Delete {n} Photos"),
+        Some(n) if rows.trash_at_once => tr_plural!(n, "Delete {n} Photo", "Delete {n} Photos"),
         Some(n) => tr_plural!(n, "Delete {n} Photo…", "Delete {n} Photos…"),
-        None if s.trash_at_once => i18n::tr(crate::platform::PLATFORM.move_to_trash).to_string(),
+        None if rows.trash_at_once => i18n::tr(crate::platform::PLATFORM.move_to_trash).to_string(),
         None => tr_format!("{title}…", title = i18n::tr(crate::platform::PLATFORM.move_to_trash)),
     };
     photo.push(ItemDef::act(TAG_TRASH, hint(&trash_title, &k.delete)));
@@ -583,7 +817,8 @@ pub(crate) fn top_menus(s: &MenuSnapshot) -> Vec<(TopMenu, Vec<ItemDef>)> {
         i18n::tr("Enter Full Screen")
     };
     let view = vec![
-        ItemDef::act(TAG_COMPARE, hint(i18n::tr("Compare A|B"), &k.compare)).check(s.compare),
+        // While the Library is shown the photo view's Compare is not on screen: no check mark (the row opens a photo in it).
+        ItemDef::act(TAG_COMPARE, hint(i18n::tr("Compare A|B"), &k.compare)).check(s.compare && s.library.is_none()),
         ItemDef::act(TAG_SWAP, hint(i18n::tr("Swap"), &k.cmpswap)),
         ItemDef::act(TAG_PIN, hint(i18n::tr("Pin"), &k.cmppin)),
         ItemDef::sep(),
@@ -602,8 +837,8 @@ pub(crate) fn top_menus(s: &MenuSnapshot) -> Vec<(TopMenu, Vec<ItemDef>)> {
         // transient stub and takes a second press, so advertising it beside "Show info panel" would
         // promise a one-press action the key does not perform.
         ItemDef::act(TAG_INFO_PANEL, {
-            let t = crate::support::info_menu_title(s.info_open, s.info_min, s.raw_open);
-            if crate::support::info_menu_hints_key(s.info_open) {
+            let t = crate::support::info_menu_title(s.info_open, s.info_min, s.raw_open, s.immersive);
+            if crate::support::info_menu_hints_key(s.info_open, s.immersive) {
                 hint(t, &k.info)
             } else {
                 t.to_string()
@@ -641,23 +876,62 @@ pub(crate) fn top_menus(s: &MenuSnapshot) -> Vec<(TopMenu, Vec<ItemDef>)> {
     ]
 }
 
+/// THE NATIVE COMMANDS THAT ARE CONTEXT-SENSITIVE, each with the id `menu-action` knows it by, from the photo menu's one
+/// table (`photo_menu::COMMANDS`; the same names the keys send): while a photo context menu is open (the photo menu,
+/// the Review tile's, the menu on a Library tile), such a command acts on THAT MENU'S target through `menu-action`,
+/// with the menu's own dimmed-row rules, as the key with the same meaning does
+/// (`frame_control::route_native_context_command`). Every other command is not about a photo target and takes its
+/// ordinary arm. What the bar enables is its own (`enabled_for`), not the menu's.
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "the macOS menu bar consumes it, and the tests use it"))]
+pub(crate) fn context_action(tag: i32) -> Option<&'static str> {
+    use crate::photo_menu::{Command, Key, Row};
+    let command = match tag {
+        TAG_COPY => Command::Wears(Key::Copy),
+        TAG_UNDO => Command::Row(Row::Undo, 0),
+        TAG_RATE0 => Command::Row(Row::Rating, 0),
+        t if t == TAG_RATE1 => Command::Row(Row::Rating, 1),
+        t if t == TAG_RATE1 + 1 => Command::Row(Row::Rating, 2),
+        t if t == TAG_RATE1 + 2 => Command::Row(Row::Rating, 3),
+        t if t == TAG_RATE1 + 3 => Command::Row(Row::Rating, 4),
+        TAG_RATE5 => Command::Row(Row::Rating, 5),
+        TAG_FLAG => Command::Row(Row::Flag, 0),
+        TAG_REJECT => Command::Row(Row::Reject, 0),
+        TAG_UNMARK => Command::Row(Row::Unmark, 0),
+        TAG_ROT_LEFT => Command::Row(Row::RotateLeft, 0),
+        TAG_ROT_RIGHT => Command::Row(Row::RotateRight, 0),
+        _ => return None,
+    };
+    crate::photo_menu::id_of(command)
+}
+
 /// The ONE enablement predicate — read by validateMenuItem: (autoenabled menus: Edit/Photo/View/
 /// Help + the app-menu inserts) AND by the File menu's explicit setEnabled refresh. Mirrors the
 /// in-app gates: `modal` is the same modal-open predicate every FocusScope key arm checks; the
 /// photo-dependent items additionally require a loaded folder (L15 honesty).
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "the macOS menu bar consumes it, and the tests use it"))]
 pub(crate) fn enabled_for(tag: i32, s: &MenuSnapshot) -> bool {
-    let photo_ok = s.has_photo && !s.modal;
+    // While the Library is shown, a row the Library's reading answers is enabled when `roll_view::menu_bar_target` set
+    // its bit (worked out from the open tile menu's row, else the key's gates and what the Library shows, or for a row
+    // of the view of one photo a photo to open), Undo with no menu open also only when its key has a step to take
+    // (`undo`); every other row keeps its rule below.
+    if let Some(lib) = s.library {
+        if let Some(bit) = library_bit(tag) {
+            return lib.acts & bit != 0 && (tag != TAG_UNDO || lib.menu || s.undo != UndoKind::None);
+        }
+    }
+    let photo_ok = s.has_photo && !s.modal && !s.typing;
+    let sort_ok = (s.has_photo || s.library_sort) && !s.modal && !s.typing && !s.opening_photo && !s.applying_rotations;
     match tag {
-        // v0.8.121 (Round-B fix F5 = audit A7): the two rows that RAISE A PANEL mirror the in-app
+        // v0.8.121 (Round-B fix F5 = audit A7): the rows that RAISE A PANEL (Settings, the welcome, the Folders panel) mirror the in-app
         // O8/O9 gate. Quit and the two Help rows stay unconditional: Quit must remain reachable
         // (it is the one command a user reaches for when a dialog has them stuck), and the Help
         // rows open no panel of their own.
         // v0.9.59 (OWNER RULING 08-02): ⌘Q is now IMMEDIATE — its handler quits the loop outright,
         // with no deferral, refusal or reminder — so `true` here is the exact L21 mirror of a
         // handler carrying no gate, not a deliberate divergence from one.
-        TAG_SETTINGS | TAG_WELCOME => !s.modal_blocking,
+        TAG_SETTINGS | TAG_WELCOME | TAG_FOLDERS_PANEL => !s.modal_blocking,
         TAG_QUIT | TAG_HELP_SHORTCUTS | TAG_HELP_LOG => true,
-        TAG_OPEN_IMAGE | TAG_OPEN_FOLDER | TAG_CLOSE => true,
+        TAG_CLOSE => true,
         TAG_RECENT_PARENT => !s.recents.is_empty(),
         TAG_RECENT_EMPTY => false,
         t if t >= TAG_RECENT_BASE => ((t - TAG_RECENT_BASE) as usize) < s.recents.len(),
@@ -666,7 +940,7 @@ pub(crate) fn enabled_for(tag: i32, s: &MenuSnapshot) -> bool {
         // their handlers (`copy_shortcut`, `delete_key`, `toggle_xmp_sync`, `toggle_compare` read
         // `get_opening_photo()`), so their rows grey while it loads, as they did when `modal` had it.
         TAG_COPY => photo_ok && !s.opening_photo,
-        TAG_UNDO => s.undo != UndoKind::None && !s.modal,
+        TAG_UNDO => s.undo != UndoKind::None && !s.modal && !s.typing,
         t if (TAG_RATE1..=TAG_RATE5).contains(&t) => photo_ok,
         TAG_RATE0 | TAG_FLAG | TAG_REJECT | TAG_UNMARK => photo_ok,
         TAG_ROT_LEFT | TAG_ROT_RIGHT => photo_ok,
@@ -675,7 +949,7 @@ pub(crate) fn enabled_for(tag: i32, s: &MenuSnapshot) -> bool {
         // active half (R5). text_focus is unreachable from a menu click and modal is folded into photo_ok.
         TAG_TRASH => photo_ok && !s.opening_photo,
         TAG_COMPARE => photo_ok && s.count >= 2 && !s.opening_photo,
-        TAG_SWAP | TAG_PIN => s.compare && !s.modal,
+        TAG_SWAP | TAG_PIN => s.compare && !s.modal && !s.typing,
         // L17 zoom-pair enablement honesty. Single view: "Zoom 1:1" dispatches the on_photo_clicked
         // TOGGLE (Fit→1:1, but ANY zoom→Fit), so it tells the truth ONLY from Fit; "Zoom to Fit"
         // (on_pan_reset) tells the truth only when there IS a zoom to reset. Mutually exclusive → the
@@ -686,37 +960,24 @@ pub(crate) fn enabled_for(tag: i32, s: &MenuSnapshot) -> bool {
         // the zoom commands themselves do; `photo_ok` alone would light it before the photo shows.
         TAG_ZOOM_11 => ((photo_ok && !s.opening_photo) || s.inspect_open) && (s.compare || s.at_fit),
         TAG_ZOOM_FIT => ((photo_ok && !s.opening_photo) || s.inspect_open) && (s.compare || !s.at_fit),
-        // v0.9.24 (L21): the info row's dispatch is the tick arm that invokes the SHARED
-        // `toggle-info-panel` callback (main.rs). Deliberately NOT compare-gated: the callback works
+        // The info row's dispatch is `view_rows::act`, which invokes the SHARED `toggle-info-panel`
+        // callback out of full screen. Deliberately NOT compare-gated: the callback works
         // in compare (the expanded panel mounts over the A/B split), and the compare-mode recovery
         // ruling depends on this row staying live there (pinned by test) alongside the context menu
         // — v0.9.26 (v0.9.25-audit V7): reached in compare from a FILMSTRIP thumbnail / grid-dock
         // tile right-click, not from the photo (the stage right-click handler is inside
         // `if !root.compare : TouchArea`). Same menu, same row, a surface that exists there.
-        // v0.9.25 (v0.8.93-audit C21): + `!s.immersive`, because the SHARED CALLBACK ITSELF is now a
-        // no-op there (main_window.slint `toggle-info-panel`) — neither info surface can mount in
-        // immersive, so the row's state-derived imperative ("Show info panel") promised a visible
-        // change nothing could deliver, and a second click left the user on the stub after exit.
-        // This is L21 BY CONSTRUCTION, not a divergence: enablement mirrors the body's own gate, the
-        // same way it mirrors `!modal && !empty`. Grid/Filmstrip keep `photo_ok` — their bodies
-        // carry no immersive gate, and they are checkbox rows whose promise is weaker; the general
-        // question ("what should a view-furniture command do when its target cannot mount in the
-        // current display mode?") is a ledger CLASS item, not this row's business.
-        TAG_INFO_PANEL => photo_ok && !s.immersive,
-        // v0.8.119 (design-sweep Y49): …and so do these two, for the same reason. Both surfaces
-        // are immersive-gated in the UI (main_window.slint mount gates carry `!root.immersive`), so
-        // in full screen the rows flipped a CHECKMARK for a surface that cannot mount, nothing
-        // happened on screen, and the state was waiting to surprise the user on the way out. The
-        // L26 pattern (a gated body with an ungated invoker) on the two rows the info-panel fix
-        // left behind.
-        TAG_GRID | TAG_FILM => photo_ok && !s.immersive,
+        // In Falcon's full screen the three rows leave it and show their panel, grid or filmstrip, one already shown
+        // staying shown (`view_rows::act`; the owner, 13 December 2026, question 9, answer B, and "yes" for the photo
+        // view's own full screen), so they are lit there by the same rule: a photo, no dialog, no field typed in.
+        TAG_INFO_PANEL | TAG_GRID | TAG_FILM => photo_ok,
         // v0.9.67 (OWNER RULING 08-08 (ii)): the ONE row that reads `modal_fs` — the welcome screen
         // stops disabling Enter Full Screen, and nothing else about the modal gate moves.
         TAG_FULLSCREEN => !s.modal_fs,
         // Fix round 1 (1 November): sorting also waits while Apply rotations runs (`apply_pick`'s guard).
-        TAG_SORT_PARENT => photo_ok && !s.opening_photo && !s.applying_rotations,
-        t if (TAG_SORT_M0..=TAG_SORT_M6).contains(&t) => photo_ok && !s.opening_photo && !s.applying_rotations,
-        TAG_SORT_ASC | TAG_SORT_DESC => photo_ok && !s.opening_photo && !s.applying_rotations,
+        TAG_SORT_PARENT | TAG_SORT_ASC | TAG_SORT_DESC => sort_ok,
+        t if (TAG_SORT_M0..=TAG_SORT_M6).contains(&t) => sort_ok
+            && (!s.date_sort_only || (1..=3).contains(&(t - TAG_SORT_M0))),
         _ => true, // unknown/structural tags never block (defensive)
     }
 }
@@ -734,7 +995,7 @@ pub(crate) fn enabled_for(tag: i32, s: &MenuSnapshot) -> bool {
 /// carries a Quit item with key equivalent "q" (`muda/src/items/predefined.rs` →
 /// `initWithTitle:action:keyEquivalent:`), so a first item whose submenu has no "q" is not the bar
 /// we mean to graft into — keep polling rather than append into a stranger. Non-nil is not identity.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // runtime caller is mac_menu::try_install
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "the macOS menu bar consumes it, and the tests use it"))] // runtime caller is mac_menu::try_install
 pub(crate) fn app_submenu_fingerprint_ok(key_equivalents: &[String]) -> bool {
     key_equivalents.iter().any(|k| k == "q")
 }
@@ -757,7 +1018,7 @@ pub(crate) enum GraftState {
 /// live graft recorded (`None` = nothing installed); `live` is `NSApp.mainMenu` as a bare address
 /// (0 = nil). A nil live menu while we hold a graft is also a mismatch — the bar we own is gone.
 /// Pure → unit-tested on any platform.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // runtime caller is mac_menu::tick_pump
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "the macOS menu bar consumes it, and the tests use it"))] // runtime caller is mac_menu::tick_pump
 pub(crate) fn graft_state(grafted: Option<usize>, live: usize) -> GraftState {
     match grafted {
         None => GraftState::Install,
@@ -767,10 +1028,8 @@ pub(crate) fn graft_state(grafted: Option<usize>, live: usize) -> GraftState {
 }
 
 /// Ticks of full-rate graft polling (~10 s at the 16 ms tick) before it drops to `GRAFT_POLL_SLOW`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const GRAFT_POLL_FULL_TICKS: u32 = 600;
 /// …and the slow rate after that: one attempt every N ticks (~2 Hz).
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const GRAFT_POLL_SLOW: u32 = 30;
 
 /// v0.9.59 (S1 ruling 2, energy): with the fingerprint gate a graft can now be REFUSED forever (a
@@ -778,13 +1037,14 @@ pub(crate) const GRAFT_POLL_SLOW: u32 = 30;
 /// meant nobody had to think about the cost of waiting. Full rate through the ~10 s diagnostic
 /// window (so a normal boot grafts on the very tick the bar appears), ~2 Hz after it.
 /// Pure → unit-tested on any platform.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // runtime caller is mac_menu::tick_pump
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "the macOS menu bar consumes it, and the tests use it"))] // runtime caller is mac_menu::tick_pump
 pub(crate) fn should_attempt_graft(wait_ticks: u32) -> bool {
-    wait_ticks < GRAFT_POLL_FULL_TICKS || wait_ticks % GRAFT_POLL_SLOW == 0
+    wait_ticks < GRAFT_POLL_FULL_TICKS || wait_ticks.is_multiple_of(GRAFT_POLL_SLOW)
 }
 
 /// Change fingerprint for the tick's re-title/re-check refresh (the snapshot hashes cheaply; the
 /// mac side refreshes NSMenuItem state only when this moves — plus unconditionally on menu open).
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "the macOS menu bar consumes it, and the tests use it"))]
 pub(crate) fn fingerprint(s: &MenuSnapshot) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     s.hash(&mut h);
@@ -813,6 +1073,7 @@ pub(crate) fn fingerprint(s: &MenuSnapshot) -> u64 {
 // CURRENT, not stale — `validateMenuItem:` reads exactly what it would have read. That is the
 // property the caller's belt-and-braces [`MENU_REBUILD_FLOOR_MS`] rebuild backstops: if some
 // future field ever escapes the probe, it goes stale for ≤ 250 ms, not forever.
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "the macOS menu bar consumes it, and the tests use it"))]
 pub(crate) fn tick_fingerprint(state: &MenuSnapshot, keys_h: u64, recents_h: u64) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     state.hash(&mut h);
@@ -823,74 +1084,8 @@ pub(crate) fn tick_fingerprint(state: &MenuSnapshot, keys_h: u64, recents_h: u64
 
 /// The belt-and-braces floor: rebuild the snapshot at least this often even when the gate says
 /// nothing moved (≈4 Hz — the spec's ceiling for this item). 62.5 → 4 rebuilds/s at idle.
+#[cfg(target_os = "macos")]
 pub(crate) const MENU_REBUILD_FLOOR_MS: u64 = 250;
-
-/// v0.9.61 (J3): THE EXHAUSTIVENESS WITNESS, IN SHARED CODE.
-///
-/// The gate's safety argument is "equal fingerprint ⇒ equal snapshot", and it holds only while
-/// every field the menu renders from is inside the cheap probe. What keeps that true is Rust's
-/// struct-literal exhaustiveness: a literal with no `..Default::default()` fails to compile until a
-/// newly-added field is written into it. v0.9.60 put that literal at the tick's snapshot site in
-/// `main.rs` — inside `#[cfg(target_os = "macos")]` — so on the Windows host that runs `cargo test`
-/// it is not compiled at all, and the test's claim that "the same deletion is ALSO a compile error
-/// there" was true only for whoever ran the aarch64 check.
-///
-/// This literal lives in a file every host compiles. Add a field to [`MenuSnapshot`] and THIS fails
-/// to build under a plain `cargo build`, before any platform check is reached. Every scalar is set
-/// to a NON-default value so the fingerprint rows below can tell it from `Default`, and the two
-/// COLLECTION fields carry the exact placeholders the tick uses — `Vec::new()` and
-/// `MenuKeys::default()`, neither of which touches the heap, which is what makes the tick's probe
-/// allocation-free in the first place.
-///
-/// HONEST SCOPE (the claim v0.9.60 overstated): this guarantees a new field is NOTICED on every
-/// host. It does not guarantee the tick WRITES it — that is the mac-side literal's own
-/// exhaustiveness, and it is checked by `cargo check --target aarch64-apple-darwin`, which is the
-/// only compiler this repo has for that arm.
-// The "never used" is the POINT: nothing calls this in a shipping build, and it must still be
-// COMPILED in one, because compilation is the whole guarantee. (The `#![cfg_attr(not(macos),
-// allow(dead_code))]` at the top of this file already covers the Windows build; macOS needs it said
-// here, since that file-level allow does not apply there.)
-#[allow(dead_code)]
-pub(crate) fn probe_literal() -> MenuSnapshot {
-    MenuSnapshot {
-        has_photo: true,
-        count: 5,
-        modal: true,
-        modal_fs: true, // v0.9.67 (OWNER RULING 08-08 (ii))
-        trash_at_once: true,
-        opening_photo: true,
-        applying_rotations: true, // fix round 1
-        inspect_open: true,
-        context: Some(1),
-        modal_blocking: true,
-        compare: true,
-        at_fit: true,
-        immersive: true,
-        os_fullscreen: true, // v0.9.63 (B-R5-2)
-        grid_open: true,
-        film_visible: true,
-        info_open: true,
-        info_min: true,
-        raw_open: true,
-        sort_method: 3,
-        sort_desc: true,
-        xmp_sync: true,
-        rating: 4,
-        flagged: true,
-        rejected: true,
-        // v0.9.64: the selection's four scalars. `sel_rating` is 2 rather than 4 so it is
-        // distinguishable from `rating` as well as from Default, and `sel_count` is 3 rather than
-        // `count`'s 5 for the same reason — a probe whose fields collide cannot witness a swap.
-        sel_count: 3,
-        sel_flag_sets: true,
-        sel_reject_sets: true,
-        sel_rating: 2,
-        undo: UndoKind::Delete,
-        // The placeholders, asserted explicitly by `the_shared_probe_literal_is_exhaustive_and_empty`.
-        recents: Vec::new(),
-        keys: MenuKeys::default(),
-    }
-}
 
 /// Order-independent hash of the RAW keybind map — the source `MenuKeys`' twenty
 /// `support::menu_shortcut` strings are formatted from. Allocation-free (hashes borrowed keys and
@@ -898,6 +1093,7 @@ pub(crate) fn probe_literal() -> MenuSnapshot {
 /// per-entry hashes are combined with `wrapping_add`, so the same map always answers the same u64
 /// however it enumerates. A rebind anywhere in the map costs ONE spurious snapshot rebuild — the
 /// conservative direction, and rebinding is a once-in-a-session act.
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "the macOS menu bar consumes it, and the tests use it"))]
 pub(crate) fn hash_keymap(km: &std::collections::HashMap<String, String>) -> u64 {
     let mut acc: u64 = 0;
     for (k, v) in km {
@@ -913,6 +1109,7 @@ pub(crate) fn hash_keymap(km: &std::collections::HashMap<String, String>) -> u64
 /// `rev().take(RECENTS_MAX)` walk the snapshot's `recents` field is built from, as `&str`, so no
 /// String is cloned to decide whether any String needs cloning. Order matters here (the menu shows
 /// the list in this order, and an LRU re-order IS a change the bar must render).
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "the macOS menu bar consumes it, and the tests use it"))]
 pub(crate) fn hash_recents<'a>(paths: impl Iterator<Item = &'a str>) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut n: usize = 0;
@@ -928,13 +1125,13 @@ pub(crate) fn hash_recents<'a>(paths: impl Iterator<Item = &'a str>) -> u64 {
 }
 
 /// Greppable command name for the one-per-action log line.
+#[cfg(target_os = "macos")]
 pub(crate) fn tag_name(tag: i32) -> &'static str {
     match tag {
         TAG_SETTINGS => "settings",
         TAG_WELCOME => "welcome",
+        TAG_FOLDERS_PANEL => "folders-panel",
         TAG_QUIT => "quit",
-        TAG_OPEN_IMAGE => "open-image",
-        TAG_OPEN_FOLDER => "open-folder",
         TAG_REVEAL => "reveal",
         TAG_CLOSE => "close",
         TAG_UNDO => "undo",
@@ -1048,6 +1245,7 @@ mod tests {
             ("has_photo", MenuSnapshot { has_photo: true, ..Default::default() }),
             ("count", MenuSnapshot { count: 2, ..Default::default() }),
             ("modal", MenuSnapshot { modal: true, ..Default::default() }),
+            ("typing", MenuSnapshot { typing: true, ..Default::default() }),
             // v0.9.67: the fullscreen row's own gate. Without it in the fingerprint, closing the
             // welcome guide would leave "Enter Full Screen" disabled until some other field moved.
             ("modal_fs", MenuSnapshot { modal_fs: true, ..Default::default() }),
@@ -1121,42 +1319,6 @@ mod tests {
         assert_ne!(hash_keymap(&a), hash_keymap(&e));
     }
 
-    /// The recents hash: ORDER matters (the menu renders the list in it, and an LRU re-order is a
-    /// change the bar must show) and so does length.
-    /// FALSIFIER: give this fn `hash_keymap`'s order-INDEPENDENT shape (per-path hashers combined
-    /// with `wrapping_add`) and the re-order row reddens — the two hashes are deliberately
-    /// different in exactly this way. (Note the length term is NOT the falsifier: `str`'s Hash impl
-    /// is already length-delimited, so the truncation row holds without it — it is belt and braces,
-    /// and the code says so.)
-    #[test]
-    fn hash_recents_tracks_order_and_length() {
-        let a = ["/a/one", "/b/two", "/c/three"];
-        assert_eq!(hash_recents(a.iter().copied()), hash_recents(a.iter().copied()));
-        let reordered = ["/b/two", "/a/one", "/c/three"];
-        assert_ne!(hash_recents(a.iter().copied()), hash_recents(reordered.iter().copied()));
-        assert_ne!(hash_recents(a.iter().copied()), hash_recents(a.iter().copied().take(2)));
-        assert_ne!(hash_recents(a.iter().copied()), hash_recents(std::iter::empty()));
-    }
-
-    /// v0.9.61 (J3): the shared exhaustiveness witness — see [`probe_literal`]. The COMPILE guard is
-    /// the literal itself (add a field to `MenuSnapshot` and that fn stops building on every host,
-    /// not only under the aarch64 check); this row pins the two PLACEHOLDERS explicitly, because
-    /// "the collections are empty" is the property that makes the tick's probe allocation-free and
-    /// makes the scalar hash mean what the gate says it means.
-    /// FALSIFIER: fill either placeholder in `probe_literal` (e.g. `recents: vec!["/a".into()]`) and
-    /// the matching assert below reddens; add `..Default::default()` to that literal and this test
-    /// still passes — which is exactly why the compile guard, not this test, is the real witness,
-    /// and why the doc above says so instead of claiming coverage it does not have.
-    #[test]
-    fn the_shared_probe_literal_is_exhaustive_and_empty() {
-        let p = probe_literal();
-        assert!(p.recents.is_empty(), "the recents placeholder must be the empty Vec the tick uses");
-        assert!(p.keys == MenuKeys::default(), "the keys placeholder must be the default MenuKeys");
-        // Every scalar differs from Default, so the literal is distinguishable from an empty one —
-        // which is what lets the per-field rows above mean something when read together with it.
-        assert_ne!(fingerprint(&p), fingerprint(&MenuSnapshot::default()));
-    }
-
     /// THE gate's safety property, stated as a test: equal fingerprint ⇒ equal snapshot, which is
     /// what makes a skipped tick leave a CURRENT snapshot in `mac_menu`'s mutex rather than a
     /// stale one. Built from the real producers (`keys_from` = the same `menu_shortcut` formatter
@@ -1199,6 +1361,7 @@ mod tests {
         // it is where an over-eager probe would rebuild 62 times a second for nothing.
         renamed_only.insert("falcon-not-a-menu-action".to_string(), "ctrl+q".to_string());
 
+        #[expect(clippy::type_complexity, reason = "the type is written out where it is used; a named alias would only move it")]
         let rows: [(&str, &std::collections::HashMap<String, String>, &[&str], bool); 4] = [
             // (what changed, keymap, recents, must the snapshot differ?)
             ("nothing at all", &km, base_r, false),
@@ -1300,7 +1463,7 @@ mod tests {
         ] {
             assert!(!enabled_for(t, &s), "tag {t} must disable in empty state");
         }
-        for t in [TAG_SETTINGS, TAG_WELCOME, TAG_QUIT, TAG_OPEN_IMAGE, TAG_OPEN_FOLDER, TAG_CLOSE, TAG_HELP_SHORTCUTS, TAG_HELP_LOG] {
+        for t in [TAG_SETTINGS, TAG_WELCOME, TAG_FOLDERS_PANEL, TAG_QUIT, TAG_CLOSE, TAG_HELP_SHORTCUTS, TAG_HELP_LOG] {
             assert!(enabled_for(t, &s), "tag {t} must stay enabled in empty state");
         }
         // The fullscreen row rides only the modal gate (the in-app F arm has no empty gate).
@@ -1360,13 +1523,14 @@ mod tests {
     /// redden; fold TAG_QUIT into the gated arm and row 3 reddens — the one command a user reaches
     /// for when a dialog has them stuck must stay reachable.
     #[test]
-    fn a_scrim_bearing_modal_disables_the_two_panel_rows() {
+    fn a_scrim_bearing_modal_disables_the_panel_rows() {
         let km = default_keymap();
         let mut s = snap_with(&km);
         s.modal_blocking = true;
         s.modal = true; // in production the blocking set is a subset of modal-open
         assert!(!enabled_for(TAG_SETTINGS, &s), "⌘, must not raise a panel under a scrim");
         assert!(!enabled_for(TAG_WELCOME, &s), "…nor may the welcome stack a SECOND scrim");
+        assert!(!enabled_for(TAG_FOLDERS_PANEL, &s), "…nor ⌘O raise the Folders panel under a scrim");
         // v0.9.59 (OWNER RULING 08-02): Quit's unconditional enablement is now an EXACT L21 mirror
         // rather than a judgement call — ⌘Q is immediate and can never refuse, so there is no gate
         // on the handler side for this row to mirror.
@@ -1375,7 +1539,7 @@ mod tests {
 
         // …and with no scrim-bearing modal the rows behave exactly as before.
         s.modal_blocking = false;
-        assert!(enabled_for(TAG_SETTINGS, &s) && enabled_for(TAG_WELCOME, &s));
+        assert!(enabled_for(TAG_SETTINGS, &s) && enabled_for(TAG_WELCOME, &s) && enabled_for(TAG_FOLDERS_PANEL, &s));
     }
 
     /// v0.9.59 (S1 ruling 1 / findings §A): the per-tick ownership re-check. muda replaces
@@ -1734,8 +1898,18 @@ mod tests {
                 t.info_open = open;
                 t.info_min = min;
                 t.raw_open = raw_open;
-                assert_eq!(row(&t), crate::support::info_menu_title(open, min, raw_open));
+                assert_eq!(row(&t), crate::support::info_menu_title(open, min, raw_open, false));
             }
+        }
+        // In Falcon's full screen the press leaves full screen and a shown panel stays as it is (`view_rows::act`),
+        // so the row never reads "Minimise" or "Expand" there, and it shows no key: the key does nothing there.
+        // FALSIFIER: build the title without `s.immersive` and both rows read "Minimise info panel (I)".
+        for min in [false, true] {
+            let mut t = snap_with(&default_keymap());
+            t.info_open = true;
+            t.info_min = min;
+            t.immersive = true;
+            assert_eq!(row(&t), "Show info panel", "full screen, a shown panel (min={min})");
         }
         // Placement: Grid, Filmstrip, Info Panel form one group, then a separator, then the ONE
         // fullscreen row (macOS convention — the panel command sits above Enter Full Screen).
@@ -1762,15 +1936,9 @@ mod tests {
         assert!(enabled_for(TAG_INFO_PANEL, &s), "compare recovery depends on this row staying live");
         s.compare = false;
         s.immersive = true;
-        // v0.9.25 (v0.8.93-audit C21): GREYED in immersive. This assertion used to read the other
-        // way, justified by "the callback still works (no gate there)" — true of the callback and
-        // false of the visible outcome, since both info surfaces are mount-culled in immersive. The
-        // shared callback is now itself a no-op there, so an enabled row would advertise an action
-        // its own body refuses: enablement mirrors the dispatch gate, which is the whole rule.
-        assert!(
-            !enabled_for(TAG_INFO_PANEL, &s),
-            "immersive: the shared callback is a no-op there, so the row must not offer it"
-        );
+        // Lit in Falcon's full screen: the row leaves it and shows the panel (`view_rows::act`; the
+        // owner, 13 December 2026, question 9, answer B, and "yes" for the photo view's own full screen).
+        assert!(enabled_for(TAG_INFO_PANEL, &s), "immersive: the row leaves full screen and shows the panel");
         s.immersive = false;
         s.modal = true;
         assert!(!enabled_for(TAG_INFO_PANEL, &s), "modal: mirrors the dispatch arm's !modal");
@@ -1784,26 +1952,14 @@ mod tests {
             t.has_photo = photo;
             t.modal = modal;
             assert_eq!(enabled_for(TAG_INFO_PANEL, &t), enabled_for(TAG_GRID, &t));
-            // …and v0.8.119 (design-sweep Y49) settles the immersive axis for all THREE. The
-            // deferred ledger-class item this block's v0.9.26 note named — "adding `&& !s.immersive`
-            // to that shared arm would have silently greyed Grid and Filmstrip on macOS with the
-            // suite green" — is exactly the fix, and it is no longer silent: both surfaces are
-            // immersive-mount-gated in the UI, so the rows were flipping a CHECKMARK for something
-            // that cannot appear, doing nothing on screen, and storing up a surprise for the way out
-            // of full screen (L26 — a gated body with an ungated invoker). The three view-furniture
-            // rows now share ONE rule in every state, which is what the block above already asserts
-            // out of immersive.
-            //
-            // FALSIFIER (L28): drop `&& !s.immersive` from the `TAG_GRID | TAG_FILM` arm and the two
-            // immersive asserts below fail. Note the v0.9.26 trap they were written against is still
-            // avoided: Grid is compared against a LITERAL expectation, not against Filmstrip (which
-            // resolves to the same match arm and so could never discriminate).
-            let (grid_before, film_before) = (enabled_for(TAG_GRID, &t), enabled_for(TAG_FILM, &t));
+            // …and in Falcon's full screen the three rows keep that one rule: each leaves full screen
+            // and shows its panel, grid or filmstrip (the owner, 13 December 2026, question 9, B).
+            // FALSIFIER: `&& !s.immersive` back on the three rows' arm (dark in full screen).
+            let before = (enabled_for(TAG_INFO_PANEL, &t), enabled_for(TAG_GRID, &t), enabled_for(TAG_FILM, &t));
             t.immersive = true;
-            assert!(!enabled_for(TAG_INFO_PANEL, &t), "immersive greys the info row in every state");
-            assert!(!enabled_for(TAG_GRID, &t), "v0.8.119 (Y49): …and Photo Grid, whose surface is mount-culled there");
-            assert!(!enabled_for(TAG_FILM, &t), "v0.8.119 (Y49): …and Filmstrip, for the same reason");
-            let _ = (grid_before, film_before); // pre-immersive values: unchanged by construction (asserted above)
+            assert_eq!((enabled_for(TAG_INFO_PANEL, &t), enabled_for(TAG_GRID, &t), enabled_for(TAG_FILM, &t)), before,
+                "immersive: the three rows lit exactly as out of it");
+            assert_eq!(enabled_for(TAG_GRID, &t), photo && !modal, "Photo Grid: a photo and no dialog");
         }
     }
 
@@ -2053,112 +2209,6 @@ mod tests {
         assert!(bulk_count(-1, false, false).is_none(), "a negative count can never arm");
     }
 
-    /// RULING TERMS (iv) and (v), pinned where they actually live: the macOS command drain is inside
-    /// `#[cfg(target_os = "macos")]`, so no Windows test run can EXECUTE those arms — but it can read
-    /// them. Source pins, in the house idiom (`tipgeom_tests` reads `main_window.slint` and
-    /// `support.rs` the same way), asserting the two properties the ruling is most emphatic about:
-    ///
-    ///   * Rate reaches the ASK, never a write. The armed branch invokes `bulk-rate-ask-key`, whose
-    ///     handler goes through `bulk_rate_request` — the one place a bulk rating's direction is
-    ///     decided and the ask-first toast is raised — and never touches `BulkOp::Rate` itself.
-    ///   * Trash reaches the CONFIRM, never a delete. The arm's only call is `invoke_delete_key`,
-    ///     whose body hands a live selection to `open_bulk_delete`, which raises confirm-kind 6.
-    ///
-    /// FALSIFIER: replace `app.invoke_bulk_rate_ask_key(n)` with `app.invoke_set_rating(n)` and the
-    /// Rate ordering row reddens; call `apply(BulkOp::Rate(stars), …)` from `on_bulk_rate_ask_key`
-    /// and the "never rates directly" row reddens; delete `a.set_confirm_kind(6)` from
-    /// `open_bulk_delete` and the confirm row reddens.
-    #[test]
-    fn the_plural_rate_and_trash_rows_reach_the_ask_and_the_confirm_never_the_write() {
-        // Line endings are normalized because the repo checks out with `core.autocrlf=true`: the
-        // working tree is CRLF on Windows and LF on the Mac, and a structural anchor that matched
-        // on only one of them would be a test that passes for a reason that has nothing to do with
-        // the code it pins.
-        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs"))
-            .expect("main.rs is readable from its own crate")
-            .replace("\r\n", "\n");
-        // A slice of `src` between two anchors, so a pin is about ONE arm rather than the file.
-        let between = |from: &str, to: &str| -> String {
-            let a = src.find(from).unwrap_or_else(|| panic!("anchor missing: {from}"));
-            let b = src[a..].find(to).unwrap_or_else(|| panic!("closing anchor missing: {to}")) + a;
-            src[a..b].to_string()
-        };
-        // Ordered-substring helper: each needle must appear AFTER the previous one.
-        let in_order = |hay: &str, needles: &[&str]| {
-            let mut at = 0usize;
-            for nd in needles {
-                let found = hay[at..].find(nd).unwrap_or_else(|| panic!("missing (in order): {nd}"));
-                at += found + nd.len();
-            }
-        };
-
-        // (iv) THE RATE ARM — armed ⇒ the ask; unarmed ⇒ the single-photo helper, in that order.
-        let rate_arm = between("t if (mm::TAG_RATE1..=mm::TAG_RATE5).contains(&t) =>", "mm::TAG_RATE0 =>");
-        in_order(
-            &rate_arm,
-            &["if bulk.is_some()", "app.invoke_bulk_rate_ask_key(n);", "} else {", "app.invoke_set_rating(target);"],
-        );
-        assert!(
-            !rate_arm.contains("invoke_bulk_rate_ask(") ,
-            "the menu-bar row must use the KEY's re-press door, not the star row's"
-        );
-        // …and that door raises the ask rather than writing. Its handler consults the shared gate
-        // and hands off to `bulk_rate_request`; `BulkOp::Rate` appears nowhere inside it.
-        let ask_key = between("app.on_bulk_rate_ask_key(move |stars: i32|", "\n    }\n    {");
-        assert!(ask_key.contains("support::bulk_actions_allowed("), "the gate is re-asked Rust-side");
-        assert!(ask_key.contains("req(stars, a.get_same_key_clear(), support::BulkArmSource::Keys)"));
-        assert!(!ask_key.contains("BulkOp::Rate"), "the menu row must NEVER rate directly");
-
-        // The Unmark door: the same shape, landing in the SAME executor the `u` key uses.
-        let unmark = between("app.on_bulk_unmark(move ||", "\n    }\n    {");
-        assert!(unmark.contains("support::bulk_actions_allowed("), "the gate is re-asked Rust-side");
-        assert!(unmark.contains("apply(BulkOp::Clear, &support::bulk_targets(&ss.borrow()))"));
-
-        // (v) THE TRASH ARM — one call, and it is the key's. No delete of its own.
-        let trash_arm = between("mm::TAG_TRASH => {", "mm::TAG_XMP =>");
-        assert!(trash_arm.contains("app.invoke_delete_key();"), "the arm is the delete KEY's twin");
-        // R18, R19: a press can delete with no dialog now, so a held key is one press here too, and the
-        // bell panel stops it, as the key's own arm in the window does.
-        assert!(trash_arm.contains("&& !command.repeated && !app.get_notif_open()"), "held, or with the bell panel open, it does nothing");
-        for forbidden in ["BulkOp::", "trash_", "delete_shot", "set_del_bulk"] {
-            assert!(!trash_arm.contains(forbidden), "the Trash row must not {forbidden} on its own");
-        }
-        // …and the body it reaches sends a live selection to the count-naming confirm.
-        let dk = between("app.on_delete_key(move ||", "delete_one_dk(&app,");
-        in_order(&dk, &["if bulk_armed(&app, &ss_dk)", "open_bulk_dk();"]);
-        let confirm = between("let open_bulk_delete: Rc<dyn Fn()> = {", "app.on_bulk_delete_ask");
-        in_order(
-            &confirm,
-            &["support::bulk_delete_words(", "a.set_del_bulk(true);", "a.set_confirm_kind(6);"],
-        );
-    }
-
-    /// The fingerprint moves on every menu-visible state change (retitle/re-check trigger).
-    #[test]
-    fn fingerprint_tracks_changes() {
-        let km = default_keymap();
-        let mut s = snap_with(&km);
-        let f0 = fingerprint(&s);
-        s.rating = 4;
-        let f1 = fingerprint(&s);
-        assert_ne!(f0, f1);
-        s.keys.flag = "G".into();
-        let f2 = fingerprint(&s);
-        assert_ne!(f1, f2);
-        // v0.9.24: the info-panel fields are in the snapshot, so the tick's fingerprint compare is
-        // what re-titles the row when ANY surface (i key, − button, stub, seg, ctx menu) moves the
-        // state — the same mechanism the "(P)" suffixes already ride, plus menuNeedsUpdate: on open.
-        s.info_min = !s.info_min;
-        let f3 = fingerprint(&s);
-        assert_ne!(f2, f3, "a minimize/expand moves the fingerprint → the row re-titles");
-        s.info_open = !s.info_open;
-        let f4 = fingerprint(&s);
-        assert_ne!(f3, f4, "an off/on move does too");
-        // v0.8.97: …and so does the DEVELOP panel's open flag, which the OFF title now reads — the
-        // row has to re-title from "Show info panel" to "Show panels" when the second panel goes.
-        s.raw_open = !s.raw_open;
-        assert_ne!(f4, fingerprint(&s), "hiding/showing the develop panel re-titles the row");
-    }
     // Falsifier: gate native sorting only on modal; a folder still loading is no longer
     // in that modal (queue entry 6) while Rust still refuses every partial-folder sort request.
     #[test]

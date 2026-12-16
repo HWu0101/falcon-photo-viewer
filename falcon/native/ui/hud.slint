@@ -1,17 +1,16 @@
-// v0.9.5 (ui.rs extraction series): the HUD / cull affordances (HudChip, CullButton,
-// DropZone, ComparePinLabel, CullActionRow) extracted VERBATIM from the slint! macro
-// in src/ui.rs. `export` added — they were macro-file-local.
+// The HUD and cull affordances: the cache meter, HudChip, CullButton, DropZone,
+// ComparePinLabel, CullActionRow.
 
 import { Theme, Tip } from "theme.slint";
 import { GlassPanel } from "panels.slint"; // v0.8.163 (§7 item 5): ComparePinLabel's base is the house glass
 import { CacheBar, Star, StarBulkPill } from "widgets.slint";
-import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "glyphs.slint";
+import { TbGlassPiece } from "structs.slint";
+import { FlagGlyph, ArchiveGlyph, LeafGlyph, FilmViewGlyph, GridViewGlyph, LibraryViewGlyph, PinGlyph, OrderLanesGlyph, OrderMergedGlyph, ChevronGlyph } from "glyphs.slint";
 
-    // v0.9.59 (OWNER RULING 08-02, item S4b): the title-bar CACHE-STATUS METER, extracted VERBATIM
-    // from main_window.slint's left button row so it can mount on EITHER side of the bar without a
-    // second copy of its geometry. The owner moved it, on macOS only, to sit immediately left of the
-    // notification bell ("so the left-right side is slightly more balanced - for windows, keep as
-    // is"), and two hand-copies of a 62px split-bar would be one edit away from drifting.
+    // The title-bar CACHE-STATUS METER (v0.9.59, OWNER RULING 08-02, item S4b): its own component,
+    // so it can mount on EITHER side of the bar without a second copy of its geometry. On macOS
+    // only it sits immediately left of the notification bell ("so the left-right side is slightly
+    // more balanced - for windows, keep as is").
     //
     // One fixed-width bar split into a BEHIND (left) and AHEAD (right) half. The split point moves
     // with position in the folder (each half's width ∝ shots available to cache that way), the total
@@ -19,8 +18,9 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
     // catches up — so a cold jump drops to red and visibly climbs to green, and near a folder edge
     // the short side is simply "fewer shots that way" (not "under-cached") [status visibility].
     //
-    // The host owns the MOUNT GATE (`cache-meter-show && hudclip.ctrl-show`) and the hover latch, so
-    // the L22 cleanup on the ctrl-show hide edge keeps working from exactly where it always did.
+    // The host owns the MOUNT GATE (the bar shown, or the Eco leaf on its own: `cache-meter-show ||
+    // efficiency-leaf`, and `hudclip.ctrl-show`) and the hover latch, so the L22
+    // cleanup on the ctrl-show hide edge is the host's.
     export component CacheMeter inherits Rectangle {
         in property <float> len-before;
         in property <float> len-after;
@@ -30,6 +30,11 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
         // v0.8.196 (WAVE 2, §C) x v1.0 MERGE: the efficiency posture's PUBLISHED bit, mount-gating the
         // leaf (L4 — an `if`, never a `visible:`). Passed by BOTH hosts, so the two anchors are one body.
         in property <bool> leaf;
+        // 5 December 2026 (the owner's answer 7B: the Eco leaf stays on its own when the cache bar hides): false while
+        // the host keeps the meter mounted for the leaf alone. The bar's halves and its dot unmount (L4) and the track's
+        // cell stays, so the leaf stands exactly where it stands beside the bar; the pointer area shrinks to the leaf,
+        // so its explanation shows over the leaf and the empty rest of the cell stays the title bar's.
+        in property <bool> bar-shown: true;
         // has-hover + the meter's WINDOW-SPACE centre x, for the hoisted tooltip twin at the root.
         callback hover-changed(bool, length);
         // ── v0.8.196 (WAVE 2, §C + THE MERGE SEAM): NAMED, BECAUSE THIS REGION IS THE MAC BRANCH'S
@@ -92,7 +97,7 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
                 property <length> gap: self.both ? Theme.space-1h : 0px;
                 property <length> track-w: self.width - self.gap;
                 // v0.8.196 fix tail (skeptic B, R1): the floor is 8 PX AGAINST THIS TRACK, not a fraction
-                // of a bar whose width changed underneath it. `tick::step_cache_meter`'s `MIN_LEN` is a
+                // of a bar whose width changed underneath it. `browse_limits::step_cache_meter`'s `MIN_LEN` is a
                 // 0.14 SHARE tuned to the 56 px released track ("~8 px of the 62 px bar"); the leaf takes
                 // the track to 40, where the same share is 5.6 px — a blob whose fill reads 100 % full at
                 // 5 % cached and overhangs the cell. The share still keeps a half visible; this keeps it
@@ -112,18 +117,18 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
                 // indicator unmounted and remounted: the owner's "disappears and flashes back". Do NOT
                 // "fix" that class of bug here — a zero denominator is a feed defect, and hiding it
                 // behind a visible: toggle would churn layout.
-                if root.len-before > 0.0 : CacheBar {
+                if root.bar-shown && root.len-before > 0.0 : CacheBar {
                     x: 0; y: (parent.height - self.height) / 2;
                     bar-w: parent.lw; frac: root.frac-before; anchor-right: true;
                 }
-                if root.len-after > 0.0 : CacheBar {
+                if root.bar-shown && root.len-after > 0.0 : CacheBar {
                     x: parent.lw + parent.gap; y: (parent.height - self.height) / 2;
                     bar-w: parent.rw; frac: root.frac-after;
                 }
                 // current-photo marker: a small dot in the gap at the divider between the behind/ahead
                 // halves — "you are here". Only when both halves exist (at a folder edge the divider is
                 // at the bar end, so there's nothing to straddle).
-                if track.both : Rectangle {
+                if root.bar-shown && track.both : Rectangle {
                     width: 5px; height: 5px; border-radius: 2.5px;
                     background: Theme.text;
                     x: track.lw + (track.gap - self.width) / 2;
@@ -131,7 +136,16 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
                 }
             }
         }
+        // Codex review 169: the bar appearing or hiding under a resting pointer keeps the pointer inside this same
+        // pointer area (it grows from the leaf to the whole cell, or shrinks back to the leaf), so `changed has-hover`
+        // never fires and the tooltip would stay at the old centre. Its new centre is sent on the change itself, to both
+        // hosts (the main window's toolbar, and the Mac's title-bar window, whose relay passes it to the main window).
+        changed bar-shown => {
+            if (cmta.has-hover) { root.hover-changed(true, cmta.absolute-position.x + cmta.width / 2); }
+        }
         cmta := TouchArea {
+            x: 0;
+            width: root.bar-shown ? root.width : root.leaf-box;
             enabled: root.hit;
             // v0.8.120 (design-sweep Y74): report the meter's window-space CENTRE for the hoisted
             // tooltip twin at the window root. Read on THIS TouchArea — an x=0, full-size child —
@@ -141,16 +155,16 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
                 root.hover-changed(self.has-hover, self.absolute-position.x + self.width / 2);
             }
         }
-        // v0.8.120 (design-sweep Y74): the bespoke in-bar tooltip that used to live HERE is gone. It
-        // was a child of the meter inside the title bar's left button row, i.e. painted at window
-        // y=47 UNDER the Settings panel (x 3..363), the Browse-speed popup (x 44..484) and the
-        // Selection panel — all of which mount later in the tree — so hovering the meter with any of
-        // them open produced nothing and read as "the meter has no tooltip". Its replacement is an
+        // THE METER'S TOOLTIP IS NOT A CHILD OF THE METER (v0.8.120, design-sweep Y74): a child here,
+        // inside the title bar's button row, would be painted UNDER the Settings panel, the
+        // Browse-speed popup and the Selection panel (all of which mount later in the tree), so
+        // hovering the meter with any of them open would show nothing. The tip is an
         // always-mounted display-only twin at the window root, beside `tiplayer`.
     }
 
-    // Title-bar HUD chip (C1): the path / pick-count / reject-count chips share ONE grammar —
-    // a 26px well pill with a hairline border, an optional leading cull glyph and a dim label.
+    // Title-bar HUD chip (C1): the counter, the picks and the rejects share ONE grammar — a 26 px pill
+    // with an optional leading cull glyph and a dim label: in legacy blur a well with a hairline border,
+    // as glass no hairline (see `glass` below). The path is the path piece in toolbar.slint.
     // `icon` 0 = none / 1 = flag (picks) / 2 = archive (rejects). `clicked` is wired per call site.
     export component HudChip inherits Rectangle {
         in property <int> icon: 0;
@@ -171,45 +185,107 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
         in property <string> widest-a: "";
         in property <string> widest-b: "";
         property <bool> stable: root.widest-a != "";
+        // A7 (16 November 2026; CHOSEN 5zzd: "the 3 buttons as I circled should be glass instead of the old opaque
+        // look"): true while the title bar lies on the soft edge. Then the chip is a piece of the chosen sketch (Figma
+        // `1248:11693`, `1248:11695`, `1248:11700`): corner 8, filled `Theme.bar-piece` (black 32 %) with no hairline,
+        // 10 px each side, 6 px between the mark and the number, the number Inter Medium 12 in `text-dim` (`#ccc`).
+        // False: exactly as before.
+        in property <bool> glass: false;
+        property <length> pad: Theme.chip-pad(root.glass);
+        property <length> gap: Theme.chip-gap(root.glass);
+        property <int> weight: Theme.chip-weight(root.glass);
+        // B3 (18 November 2026; the owner's menu A1): the order in use of a Library's photos, on the photo counter only
+        // (`MainWindow.order-in-use`: 0 none, 1 folder by folder, 2 merged). With 1 or 2 the chip is 21 px wider
+        // on its right: 7 px after the number's frame, then the order's 14 px icon in the number's ink, vertically
+        // centred, then the chip's own right padding. The number's frame keeps its place and width; the icon takes no
+        // input of its own (the whole chip is one target). 0 (every other chip, every ordinary folder): as before.
+        in property <int> order: 0;
+        property <length> order-room: root.order != 0 ? 21px : 0px;
+        // Settings, DEVELOPER, "Title bar" (toolbar.slint, `tb-way`; 0 on a solid bar): 1 "Glass pills", the chip a piece of
+        // the corner pills' glass (its glass in `tb-slot`, no fill of its own, the glass's own look under the pointer, the
+        // number and the order's icon in the glass's ink `Theme.text`); 2 "Dark pills", the chip filled dark glass 55
+        // (`Theme.dark-glass`, the Photo | Library switch's fill) with today's wash and ink. 0: as before.
+        in property <int> way: 0;
+        in property <int> tb-slot: -1;
+        property <float> hov: hudta.has-hover ? 1.0 : 0.0;
+        animate hov { duration: Theme.anim; easing: ease; }
         callback clicked;
         // v0.8.49: the chip's window-space anchor X for the sort menu — read off the x=0 TouchArea
         // (the v0.8.45 rule: absolute-position on a layout-positioned component ROOT double-counts
         // its own x; the TouchArea child is the proven-safe read point, exactly like Tip.cx below).
         out property <length> ax: hudta.absolute-position.x;
-        height: 26px; border-radius: Theme.radius-sm;
-        // stable = template width + the layout's 16px side padding + the icon cell (13px + 5px
-        // spacing) when present + 4px slack; else the layout's preferred = the historic hug.
+        // A2c: one height with every member of the title bar's row (`Theme.even-px`; toolbar.slint's `hudrow`).
+        height: Theme.even-px(26px); border-radius: root.glass ? Theme.radius-ctrl : Theme.radius-sm;
+        // stable = template width + the layout's side padding (2 x 8 px; 2 x 10 px as glass) + the icon cell (13px +
+        // the spacing, 5 px; 6 px as glass) when present + 4px slack (`Theme.chip-w`, by which the title bar also counts
+        // the room the three numbers need) + the order's room; else the layout's preferred = the historic hug (its right
+        // padding carries the order's room).
         width: root.stable
-            ? max(ma.preferred-width, mb.preferred-width) + 16px + (root.icon != 0 ? 18px : 0px) + 4px
+            ? Theme.chip-w(max(ma.preferred-width, mb.preferred-width), root.glass, root.icon != 0) + root.order-room
             : content.preferred-width;
-        background: hudta.has-hover ? Theme.well-hover : Theme.well;
-        border-width: 1px; border-color: Theme.border-strong; // v0.8.18: restored the v0.8.10 constant border-strong hairline (the v0.8.14 hover-null reverted with the lift family)
-        animate background { duration: Theme.anim; easing: ease; }
+        property <brush> fill-now: root.way == 1 ? (tbglass.ok ? transparent : Theme.bar-piece) : root.way == 2 ? Theme.dark-glass
+            : root.glass ? Theme.bar-piece : (hudta.has-hover ? Theme.well-hover : Theme.well);
+        border-width: root.glass ? 0px : 1px; border-color: Theme.border-strong; // a CONSTANT hairline: the same at rest and under the pointer
+        // The fade is on the component's own property, never on the inherited one itself: an `animate` on an inherited
+        // property of a component's top element makes the interface compiler copy the component into every use
+        // (`MenuItem`'s note in menu.slint).
+        animate fill-now { duration: Theme.anim; easing: ease; }
+        background: root.fill-now;
+        // The title bar's way A: the chip's glass (no size pushed in the other ways), measured on the number's rows: its
+        // line box (`hudlabel`'s own height at its font) centred where the label centres it.
+        tbglass := TbGlassPiece {
+            x: 0; y: 0; width: root.width; height: root.height;
+            slot: root.tb-slot; shown: root.way == 1; radius: root.border-radius; hover: root.hov; fade: root.opacity;
+            measure-height: hudlabel.preferred-height; measure-center-y: content.y + hudlabel.y + hudlabel.height / 2;
+        }
+        // A7 (P1 B; the main session's small choice): as glass, the pointer brings the app's hover wash (white 15 %)
+        // over the piece's own fill, below the mark and the number (in way A the glass's own look instead).
+        if root.glass : Rectangle {
+            border-radius: root.border-radius;
+            background: hudta.has-hover && root.way != 1 ? Theme.hover : transparent;
+            animate background { duration: Theme.anim; easing: ease; }
+        }
         // hidden measurers — the label's exact font spec; text metrics are visibility-independent
-        ma := Text { visible: false; text: root.widest-a; font-size: Theme.font-md; font-weight: 600; }
-        mb := Text { visible: false; text: root.widest-b; font-size: Theme.font-md; font-weight: 600; }
+        ma := Text { visible: false; text: root.widest-a; font-size: Theme.font-md; font-weight: root.weight; }
+        mb := Text { visible: false; text: root.widest-b; font-size: Theme.font-md; font-weight: root.weight; }
         content := HorizontalLayout {
-            padding-left: Theme.space-2; padding-right: Theme.space-2; spacing: 5px;
+            padding-left: root.pad; padding-right: root.pad + root.order-room; spacing: root.gap;
             // v0.8.188 (L41/L46 sweep): a 13px glyph centred by `alignment: center` in this 26px
             // chip is a HALF-logical mount — (26 − 13)/2 = 6.5, absolute y 15.5, device 23.25 at
             // 150%. The wrapper becomes a declared 13px cell and the glyph floors itself inside it
             // exactly as `MinimizeIcon` does (glyphs.slint): 6, and with the row origin now even
             // (main_window.slint's `hudrow`, y = 10) the absolute is 16 -> device 24.0, whole.
+            // A3e (RULINGS-A3 part 2): since A2c the chip is an even number of real pixels (26.67 px at 150 %), so the
+            // floor put the mark 1.25 real px above its middle there. The mark's box now sits on the WHOLE REAL PIXEL
+            // nearest the centred position (`Theme.on-px`; the chip's top is on a whole real pixel, so the offset is
+            // too), a tie going to the upper one: 6.67 px from the chip's top at 150 % (a quarter of a real pixel above
+            // the middle; exactly centred would put every line of the mark on a quarter pixel), 6 px at 100 % as
+            // before, 6.5 at 200 % (exactly centred), and on whole pixels at 125 and 175 %.
             if root.icon == 1 : Rectangle {
                 width: 13px; horizontal-stretch: 0;
-                FlagGlyph { tint: Theme.text-dim; width: 13px; height: 13px;
-                            x: 0; y: Math.floor((parent.height - self.height) / 2 / 1px) * 1px; }
+                FlagGlyph { tint: Theme.accent; fill-tint: Theme.accent; filled: true; width: 13px; height: 13px; // IC1: the Picks mark blue, its pennant filled
+                            x: 0; y: Theme.on-px((parent.height - self.height) / 2 - 0.001px); }
             }
             if root.icon == 2 : Rectangle {
                 width: 13px; horizontal-stretch: 0;
-                ArchiveGlyph { tint: Theme.text-dim; width: 13px; height: 13px;
-                               x: 0; y: Math.floor((parent.height - self.height) / 2 / 1px) * 1px; }
+                ArchiveGlyph { tint: Theme.danger; width: 13px; height: 13px; // IC1: the Rejects mark red
+                               x: 0; y: Theme.on-px((parent.height - self.height) / 2 - 0.001px); }
             }
             // horizontal centre + stretch: inert while hugging (no spare width), centres the live
             // text inside a stable frame (v0.8.58).
-            Text { text: root.label; color: Theme.text-dim; font-size: Theme.font-md;
-                   font-weight: 600; vertical-alignment: center;
+            hudlabel := Text { text: root.label; color: root.way == 1 ? Theme.text : Theme.text-dim; font-size: Theme.font-md;
+                   font-weight: root.weight; vertical-alignment: center;
                    horizontal-alignment: center; horizontal-stretch: 1; }
+        }
+        // The order's icon (see `order`), in the right padding's room: its box on the whole real pixel nearest the
+        // centred position, as the marks above.
+        if root.order == 1 : OrderLanesGlyph {
+            x: root.width - root.pad - self.width; y: Theme.on-px((root.height - self.height) / 2 - 0.001px);
+            tint: root.way == 1 ? Theme.text : Theme.text-dim;
+        }
+        if root.order == 2 : OrderMergedGlyph {
+            x: root.width - root.pad - self.width; y: Theme.on-px((root.height - self.height) / 2 - 0.001px);
+            tint: root.way == 1 ? Theme.text : Theme.text-dim;
         }
         hudta := TouchArea {
             enabled: root.hit;
@@ -229,113 +305,94 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
     }
 
     // v0.8.52 (owner fix 4): title-bar SECTION INDICATOR — shows AND toggles a UI section
-    // (filmstrip / folder grid). The HudChip family verbatim (26px, well fill + hover lift,
-    // hairline, Tip channel, M6 hit gate) with the title-bar panel buttons' ACTIVE grammar
-    // (Theme.accent-soft — the IconBtn active wash token).
-    // v0.8.54 (owner refinement, his screenshots): the glyphs gain an ORIENTATION LINE — the
-    // edge the section appears from — and more minimal geometry, ONE icon family with the
-    // show pills (edges.slint carries the pill-scale twins): icon 1 = filmstrip — three
-    // hollow 6px frames over a HORIZONTAL line (the bottom edge); icon 2 = grid — a VERTICAL
-    // line on the left (the left edge) + 3×3 small FILLED square dots. v0.8.190 (owner ruling
-    // 08-15): both rule-lines are the shared 1px anti-aliased `AaHairline` — the drawing he
-    // picked out of the v0.8.189 comparison, with its length bug fixed. The mechanism lives at
-    // that component's banner in glyphs.slint, once; do not restate it here.
+    // (filmstrip / folder grid). `HudChip`'s family: 34 x 26 in legacy blur (a well with a
+    // hairline, a fill step under the pointer), 26 x 26 as glass (no hairline, white 15 % under
+    // the pointer); the Tip channel and the M6 hit gate; lit, the title-bar panel buttons' fill
+    // (`Theme.accent-soft`; the title bar's light blue in "Glass pills" and "Dark pills").
+    // The glyphs are the title bar's view icons (`FilmViewGlyph`, `GridViewGlyph` in glyphs.slint):
+    // icon 1 = filmstrip, icon 2 = grid; the edge handles show the same two (edges.slint).
     // Everything tones accent when ON.
     export component SectionChip inherits Rectangle {
-        in property <int> icon: 1;   // 1 = filmstrip / 2 = grid
+        in property <int> icon: 1;   // 1 = filmstrip / 2 = grid / 3 = Library (the photo view's Library button)
         in property <bool> on: false;
         in property <bool> hit: true; // M6: input gate (fading title bar)
         in property <string> tip: "";
+        // A7 (16 November 2026; CHOSEN 5zzd, the chosen sketch's toggles, Figma `1248:11678` and `1248:11685`): true while
+        // the title bar lies on the soft edge. Then the toggle is a 26 x 26 piece (the 16 px icon centred, 5 px each
+        // side, as drawn), corner 8, no hairline: OFF filled `Theme.bar-piece` (black 32 %) with the icon in
+        // `icon-glass`; ON the accent blue at 16 % ("blue glass", SETTLED-2026-11-15) with the icon in the accent. Both
+        // sizes are an even number of real pixels (`Theme.even-px`), so the centred icon starts on a whole pixel.
+        // False: exactly as before.
+        in property <bool> glass: false;
+        // Settings, DEVELOPER, "Title bar" (toolbar.slint, `tb-way`; 0 on a solid bar): 1 "Glass pills", the toggle a piece
+        // of the corner pills' glass (`tb-slot`; the glass's own look under the pointer); 2 "Dark pills", OFF filled dark
+        // glass 55 (`Theme.dark-glass`) with today's wash under the pointer. ON in both: the title bar's light blue, flat
+        // (`Theme.accent-title-bar`, the accent at 22 %; in "Glass pills" over the toggle's glass; toolbar.slint,
+        // `chosen-fill`, has the owner's words). 0: as before.
+        in property <int> way: 0;
+        in property <int> tb-slot: -1;
+        property <float> hov: scta.has-hover ? 1.0 : 0.0;
+        animate hov { duration: Theme.anim; easing: ease; }
         callback clicked;
-        // v0.8.139 HOTFIX (owner report): 32 → 34. See the mount banner below — the HOST WIDTH IS
-        // THE FREE VARIABLE, and 34 is the value that puts both icons' true centre on the even grid.
-        width: 34px; height: 26px; border-radius: Theme.radius-sm;
-        background: root.on ? Theme.accent-soft : (scta.has-hover ? Theme.well-hover : Theme.well);
-        border-width: 1px; border-color: Theme.border-strong;
-        animate background { duration: Theme.anim; easing: ease; }
-        property <color> tone: root.on ? Theme.accent : Theme.text-dim;
-        // filmstrip: three hollow frames + the horizontal line UNDERNEATH (the strip's bottom edge)
-        // v0.8.119 (B1-29 (c)): the SHARED block (glyphs.slint) - the bottom edge pill draws this
-        // same instance now instead of its own 44px copy.
-        //
-        // ── v0.8.138 (X4): THE MOUNT ARITHMETIC, RE-DERIVED FROM 22px AND FLOORED. ─────────────
-        // The block went 19px -> 22px to make its internal pitch even (the odd-pitch defect the
-        // owner reported; see glyphs.slint for the full derivation). This host had a half-pixel
-        // origin of its own the whole time and it is worth naming, because it is the mount half of
-        // the same class: (32 - 19) / 2 = 6.5px, so the block was ALREADY starting on a half
-        // logical px before its frames' odd pitch got to add its own. The new numbers:
-        //   x = (32 - 22) / 2 = 5px           <- integer, was 6.5
-        //   y = (26 - 6 - 2 - 1.4) / 2 = 8.3  <- floored to 8px
-        // The y cannot be integer by construction because the block's height carries the 1.4px
-        // stroke, so it takes L41's other arm and floors. Floored rather than rounded, and floored
-        // at BOTH axes rather than only the one that needs it today, so a future chip resize cannot
-        // reintroduce a half-pixel mount silently.
-        //
-        // ── v0.8.139 (AA/H4): INTEGER WAS NOT ENOUGH — THE FLOOR GOES TO THE EVEN GRID. ────────
-        // X4 landed both twins on whole LOGICAL pixels, which is what it claimed. At 150% that is
-        // not the same as whole DEVICE pixels: an odd logical integer is already a half device
-        // pixel. Post-X4 this host mounted at (5, 8) -> device (7.5, 12.0) and the bottom edge pill
-        // at (31, 9) -> device (46.5, 13.5). Horizontally the twins agreed (both .5) but ALL THREE
-        // frames smeared together in both; vertically they were still exactly half a device pixel
-        // apart, which is H4's reported symptom — the title-bar copy weighting its lower boundary
-        // rows and the pill copy its upper ones, so the same icon read top-heavy in one place and
-        // bottom-heavy in the other. Snapping both axes to the even grid fixed the rasterisation.
-        //
-        // ── v0.8.139 HOTFIX (OWNER REPORT): SNAPPED, AND VISIBLY OFF-CENTRE. ───────────────────
-        // "the icons are not centered in the buttons" — and they were not. Even-snapping a host
-        // whose true centre is ODD can only ever move the icon AWAY from centre: at 32px wide this
-        // block's true origin was 5 and the even floor gave 4, so the filmstrip sat 1px left in a
-        // 32px chip (4/6 margins). AA's banner called that "THE PRICE, STATED" and argued it could
-        // not be fixed "by resizing the block" — which is true of the BLOCK and was the wrong
-        // variable. The two hosts' HEIGHTS are what can never share a parity; nothing forced their
-        // WIDTHS, and the owner has now authorised moving them: "you can also try slightly changing
-        // the width of the button if it would make it easier to center while maintaining sharpness".
-        //
-        // THE RULE, replacing the trade: THE HOST DIMENSION IS CHOSEN SO THAT TRUE CENTRE LANDS ON
-        // THE EVEN GRID. Centring a block of width b in a host of width h is exact-and-even exactly
-        // when (h − b) ≡ 0 (mod 4). Here b = 22, so h ≡ 22 ≡ 2 (mod 4): 34 qualifies, 32 does not.
-        // The chip goes 32 → 34 and this mount becomes exact, with no price to state:
-        //   x = round-even((34 − 22) / 2) = round-even(6)   = 6   <- TRUE CENTRE, exactly (was 4)
-        //   y = round-even((26 − 6 − 2 − 1.4) / 2) = re(8.3) = 8   <- 0.3 high; see below
-        // Device at 150%: (9.0, 12.0) — both whole, so the snap costs nothing it used to cost.
-        //
-        // WHY ROUND-TO-EVEN AND NOT FLOOR-TO-EVEN: the y cannot be exact by construction (the
-        // block's height carries the 1.4px stroke), so it is the one coordinate still being snapped
-        // and it should be snapped to the NEAREST even, not the lower one. That matters at the twin,
-        // not here: 8.3 rounds and floors alike to 8, while the pill's 9.3 floored to 8 (1.3px high,
-        // part of what the owner is seeing) and rounds to 10 (0.7px low). The expression stays
-        // BYTE-IDENTICAL at both hosts, which is the property the twin rows certify — one arithmetic,
-        // two host dimensions. No input here is a .5 tie, so the rounding mode is not load-bearing.
-        //
-        // ── v0.8.188 (L46, OWNER REPORT: "the filmstrip icon looks off when maximized"): ─────────
-        // Everything above is TRUE AND WAS NOT ENOUGH, because every number in it is measured from
-        // `parent`, and the parent was itself landing on a half device row. This chip sat at y = 9
-        // in the 44px bar (an `alignment: center` over 26px), so the exact-and-even 8 computed here
-        // arrived at ABSOLUTE 17 — device 25.5 at 150%, a half row, permanently. A snapped mount
-        // inside an unsnapped parent inherits the parent's phase; the local arithmetic can be
-        // perfect and still land wrong. The row's own origin is now snapped ONCE, on both axes, at
-        // main_window.slint's `hudrow` (chip y = 10, x even), so this mount's 8 composes:
-        //   block absolute y = 10 + 8 = 18 -> device 27.0; the line at 18 + 6 + 2 = 26 -> device 39.0
-        // The subtraction also stops guessing the block's height: `self.block-h` is the number the
-        // component itself declares (9px = 6 + 2 + 1 after the one-weight ruling), so a future
-        // change to the glyph cannot leave this arithmetic behind. Output is unchanged at BOTH
-        // hosts — re(8.5) = 8 here, re(9.5) = 10 at the edge pill, exactly what 9.4 produced.
-        if root.icon == 1 : FilmFrameBlock {
-            x: Math.round((parent.width - 22px) / 2 / 2px) * 2px;
-            y: Math.round((parent.height - self.block-h) / 2 / 2px) * 2px;
+        // A2c (15 November 2026; the owner: "for the icon fix the #3 1px wider/taller versions are fine they are
+        // sharper"): 34 x 26 px in an EVEN number of real pixels at every scale (`Theme.even-px`, the one place that
+        // arithmetic lives): 34 x 26 at 100 % and 200 %, 52 x 40 real pixels at 150 %, so the 16 px icon's box,
+        // centred exactly, starts on a whole pixel and its drawing lands as drawn.
+        width: Theme.tb-section-w(root.glass); height: Theme.even-px(26px); border-radius: root.glass ? Theme.radius-ctrl : Theme.radius-sm;
+        property <brush> fill-now: root.way != 0 && root.on ? Theme.accent-title-bar
+            : root.way == 1 ? (tbglass.ok ? transparent : Theme.bar-piece)
+            : root.way == 2 ? Theme.dark-glass
+            : root.on ? Theme.accent-soft : (root.glass ? Theme.bar-piece : (scta.has-hover ? Theme.well-hover : Theme.well));
+        border-width: root.glass ? 0px : 1px; border-color: Theme.border-strong;
+        // The fade is on the component's own property, never on the inherited one itself: an `animate` on an inherited
+        // property of a component's top element makes the interface compiler copy the component into every use
+        // (`MenuItem`'s note in menu.slint).
+        animate fill-now { duration: Theme.anim; easing: ease; }
+        background: root.fill-now;
+        property <color> tone: root.on ? Theme.accent : (root.glass ? Theme.icon-glass : Theme.icon); // IC13: the chip's glyph only
+        // The title bar's way A: the toggle's glass (no size pushed in the other ways).
+        tbglass := TbGlassPiece {
+            x: 0; y: 0; width: root.width; height: root.height;
+            slot: root.tb-slot; shown: root.way == 1; radius: root.border-radius; hover: root.hov; fade: root.opacity;
+        }
+        // A7 (P1 B; the main session's small choice): as glass, the pointer brings the app's hover wash (white 15 %) over
+        // the toggle's own fill, on or off, below the icon (in way A the glass's own look instead).
+        if root.glass : Rectangle {
+            border-radius: root.border-radius;
+            background: scta.has-hover && root.way != 1 ? Theme.hover : transparent;
+            animate background { duration: Theme.anim; easing: ease; }
+        }
+        // (The row's own origin is snapped ONCE, on both axes, at main_window.slint's `hudrow`: a mount
+        // inside an unsnapped parent inherits the parent's phase, however exact its own arithmetic.)
+        // IC1 (14 November 2026, the design refresh's set): a screen with a strip of frames along its bottom, 16 px.
+        // A2c: EXACTLY centred (the owner: "the icon should always be perfectly centered, horizontally and
+        // vertically"): the chip and the box are both an even number of real pixels, so the centred box starts on a
+        // whole pixel at every scale ((52 - 24) / 2 = 14 and (40 - 24) / 2 = 8 real pixels at 150 %).
+        if root.icon == 1 : FilmViewGlyph {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 16px; height: 16px;
             tint: root.tone;
         }
-        // grid: the vertical rule on the LEFT (the dock's left edge) + 3×3 filled square dots.
-        // ── v0.8.190: ONE DERIVATION, AND IT IS NOT HERE ANY MORE. ────────────────────────
-        // This host and edges.slint's `EdgePillLeft` each carried a byte-identical copy of the
-        // dot-origin arithmetic, the rule element and the `GridDotBlock` mount, kept in step by
-        // comment — the L7 shape this glyph pair has drifted on twice (v0.8.119, v0.8.188). The
-        // derivation now lives ONCE in glyphs.slint's `GridGlyph`, which fills its host and
-        // solves its own centring from the host's box, so a mount says only which tint it wants.
-        // Measured output is byte-identical to the 1px cell the owner judged; the numbers are
-        // pinned in `the_grid_rule_is_the_film_lines_walk_transposed`, not restated here.
-        // The TouchArea below is unaffected: a Rectangle child never takes input.
-        if root.icon == 2 : GridGlyph { tint: root.tone; }
+        // IC9 (14 November 2026, "for B2 I choose icon #2"): a grid on the left of a window, 16 px, as the film chip
+        // (A2c: exactly centred, as above).
+        if root.icon == 2 : GridViewGlyph {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 16px; height: 16px;
+            tint: root.tone;
+        }
+        // The Library button's icon (17 November 2026; SPEC-B3-step6bc ruling 2): the thin rounded frame with 4 x 2
+        // dots, in its own 22 px box, exactly centred across as the two above, and down by `Theme.view-y` (half a real
+        // pixel above the middle at 150 %, where its drawing is made for the middle of a real pixel). Its button is
+        // 38 x 26 px in both looks, its width in `Theme.view-px`'s real pixels and its height the row's: the mount sets
+        // both (toolbar.slint), so the icon has 8 px across and 6 down on each side, and its drawing for the scale
+        // lands as drawn (glyphs.slint).
+        if root.icon == 3 : LibraryViewGlyph {
+            x: (parent.width - self.width) / 2;
+            y: Theme.view-y(parent.height, self.height);
+            tint: root.tone;
+        }
         scta := TouchArea {
             enabled: root.hit;
             mouse-cursor: pointer;
@@ -358,6 +415,118 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
         }
     }
 
+    // THE TITLE BAR'S BACK AND FORWARD (register NV3, the owner, 15 November 2026: "the joined back/forward buttons
+    // should stay square not stretched to rectangle", and "NV3 both A": two squares with the hairline between them;
+    // 2 December 2026: built as decided, first in the title bar's group in both views). ONE control of two SQUARE
+    // slices, Back then Forward. Its kind is the two-element control of the title bar (the Photo | Library switch,
+    // `ViewSwitch`: one track, a slice under the pointer washed); each slice is the title bar's section button
+    // (`SectionChip`, the filmstrip button) in size, face, ink and hover, so the pair stands in the row as its
+    // neighbours do:
+    //  - Each slice 26 x 26 in an even number of real pixels (`Theme.even-px`, the row's height), in BOTH looks (the
+    //    owner's squares; legacy blur's section buttons are 34 wide, a square here). Corner 8 on the outer corners in
+    //    the new glass (`Theme.radius-ctrl`), the section button's small corner in legacy blur (`Theme.radius-sm`).
+    //  - The face: the section button's at rest, not lit: the new glass `Theme.bar-piece`; "Glass pills" one piece of
+    //    the bar's glass for the pair (`tb-slot`); "Dark pills" `Theme.dark-glass`; legacy blur the well with its
+    //    hairline (`Theme.well`, `Theme.border-strong`).
+    //  - The hairline between the two slices: one real pixel of `Theme.border-strong` (the app's hairline on
+    //    interactive rests), at the left edge of Forward's slice, so both icons keep their exact centres.
+    //  - The icons: the built left-pointing arrow (`ChevronGlyph`, the front page's Back arrow) and the same arrow
+    //    mirrored for Forward, centred in each slice, in the look's icon ink (`Theme.icon-glass`, `Theme.icon`).
+    //  - Under the pointer, a slice that can be used is washed as the section button is (the new glass and "Dark pills":
+    //    `Theme.hover`; legacy blur: `Theme.well-hover`); in "Glass pills" the pair's glass takes its own look under the
+    //    pointer and the slice is washed (`Theme.hover`), as the switch's cell is.
+    //  - A press runs a usable slice only when it is released on the slice it was pressed on (`press-half`).
+    //  - A slice that leads nowhere (Forward at the newest place, Back at the oldest) is dimmed the way the title bar
+    //    dims a tool that cannot be used (`IconBtn`'s `enabled`: the icon at 35 %, no wash, a press does nothing) and
+    //    has no tooltip.
+    //  - Each usable slice has its tooltip through the shared `Tip` channel, centred under it ("Back to 2026",
+    //    "Forward to 2026"), written when the pointer enters the slice and cleared when it leaves, when a press is made
+    //    (the press may change where it goes) or when the slice stops being usable.
+    export component NavPair inherits Rectangle {
+        in property <bool> back-on: false;
+        in property <bool> forward-on: false;
+        in property <bool> hit: true;      // M6: input gate (fading title bar)
+        in property <bool> glass: false;
+        in property <int> way: 0;          // the title bar's way (toolbar.slint, `tb-way`), as `SectionChip`'s
+        in property <int> tb-slot: -1;
+        in property <string> back-tip: "";
+        in property <string> forward-tip: "";
+        callback go(bool);                 // true = Forward
+        out property <length> side: Theme.even-px(26px);
+        property <length> hair: Theme.line-px(0.5px); // one real pixel
+        property <length> corner: root.glass ? Theme.radius-ctrl : Theme.radius-sm;
+        width: 2 * root.side; height: Theme.even-px(26px);
+        border-radius: root.corner;
+        background: root.way == 1 ? (tbglass.ok ? transparent : Theme.bar-piece)
+            : root.way == 2 ? Theme.dark-glass
+            : root.glass ? Theme.bar-piece : Theme.well;
+        border-width: root.glass ? 0px : 1px; border-color: Theme.border-strong;
+        // The slice under the pointer (-1 none, 0 Back, 1 Forward) and whether it can be used.
+        property <int> hot: ta.has-hover ? (ta.mouse-x >= root.side ? 1 : 0) : -1;
+        property <bool> hot-on: root.hot == 0 ? root.back-on : root.hot == 1 ? root.forward-on : false;
+        property <string> hot-tip: !root.hot-on ? "" : root.hot == 0 ? root.back-tip : root.forward-tip;
+        property <float> hov: root.hot-on ? 1.0 : 0.0;
+        animate hov { duration: Theme.anim; easing: ease; }
+        tbglass := TbGlassPiece {
+            x: 0; y: 0; width: root.width; height: root.height;
+            slot: root.tb-slot; shown: root.way == 1; radius: root.border-radius; hover: root.hov; fade: root.opacity;
+        }
+        // The wash under the pointer, over the slice's own part of the face (its outer corners only rounded).
+        for i in 2 : Rectangle {
+            x: i * root.side; y: 0; width: root.side; height: root.height;
+            border-top-left-radius: i == 0 ? root.corner : 0px; border-bottom-left-radius: i == 0 ? root.corner : 0px;
+            border-top-right-radius: i == 1 ? root.corner : 0px; border-bottom-right-radius: i == 1 ? root.corner : 0px;
+            background: root.hot == i && root.hot-on ? (root.glass || root.way != 0 ? Theme.hover : Theme.well-hover) : transparent;
+            animate background { duration: Theme.anim; easing: ease; }
+        }
+        Rectangle {
+            x: root.side; y: 0; width: root.hair; height: root.height;
+            background: Theme.border-strong;
+        }
+        property <color> ink: root.glass ? Theme.icon-glass : Theme.icon;
+        ChevronGlyph {
+            left: true;
+            x: (root.side - self.width) / 2; y: (root.height - self.height) / 2;
+            tint: root.back-on ? root.ink : root.ink.with-alpha(0.35);
+        }
+        ChevronGlyph {
+            right: true;
+            x: root.side + (root.side - self.width) / 2; y: (root.height - self.height) / 2;
+            tint: root.forward-on ? root.ink : root.ink.with-alpha(0.35);
+        }
+        // The tooltip of the slice under the pointer (the shared delayed-tooltip report, `SectionChip`'s, per slice).
+        // `wrote`: the words this control last wrote, so it clears only its own (the words may have changed since).
+        property <string> wrote;
+        changed hot-tip => {
+            if (Tip.text != "" && Tip.text == root.wrote) { Tip.text = ""; }
+            root.wrote = root.hot-tip;
+            if (root.hot-tip != "") {
+                Tip.text = root.hot-tip; Tip.cx = ta.absolute-position.x + root.hot * root.side + root.side / 2;
+            }
+        }
+        // THE HALF OF THE PRESS (review 138, finding 7): the pair is one pointer area, so a press on one half released on
+        // the other would run the other half. A half runs only when the release is on the half the press was on, as the
+        // folder path's names do (toolbar.slint, `pathta`'s `press-same`); `pointer-event` runs before `clicked` at a
+        // release, so `clicked` reads the half taken at the press. The look under a held pointer is as before: the wash
+        // follows the half under the pointer.
+        property <int> press-half: -1;
+        ta := TouchArea {
+            enabled: root.hit;
+            mouse-cursor: pointer;
+            pointer-event(e) => {
+                if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                    root.press-half = self.mouse-x >= root.side ? 1 : 0;
+                }
+            }
+            clicked => {
+                if (root.hot-on && root.hot == root.press-half) {
+                    if (Tip.text != "" && Tip.text == root.wrote) { Tip.text = ""; }
+                    root.go(root.hot == 1);
+                }
+            }
+        }
+    }
+
     // EXIF pick/reject toggle (Figma "dim rest → SOLID active"): a soft tint at rest, the full solid
     // colour + light text when engaged. `danger` picks the reject (red + archive glyph) vs pick (blue +
     // flag glyph) family; `on` is the engaged state; caller sets width + wires `toggled`.
@@ -374,88 +543,80 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
         // the halo has room, and 6/26 = 0.23 puts it in the same ratio family as the tile (0.13), the
         // corner badges (0.18) and the star carrier (0.28).
         in property <bool> glow: false;
-        // v0.8.133 (C.4 iii, ledger L5): the button HUGS its label above a floor, instead of the two
-        // hard 70/86px literals it carried. While armed the label is counted AND directed ("Unflag
-        // 12"), which no fixed width can hold: at 276px of row budget the old literals left the row
-        // 1px of slack, so the first three-digit selection ran the stars off the glass. The floors
-        // ARE the old literals, so the single-photo row is byte-identical.
+        // v0.8.133 (C.4 iii, ledger L5): the button HUGS its label above a floor. While armed the
+        // label is counted AND directed ("Unflag 12"), which no fixed width can hold.
         in property <length> min-w: 70px;
         callback toggled;
         property <color> tone: root.danger ? Theme.danger : Theme.accent;
         property <color> fill: root.danger ? Theme.danger-soft : Theme.accent-soft;
         in property <color> fill-hover: root.fill; // D10: explicit hover step for the soft rest
-        // v0.8.135 (W3) - THE ARMED REST FILL IS OPAQUE, and that is the whole fix for "the armed
-        // row looks washed out". `fill` is a TRANSLUCENT tint (accent-soft 16% / danger-soft 24%),
-        // and the 6px 55%-white halo this button casts while armed renders BEHIND it - so the halo's
-        // own core shone straight through the button's face and greyed the glyph and the label with
-        // it. The hover step is already an OPAQUE flatten of that same tint over the panel's base
-        // (`fill-hover` = accent-hover-flat / danger-hover-flat, the v0.8.48 tokens), which is the
-        // hover grammar the owner endorsed - so while armed-and-off the button simply RESTS at it.
-        // No rim, no new token, one expression: armed OR hovered means the opaque flatten.
+        // ── THE ARMED BUTTON (v0.8.138, X6: the owner's complete model). ─────────────────────────
+        // "the glow should not make the whole button brighter or darker, simply just add the glow,
+        // and other parts should be the same in terms of hover and styling." And, one feel-test
+        // before it: "I simply want identical hover effects for both normal (no selection) and bulk
+        // (some photos selected) mode, not a new hover effect that is inconsistent with the rest of
+        // the app."
         //
-        // ── v0.8.136 (V2, owner report) — ...AND THEN HOVER HAD NOWHERE LEFT TO GO. ───────────────
-        // Moving the armed REST onto `fill-hover` moved it onto the state the pointer used to
-        // produce, so with a selection live the two counted buttons answered a hover with nothing at
-        // all: "these buttons now have no hover state when some photos are selected" (owner
-        // verbatim). A control that would write to twelve photographs is the LAST one allowed to go
-        // quiet under the pointer.
+        // So an armed button is styled IDENTICALLY to a normal one — same rest, same hover, same
+        // glyph, same label treatment, same rim — and arming adds exactly two things: THE HALO, and
+        // THE COUNTED LABEL. The hover rule is the app's, not this button's: A HOVER IS THE REST FACE
+        // WASHED BY Theme.hover. Rest is `fill` (the soft tint) and hover is `fill-hover`, ARMED OR
+        // NOT: a control that would write to twelve photographs is the LAST one allowed to go quiet
+        // under the pointer. The caller picks `fill-hover` by what lies under the button
+        // (`CullActionRow`): on a solid panel, the opaque flatten of the hover step over that panel
+        // (`*-hover-flat`); on the new glass (`clean`), a see-through tint, the owner's pick B of
+        // 24 November 2026 ("B looks good, implement it": the accent at 40 %, the danger colour at
+        // 50 %), after "the hover of the flag/reject button on the exif panel is still opaque
+        // (dispite that the idle state is glass/semitransparent)". See-through is safe there: the glass, not a solid panel, is under the
+        // face, and a button on the new glass casts no halo (one photo: no glow; armed: `lit`), so
+        // only the glass shows through it.
         //
-        // ── v0.8.137 (W4) — THE THIRD CORRECTION, AND THE LAST ONE THIS NEEDS. ────────────────────
-        // v0.8.136 answered it by promoting the armed hover to `tone` (the ON state's own fill) and
-        // stepping the halo 55 -> 85. The owner's fourth feel-test rejects the whole shape of that
-        // answer, not its values: "I simply want identical hover effects for both normal (no
-        // selection) and bulk (some photos selected) mode, not a new hover effect that is
-        // inconsistent with the rest of the app."
+        // The one complication is opacity, not colour. `fill` is a TRANSLUCENT tint (accent-soft 16% /
+        // danger-soft 24%), and the 6px 55%-white halo this button casts while armed renders BEHIND its
+        // face, so an armed button wearing the translucent rest would show the halo's core through
+        // itself and lift — the "brighter" in his sentence. So the armed rest is `fill-soft-flat`: the
+        // OPAQUE FLATTEN of the very same tint over the same base (theme.slint). Same rendered pixel on
+        // this button's guaranteed-solid host, no halo bleed. The difference is a rendering fact, not
+        // a visual state.
         //
-        // So the rule is one sentence, and it is the app's, not this button's: A HOVER IS THE REST
-        // FACE WASHED BY Theme.hover. Unarmed, rest is `fill` (the soft tint) and hover is
-        // `fill-hover` (its opaque flatten). v0.8.137 gave the armed state its own SHIFTED-UP
-        // version of that pair; v0.8.138 (X6, below) deletes the shift, because shifted up is
-        // brighter and brighter is what the owner went on to name.
+        //  - `solid` is `root.on` ALONE. The ON tone is a fact about the photographs ("all 12 already
+        //    carry this mark"); a pointer never produces it.
+        //  - the glyph and the label key on `on`, because they follow the tone that means ON.
+        //  - THE HALO DOES NOT STEP under the pointer. It is constant at glow-select while armed: the
+        //    halo says "plural", and how many photographs this button would write to does not change
+        //    when the pointer arrives.
         //
-        // Three things v0.8.136 did are therefore undone, each for the same reason:
-        //  - `solid` is `root.on` ALONE again. The ON tone is a fact about the photographs ("all 12
-        //    already carry this mark"); letting a pointer produce it made the strongest state in the
-        //    button reachable by hovering, which no other control here does.
-        //  - the glyph and the label re-key on `on`, because they follow the tone that means ON.
-        //  - the HALO DOES NOT STEP. It is constant at glow-select while armed. A halo step is a
-        //    hover effect normal mode does not have, which is precisely what he asked to remove;
-        //    the halo says "plural", and how many photographs this button would write to does not
-        //    change when the pointer arrives.
-        //
-        // WHY THE RIM STAYS KEYED ON `on` ALONE: armed-off-hovered and armed-on-at-rest are close in
+        // WHY THE RIM IS KEYED ON `on` ALONE: armed-off-hovered and armed-on-at-rest are close in
         // tone, and the 1px divider rim is what tells them apart — it means "this group ALREADY
         // carries the mark", a fact about the photographs, never a fact about the pointer. (The
         // label says it too: "Unflag 12" is only ever composed for a set that is entirely flagged.)
-        // The section-4 "glow only, never a rim" ruling is about the BULK state, which is still
-        // carried by the halo alone; this rim predates the selection round and is unchanged.
-        //
-        // ── v0.8.138 (X6) — THE OWNER'S COMPLETE MODEL, WHICH RETIRES THE LADDER ABOVE. ──────────
-        // "the glow should not make the whole button brighter or darker, simply just add the glow,
-        // and other parts should be the same in terms of hover and styling."
-        //
-        // Every previous answer here, including v0.8.137's, kept a two-rung ladder: the armed pair
-        // was the unarmed pair SHIFTED UP. Shifted up is brighter, and brighter is the thing he has
-        // now named directly. So there is no armed ladder any more. An armed button is styled
-        // IDENTICALLY to a normal one — same rest, same hover, same glyph, same label treatment,
-        // same rim — and arming adds exactly two things: THE HALO, and THE COUNTED LABEL.
-        //
-        // The one honest complication is opacity, not colour. `fill` is a translucent tint, and a
-        // 55%-white halo renders BEHIND this button's face, so an armed button wearing the
-        // translucent rest shows the halo's core through itself and lifts — which is the v0.8.135
-        // defect and, read literally, the "brighter" in his sentence. So the armed rest is
-        // `fill-soft-flat`: the OPAQUE FLATTEN of the very same tint over the same base (theme.slint
-        // / X6). Same rendered pixel on this button's guaranteed-solid host, no halo bleed. The
-        // difference is a rendering fact, not a visual state.
-        //
-        // HOVER IS NOW ONE FACE, `fill-hover`, ARMED OR NOT — which is what makes the whole
-        // expression below shorter than what it replaces, and is the clearest evidence the model is
-        // right: the rule needed no armed arm at all.
+        // The section-4 "glow only, never a rim" ruling is about the BULK state, which is carried by
+        // the halo alone.
         property <bool> solid: root.on;
         // The armed REST face — the opaque twin of `fill`. Derived here rather than passed in, for
         // the reason `tone` and `fill` are: it is a pure function of `danger`, never a caller's
-        // decision. (This replaces v0.8.137's `fill-armed-hover`, deleted with its two tokens.)
+        // decision.
         property <color> fill-soft-flat: root.danger ? Theme.danger-soft-flat : Theme.accent-soft-flat;
+        // ── Glass trial, step 3 (branch `claude/glass-trial`; the opened panel's row on the glass, LIGHTBOX
+        // ROW). `lit` = a white light lies under this armed button in the glass, so it keeps its REST face
+        // (the light comes through the wash), casts no halo (the light is the glow), and its label and glyph
+        // take a deeper shade of their own colour so they read on the pale lit face (the accent x 0.62,
+        // the danger colour x 0.70: the sketch's stand-ins). Under the pointer and when on, as today. False
+        // (every other use, and every frame without the glass) = exactly as before. `face`, `ink` and
+        // `halo` are what the button paints, named so the rig can pin it.
+        in property <bool> lit: false;
+        // Brief 4, T3: `clean` = the button sits on the trial's glass (the opened panel showing its glass, not
+        // the Full list). The ON state's 1 px `Theme.divider` rim, all but invisible on today's dark panel,
+        // reads as a dark line round the solid face over a bright photo (the owner: "remove the rim and make
+        // it look clean"), so on the glass it is not drawn. False = today's rim, byte for byte.
+        in property <bool> clean: false;
+        out property <color> rim: root.on && !root.clean ? Theme.divider : transparent;
+        property <color> deep: root.danger ? Theme.danger.mix(#000000, 0.70) : Theme.accent.mix(#000000, 0.62);
+        out property <brush> face: root.solid ? root.tone
+                  : (ta.has-hover ? root.fill-hover
+                                  : (root.glow && !root.lit ? root.fill-soft-flat : root.fill));
+        out property <color> ink: root.solid ? Theme.text-on-accent : ((root.lit && !ta.has-hover) ? root.deep : root.tone);
+        out property <color> halo: root.glow && !root.lit ? Theme.glow-select : transparent;
         height: 26px; border-radius: Theme.radius-sm;
         // v0.8.136 (V1): the hug is PUBLISHED, and `width` is now just a mirror of it. The EXIF
         // panel sizes itself from this row's line-1 need, and a need summed from the buttons'
@@ -469,13 +630,11 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
         // term, and only to swap a translucent tint for its opaque twin. Written in this order
         // deliberately: hover is decided BEFORE arming is consulted, so the expression itself says
         // "the pointer's answer does not depend on the selection".
-        background: root.solid ? root.tone
-                  : (ta.has-hover ? root.fill-hover
-                                  : (root.glow ? root.fill-soft-flat : root.fill));
+        background: root.face;
         border-width: 1px;
-        border-color: root.on ? (Theme.divider) : transparent;
+        border-color: root.rim;
         // v0.8.137 (W4): CONSTANT while armed — the halo counts photographs, not pointers.
-        drop-shadow-color: root.glow ? Theme.glow-select : transparent;
+        drop-shadow-color: root.halo;
         drop-shadow-blur: 6px;
         drop-shadow-offset-y: 0px;
         animate background, drop-shadow-color { duration: Theme.anim; easing: ease; }
@@ -491,10 +650,11 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
                 // literally the same expressions armed and unarmed — which is the "other parts
                 // should be the same in terms of hover and styling" half of the owner's ruling,
                 // satisfied by there being nothing to satisfy.
-                if root.danger : ArchiveGlyph { width: 14px; height: 14px; tint: root.solid ? Theme.text-on-accent : root.tone; }
-                if !root.danger : FlagGlyph { width: 14px; height: 14px; tint: root.solid ? Theme.text-on-accent : root.tone; }
+                if root.danger : ArchiveGlyph { width: 14px; height: 14px; tint: root.ink; }
+                // IC1 (14 November 2026): a flag that is on has its pennant filled (the design refresh's drawing).
+                if !root.danger : FlagGlyph { width: 14px; height: 14px; tint: root.ink; fill-tint: root.ink; filled: root.solid; }
             }
-            Text { text: root.label; color: root.solid ? Theme.text-on-accent : root.tone;
+            Text { text: root.label; color: root.ink;
                    font-size: Theme.font-md; font-weight: 600; vertical-alignment: center; }
         }
         ta := TouchArea { enabled: root.hit; clicked => { root.toggled(); } }
@@ -587,17 +747,21 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
         hover-glass: true;
         hot: cplta.has-hover;
         border-width: root.pulse ? 3px : 1px; // v0.8.126 (N25): the refusal's anchored signal
-        border-color: root.pinned ? Theme.accent : Theme.border-strong; // v0.8.18: restored the v0.8.10 constant border-strong (pinned accent kept; the v0.8.14 hover-null reverted with the lift family)
-        // v0.8.163: `background` is no longer bound (the glass owns the fill), so only the border
+        // Glass trial, stage 5d: on the glass an unpinned label has no hairline of its own (the glass's lit edge
+        // is its edge, as sheet e draws it); pinned keeps the accent. `glass` false (legacy blur, a frame without it) = today.
+        border-color: root.pinned ? Theme.accent : root.glass ? transparent : Theme.border-strong; // constant under the pointer (the pinned accent apart)
+        // `background` is not bound here (the `GlassPanel` owns the fill, v0.8.163), so only the border
         // weight animates here — the hover crossfade is GlassPanel's own `animate opacity`.
         animate border-width { duration: Theme.anim; easing: ease; }
         row := HorizontalLayout {
             padding-left: 9px; padding-right: Theme.space-2h; padding-top: 4px; padding-bottom: 4px; spacing: Theme.space-1h;
-            Rectangle { width: 11px; // cell stretches to the row height; dot centred inside
-                Rectangle { width: 11px; height: 11px; border-radius: 5.5px;
-                            y: (parent.height - self.height) / 2;
-                            background: root.pinned ? Theme.accent : transparent;
-                            border-width: 1.5px; border-color: root.pinned ? Theme.accent : Theme.text-mute; } }
+            Rectangle { width: 11px; // cell stretches to the row height; the pin centred inside
+                // A2 (15 November 2026; 5b row 16 B): the set's upright pin (was a ring), at the label's 13 px mark size,
+                // filled in the accent while pinned; its box overhangs the 11 px cell evenly (the ink is 6.8 px wide).
+                PinGlyph { width: 13px; height: 13px;
+                           x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                           tint: root.pinned ? Theme.accent : root.icon-ink; // IC13: the host's icon ink
+                           fill-tint: root.pinned ? Theme.accent : transparent; } }
             Text { text: root.letter; color: root.focused ? Theme.accent : Theme.text-mute; font-weight: 700; font-size: Theme.font-md; vertical-alignment: center; }
             // v0.8.126 (R7): the name is the ELASTIC cell - it absorbs the slot's remainder and
             // elides into it, so no literal has to be re-tuned when the bar's width changes again.
@@ -605,7 +769,8 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
                    overflow: elide; horizontal-stretch: 1; min-width: 0px; }
             if root.rating > 0 : Text { text: root.rating; color: Theme.star; font-size: Theme.font-md; vertical-alignment: center; } // P9: compact rating = gold digit (star reserved for the 5-star control)
             // pick/reject use the app-wide FlagGlyph/ArchiveGlyph grammar (was bare ✓/✕ text)
-            if root.flagged : VerticalLayout { alignment: center; FlagGlyph { tint: Theme.accent; width: 13px; height: 13px; } }
+            // IC1 (the refresh, row 29 "Compare label, flag"): the pennant filled.
+            if root.flagged : VerticalLayout { alignment: center; FlagGlyph { tint: Theme.accent; fill-tint: Theme.accent; filled: true; width: 13px; height: 13px; } }
             if root.rejected : VerticalLayout { alignment: center; ArchiveGlyph { tint: Theme.danger; width: 13px; height: 13px; } }
         }
         cplta := TouchArea { mouse-cursor: pointer; clicked => { root.toggle(); } }
@@ -671,16 +836,26 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
     // (W5 rides here quietly: the corrected star path lifts the glyph ink one viewbox unit — ~0.6px
     // at box 19 — off the cluster box's bottom edge, so the visual clearance under the ink grows
     // slightly. No number here is derived from the ink; every one is derived from the Star BOX.)
-    component CullStarCell inherits Rectangle {
+    // Glass trial, step 3 (branch `claude/glass-trial`): EXPORTED, with the star box and the flanks as
+    // inputs, so the right pill shows the SAME star cell (same stars, preview and press) at its 15 px box
+    // and without the plural pill's flanks (the pill's marks never arm). The defaults are today's values.
+    export component CullStarCell inherits Rectangle {
         in property <bool> hit: true;
         in property <int> rating: 0;
-        // v0.8.136 (V3): was `glow` (per-star halo, retired). It means what it always meant —
-        // "these stars would rate N photographs" — and drives the one pill instead of five haloes.
+        in property <length> star-box: 19px;
+        in property <length> flank: Theme.space-2;
+        // The gap between star boxes (the pill: -2 px, 20 px boxes at an 18 px pitch), the empty stars' ink
+        // and the gold stars' edge on the pill's lit patch (Star's own two inputs). Defaults = today.
+        in property <length> star-gap: 3px;
+        in property <color> empty-ink: Theme.star-empty; // CL6
+        in property <bool> edged: false;
+        // v0.8.136 (V3): "these stars would rate N photographs". It drives the ONE pill behind the
+        // row (no star carries a halo of its own).
         in property <bool> armed: false;
         out property <int> hov: starbox.hov;
         callback pressed(int);
         height: 26px; // match the buttons — keeps the 19px stars centred, never clipped
-        width: starbox.preferred-width + 2 * Theme.space-2; // 107px cluster + the pill's flanks
+        width: starbox.preferred-width + 2 * root.flank; // 107px cluster + the pill's flanks
         // Declared FIRST so it paints BEHIND the stars (Slint paints in declaration order).
         pill := StarBulkPill {
             armed: root.armed;
@@ -691,15 +866,15 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
             alignment: center;
             // The pill's flanks, spent as real padding so `starbox` stays exactly 107px wide inside
             // a 123px cell (a HorizontalLayout handed 123px of room would have spread the stars).
-            padding-left: Theme.space-2; padding-right: Theme.space-2;
+            padding-left: root.flank; padding-right: root.flank;
             starbox := HorizontalLayout {
-                spacing: 3px;
+                spacing: root.star-gap;
                 property <int> hov: s1.hov ? 1 : s2.hov ? 2 : s3.hov ? 3 : s4.hov ? 4 : s5.hov ? 5 : 0;
-                s1 := Star { hit: root.hit; index: 1; box: 19px; rating: root.rating; preview: starbox.hov; clicked => { root.pressed(1); } }
-                s2 := Star { hit: root.hit; index: 2; box: 19px; rating: root.rating; preview: starbox.hov; clicked => { root.pressed(2); } }
-                s3 := Star { hit: root.hit; index: 3; box: 19px; rating: root.rating; preview: starbox.hov; clicked => { root.pressed(3); } }
-                s4 := Star { hit: root.hit; index: 4; box: 19px; rating: root.rating; preview: starbox.hov; clicked => { root.pressed(4); } }
-                s5 := Star { hit: root.hit; index: 5; box: 19px; rating: root.rating; preview: starbox.hov; clicked => { root.pressed(5); } }
+                s1 := Star { hit: root.hit; index: 1; box: root.star-box; empty-ink: root.empty-ink; edged: root.edged; rating: root.rating; preview: starbox.hov; clicked => { root.pressed(1); } }
+                s2 := Star { hit: root.hit; index: 2; box: root.star-box; empty-ink: root.empty-ink; edged: root.edged; rating: root.rating; preview: starbox.hov; clicked => { root.pressed(2); } }
+                s3 := Star { hit: root.hit; index: 3; box: root.star-box; empty-ink: root.empty-ink; edged: root.edged; rating: root.rating; preview: starbox.hov; clicked => { root.pressed(3); } }
+                s4 := Star { hit: root.hit; index: 4; box: root.star-box; empty-ink: root.empty-ink; edged: root.edged; rating: root.rating; preview: starbox.hov; clicked => { root.pressed(4); } }
+                s5 := Star { hit: root.hit; index: 5; box: root.star-box; empty-ink: root.empty-ink; edged: root.edged; rating: root.rating; preview: starbox.hov; clicked => { root.pressed(5); } }
             }
         }
     }
@@ -717,6 +892,29 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
         in property <string> bulk-flag-label: "";     // support::bulk_btn_label — "Flag 12" / "Unflag 12"
         in property <string> bulk-reject-label: "";
         in property <int> bulk-uniform-rating: -1;    // -1 = mixed spread ⇒ no star filled
+        // Glass trial, step 3: a white light lies under this armed row in the glass (the opened panel's
+        // LIGHTBOX ROW): the buttons keep their rest faces with deeper labels and no halos, the stars lose
+        // their block pill and halo and take the pill's inks. False = exactly as before.
+        in property <bool> lit: false;
+        // The row sits on the new glass (not a fallback frame): an ON button draws no divider rim (brief 4, T3), and
+        // under the pointer Flag and Reject take the see-through hover faces (pick B, at `flagbtn` / `rejbtn` below).
+        in property <bool> clean: false;
+        out property <color> flag-rim: flagbtn.rim;
+        out property <color> rej-rim: rejbtn.rim;
+        // The light only changes an ARMED row (it is only ever drawn under one).
+        property <bool> lit-armed: root.lit && root.bulk-armed;
+        // What the row paints, for the rig (glass trial).
+        out property <brush> flag-face: flagbtn.face;
+        out property <color> flag-ink: flagbtn.ink;
+        out property <color> flag-halo: flagbtn.halo;
+        out property <brush> rej-face: rejbtn.face;
+        out property <color> rej-ink: rejbtn.ink;
+        out property <color> rej-halo: rejbtn.halo;
+        out property <bool> stars-pill: root.bulk-armed && !root.lit-armed;
+        // The two buttons' widths and the gap between them, for the glass's backings under them.
+        out property <length> flag-w: flagbtn.hug;
+        out property <length> rej-w: rejbtn.hug;
+        out property <length> gap-w: root.btn-gap;
         in property <bool> bulk-flag-on: false;       // every selected photograph already carries the flag
         in property <bool> bulk-reject-on: false;
         // The star cell is MOUNT-GATED onto one line or the other, and a conditional element cannot
@@ -799,21 +997,29 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
                 hit: root.hit;
                 min-w: 70px;
                 label: root.bulk-armed ? root.bulk-flag-label : @tr("falcon" => "Flag");
-                on: root.shown-flag; glow: root.bulk-armed;
-                fill-hover: Theme.accent-hover-flat; // v0.8.48: the v0.8.17 Fix-C opaque flatten of accent-soft-hover over the EXIF panel's guaranteed-solid Theme.base (hot ORs flagbtn.hovered) is the accent-hover-flat TOKEN now, recomputed by Rust from the TRANSFORMED accent/base — stays pixel-identical to the translucent composite in any output gamut, still artifact-safe if a lift returns. Rest fill stays translucent.
+                on: root.shown-flag; glow: root.bulk-armed; lit: root.lit-armed; clean: root.clean;
+                // Under the pointer. On the new glass (`clean`): see-through, the accent at 40 % (`accent-hover-glass`, the
+                // owner's pick B of 24 November 2026), one photo and armed alike. Off it (legacy blur, a fallback frame, the
+                // immersive card): `accent-hover-flat`, the opaque flatten of accent-soft-hover over the solid panel's
+                // Theme.base, recomputed by Rust from the TRANSFORMED accent and base so it matches the translucent
+                // composite in any output gamut.
+                fill-hover: root.clean ? Theme.accent-hover-glass : Theme.accent-hover-flat;
                 toggled => { if (root.bulk-armed) { root.bulk-mark(0); } else { root.set-flag(!root.flagged); } }
             }
             rejbtn := CullButton {
                 hit: root.hit;
                 min-w: 86px;
                 label: root.bulk-armed ? root.bulk-reject-label : @tr("falcon" => "Reject");
-                danger: true; on: root.shown-reject; glow: root.bulk-armed;
-                fill-hover: Theme.danger-hover-flat; // v0.8.48: the v0.8.17 Fix-C opaque flatten of danger-soft-hover over Theme.base is the danger-hover-flat TOKEN now (transformed-ingredient recompute) -- same rationale as Flag.
+                danger: true; on: root.shown-reject; glow: root.bulk-armed; lit: root.lit-armed; clean: root.clean;
+                // Under the pointer, as Flag: on the new glass the danger colour at 50 % (`danger-hover-glass`, pick B);
+                // off it `danger-hover-flat`, the opaque flatten of danger-soft-hover over Theme.base.
+                fill-hover: root.clean ? Theme.danger-hover-glass : Theme.danger-hover-flat;
                 toggled => { if (root.bulk-armed) { root.bulk-mark(1); } else { root.set-reject(!root.rejected); } }
             }
             Rectangle { horizontal-stretch: 1; min-width: 0px; }
             if !root.wrap : CullStarCell {
-                hit: root.hit; rating: root.shown-rating; armed: root.bulk-armed;
+                hit: root.hit; rating: root.shown-rating; armed: root.stars-pill;
+                empty-ink: root.lit-armed ? #606060 : Theme.star-empty; edged: root.lit-armed;
                 changed hov => { root.stars-hot = self.hov > 0; }
                 pressed(v) => { if (root.bulk-armed) { root.bulk-rate(v); } else { root.set-rating(root.rating == v ? 0 : v); } }
             }
@@ -821,7 +1027,8 @@ import { FlagGlyph, ArchiveGlyph, GridGlyph, FilmFrameBlock, LeafGlyph } from "g
         if root.wrap : HorizontalLayout {
             Rectangle { horizontal-stretch: 1; min-width: 0px; } // the stars sit under the buttons' right edge
             CullStarCell {
-                hit: root.hit; rating: root.shown-rating; armed: true;
+                hit: root.hit; rating: root.shown-rating; armed: !root.lit-armed;
+                empty-ink: root.lit-armed ? #606060 : Theme.star-empty; edged: root.lit-armed;
                 changed hov => { root.stars-hot = self.hov > 0; }
                 // The RAW index: which star was pressed. The DIRECTION of a bulk rating is decided
                 // once, Rust-side, from the group's uniform state (F-P6) — never from one surface.

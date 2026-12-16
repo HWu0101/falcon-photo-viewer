@@ -1,11 +1,12 @@
-// v0.9.5 (ui.rs extraction series): the panel scaffolding (GlassPanel, SolidPanel,
-// SettingsGroup, SectionLabel, PanelHeader, HRule) extracted VERBATIM from the slint!
-// macro in src/ui.rs. `export` added — they were macro-file-local.
+// The panel scaffolding: GlassPanel, DarkGlassChip, HoverPreview, SolidPanel, SettingsGroup, DlgBlock, SectionLabel,
+// PanelHeader, HRule, the bottom and right fades, BackdropGlass, the corner stub (CornerStub), the EXIF list and the
+// floating EXIF panel.
 
-import { Theme } from "theme.slint";
-import { AaHairline, CloseGlyph, MinimizeIcon } from "glyphs.slint";
+import { Theme, Gesture } from "theme.slint";
+import { AaHairline, CloseGlyph, MinimizeIcon, PinGlyph } from "glyphs.slint";
 import { IconBtn } from "controls.slint";
-import { ExifRow } from "structs.slint";
+import { ExifRow, GlassSlot, GlassRect, BigGlass, BlockSlot, GlassReg } from "structs.slint";
+import { MiniVBar } from "widgets.slint"; // glass trial: the floating EXIF list's scroll bar
 
     export component GlassPanel inherits Rectangle {
         // Mini-render of the full content area: grid + stage + filmstrip, excluding title bar.
@@ -17,50 +18,107 @@ import { ExifRow } from "structs.slint";
         in property <length> oy;
         in property <length> ox;
         // HOVER-GLASS (2026-07-04, the two always-floating stage panels — EXIF + RAW/zoom, incl.
-        // their minimised forms): in the OPAQUE design they idle as NEUTRAL frosted glass (the
-        // blurred stage under a pure-gray tint — deliberately no cool/warm cast) and SOLIDIFY to
-        // the flat panel surface while the pointer is over them. `hot` is fed by the panel (its
+        // their minimised forms): with legacy blur, and in a frame without their glass, they idle as NEUTRAL
+        // frost (the blurred stage under a pure-gray tint — deliberately no cool/warm cast) and SOLIDIFY to
+        // the flat panel surface while the pointer is over them (A/B Compare's bar stays frosted:
+        // `frost-holds`). `hot` is fed by the panel (its
         // TouchAreas OR'd — Slint hover is exclusive, so the base swallow-area alone would drop
         // out over child buttons). Crossfade: quick in (anim), softer out (anim-med).
         in property <bool> hover-glass: false;
         in property <bool> hot: false;
-        // ── v0.8.185 (D17, OWNER RULING 2026-08-14) — THE PANEL SHADOW IS RETIRED ───────────────
+        // ── THE PANEL'S SHADOW (v0.8.185, D17, OWNER RULING 2026-08-14) ──────────────────────────
         // "the drop shadow behind the context menu feels somehow distracting, so use a softened
         // class of drop shadow like the A/B compare's control bar, and actually I think the heavy
         // drop shadow can be fully retired for all panels and make this the heaviest shadow for
         // all, while other even lighter shadows remains the same".
         //
-        // So 12 / 4 / `Theme.shadow-control` — the class v0.8.184 gave the compare floating controls
-        // as an opt-in, and the class RankRow's dragged row has always cast — is now the app's
-        // HEAVIEST shadow, cast unconditionally by every GlassPanel host: both context menus (the
-        // owner's named trigger), every popup and floating panel, the compare bar and pin labels,
-        // both 40px minimised stubs and the immersive cull card. `SolidPanel` below casts the same
-        // shadow — and since v0.8.185 (W2) that is true BY CONSTRUCTION rather than by two people
-        // typing the same numbers: the geometry is `Theme.shadow-blur` / `Theme.shadow-dy`, bound by
-        // both families here and by the four other sites in the class (the toast card, the
-        // "Scanning…" pill, the tick-degraded banner and RankRow's dragged row). Editing the pair in
-        // theme.slint moves all six; there is no longer a copy to miss.
-        //
-        // The v0.8.184 `control-shadow` in-property and its five opt-in lines are DELETED rather
-        // than left defaulting true: the moment the default equals the opt-in the plumbing is dead,
-        // and a bool nobody sets is a bool that will one day be set by accident. 34 / 12 survives
-        // only as `Theme.shadow-panel`'s definition, kept for the mac branch and marked RETIRED.
-        // UNTOUCHED by the ruling ("other even lighter shadows remains the same"): the 9px selection
-        // glows (filmstrip tile + review tile, grid, settings RatePill), the 6px arm glows (HUD chip,
-        // widgets) and the 12 / 4 RankRow drag lift, which was already this exact class.
-        property <bool> glassy: root.hover-glass; // opaque is permanent (W2) — hover-glass alone decides
-        // Opaque mode: panels FLOAT (all corners rounded — the docked sharp corner is a glass-era
-        // affordance), the frosted-backdrop sample is hidden (Theme.base is already solid), and the
-        // hairline border is gone (Theme.border is transparent, width kept 0 for crispness).
-        // W2: all corners rounded (the docked sharp corner was a glass-era affordance) + no hairline border.
-        border-top-left-radius: Theme.radius;
-        border-top-right-radius: Theme.radius;
-        border-bottom-left-radius: Theme.radius;
-        border-bottom-right-radius: Theme.radius;
+        // So 12 / 4 / `Theme.shadow-control` is the app's HEAVIEST shadow, cast by every GlassPanel
+        // host that does not show its glass (`shadow-shown` below): both context menus (the owner's
+        // named trigger), every popup and floating panel, the compare bar and pin labels, both 40px
+        // minimised stubs and the immersive cull card. `SolidPanel` below casts the same shadow BY
+        // CONSTRUCTION: the geometry is `Theme.shadow-blur` / `Theme.shadow-dy`, bound by both
+        // families here and by the four other sites in the class (the toast card, the "Scanning…"
+        // pill, the tick-degraded banner and RankRow's dragged row). Editing the pair in theme.slint
+        // moves all six.
+        // OUTSIDE the ruling ("other even lighter shadows remains the same"): the 9px selection
+        // glows (filmstrip tile + review tile, grid, settings RatePill) and the 6px arm glows (HUD
+        // chip, widgets).
+        property <bool> glassy: root.hover-glass; // the idle frost: `hover-glass` alone decides
+        // ── THE GLASS (the new look; `src/glass_trial.rs`). ─────────────────────────────────────────
+        // TRUE only while the Look setting is on the new glass AND the glass canvas holds this panel's glass for
+        // its exact current rectangle (the host decides; see `GlassSlot`). Then the
+        // glass, drawn by Falcon's own GPU pass into an `Image` the HOST mounts just under this panel
+        // (outside this clip, which is a cached layer), stands in for the frosted backdrop, the grey
+        // tint and the drop shadow (the glass pass draws its own outside shadow: never a double one).
+        // FALSE (legacy blur, and with the new glass whenever the panel's glass cannot be drawn) = every value below is
+        // the panel's own look, legacy blur's. Under the pointer a panel without its glass goes solid (unless
+        // `frost-holds`), and one on its glass does what `solid-hover` says. The five `out` values are what the panel paints,
+        // named so the rig can pin "as today" (tests/fixtures/glass_panel_probe.slint) and so the
+        // host's rules and value text take the same state.
+        in property <bool> glass: false;
+        out property <bool> backdrop-shown: root.glassy && !root.glass;
+        // Lane G, G4: a SOLID panel (`hover-glass` false) with `solid-rest` (below) whose glass is drawn keeps no
+        // fill of its own (the big panels on glass); without its glass it is today's solid `Theme.base`. Every
+        // other solid host (`solid-rest` false) paints `Theme.base` whatever `glass` says, as before.
+        out property <brush> tint-shown: root.dark-glass ? Theme.dark-glass : root.glassy ? (root.glass ? transparent : #1c1c1cc8)
+            : (root.glass && root.solid-rest ? transparent : Theme.base); // #1c1c1cc8: see the tint Rectangle below
+        out property <color> shadow-shown: root.glass || root.dark-glass ? transparent : Theme.shadow-control;
+        // HAIRLINE 30 (owner, 11 November: "Hairline 30 works"): every rule in see-through white at 30 %
+        // while the glass is on. A literal like the frost tint's: white is white in every output gamut.
+        out property <brush> rule-ink: root.glass ? #ffffff4d : Theme.divider;
+        // BRIGHT TEXT (the owner's glass): the small values take the title's white while the glass is on.
+        out property <brush> value-ink: root.glass ? Theme.text : Theme.text-dim;
+        // IC13 (the owner, 14 November 2026: "#e8e8e8 on solid surfaces, #f7f7f7 (the text white) on glass"):
+        // a button icon drawn straight on this panel takes the icon white while its glass is drawn, today's
+        // solid surface's icon grey otherwise (legacy blur and a frame without the glass).
+        out property <color> icon-ink: root.glass ? Theme.icon-glass : Theme.icon;
+        // ── Glass trial, step 3 ("Under the pointer"). `solid-hover` false = the solid surface below never
+        // fades in while the panel shows its glass (CALM, SNAP, LIFT); a frame that falls back to today's
+        // look (`glass` false) still goes solid as today. `track-hover` true = the panel eases a hover
+        // amount for the glass renderer with today's hover timing (SNAP, LIFT). Both at their defaults
+        // (every host but the trial's, and the trial's with the switch off) = exactly as before.
+        in property <bool> solid-hover: true;
+        in property <bool> track-hover: false;
+        // 17 November 2026 (the owner: "I did not ask you to make it solid, why are you making it solid?"): true = a
+        // frame without the panel's glass (legacy blur, and a frame of the new glass whose glass cannot be drawn) stays FROSTED under
+        // the pointer, as the released app's A/B Compare bar always did; only its glass has a look under the pointer.
+        // False (every other host) = such a frame goes solid under the pointer, as before.
+        in property <bool> frost-holds: false;
+        out property <float> hover-amt: root.track-hover && root.hot ? 1.0 : 0.0;
+        animate hover-amt { duration: root.hot ? Theme.anim : Theme.anim-med; easing: ease; }
+        // Glass trial (lane G, G1): true for a surface whose look without its glass is the SOLID surface, not
+        // the frost (the opened panel's Full view, solid in today's app: "a frame without the glass shows
+        // today's look"; G4: the big panels, solid panels whose glass, when drawn, replaces their fill, see
+        // `tint-shown`). False (every other host, and legacy blur) = exactly as before.
+        in property <bool> solid-rest: false;
+        // The solid surface's target opacity (named so the rig can pin "never solid over the glass").
+        out property <float> solid-target: (root.hot && (root.glass ? root.solid-hover : !root.frost-holds)) || (root.solid-rest && !root.glass) ? 1.0 : 0.0;
+        // Glass trial (13 November): the solid surface's EASED amount, the one value its fade runs on (the
+        // `solid` layer's opacity reads it; the same timing it always had), named so a control on the panel
+        // can follow that very fade with no timer of its own (the pill-style switch's track, `SegTrack`).
+        out property <float> solid-amt: root.solid-target;
+        animate solid-amt { duration: root.hot ? Theme.anim : Theme.anim-med; easing: ease; }
+        // Panels FLOAT: all four corners rounded, and NO border of their own (0 px wide, in
+        // `Theme.no-line`, which draws nothing).
+        // 13 November 2026: the corner is a value a host may hand in (`corner-radius`, default `Theme.radius`, so
+        // every panel that passes nothing draws exactly as before). Only the Review panel's hover preview passes
+        // its own: its rim's width (`Theme.space-1h`), so the rim stays even round the photo's sharp corner (the
+        // owner: "the rounded corners does not fit the photo"). A plain binding, never a ternary (L47); the
+        // drop shadow follows the same corner by itself.
+        in property <length> corner-radius: Theme.radius;
+        // A7 (16 November 2026; P4 C, the owner's pick): a host that is a small card over the photo (the export
+        // progress card, the reading-dates card) is DARK GLASS 55 while the new glass is chosen: black 55 % (`Theme.dark-glass`)
+        // in place of its fill, its white 10 % line just inside the edge (`Theme.dark-glass-rim`), no shadow of its own
+        // (SE5). False (every other host): exactly as before.
+        in property <bool> dark-glass: false;
+        border-top-left-radius: root.corner-radius;
+        border-top-right-radius: root.corner-radius;
+        border-bottom-left-radius: root.corner-radius;
+        border-bottom-right-radius: root.corner-radius;
         border-width: 0px;
-        border-color: Theme.border;
+        border-color: Theme.no-line;
         drop-shadow-blur: Theme.shadow-blur;
-        drop-shadow-color: Theme.shadow-control;
+        drop-shadow-color: root.shadow-shown;
         drop-shadow-offset-y: Theme.shadow-dy;
         clip: true;
         // v0.8.162: named so the geometry rig can measure the ONE invariant this whole mechanism
@@ -69,23 +127,50 @@ import { ExifRow } from "structs.slint";
             source: root.backdrop;
             image-rendering: smooth;
             image-fit: fill;
-            // the blurred stage sample only serves the hover-glass panels' idle frost now
-            visible: root.glassy;
+            // the blurred stage sample serves only the hover-glass panels' idle frost
+            visible: root.backdrop-shown;
             x: root.ox - root.x;
             y: root.oy - root.y;
             width: root.sw;
             height: root.sh;
         }
-        // base tint: neutral translucent gray for the idle hover-glass state (the glass-mode
-        // Theme.base tint is cool by design — wrong for the neutral flat theme), else the panel fill.
-        Rectangle { width: 100%; height: 100%; background: root.glassy ? #1c1c1cc8 : Theme.base; } // #1c1c1cc8 = idle hover-glass frost tint (neutral ~78% gray) — intentional one-off, glass-only, no Theme token
+        // base tint: neutral translucent gray for the idle hover-glass frost, else the panel fill
+        // (nothing where the panel's glass is drawn: `tint-shown`).
+        tint := Rectangle { width: 100%; height: 100%; background: root.tint-shown; } // named for the rig (lane G, G4) // #1c1c1cc8 = idle hover-glass frost tint (neutral ~78% gray) — intentional one-off, glass-only, no Theme token
+        // A7 (P4 C): dark glass 55's line, under the content (it lies in the padding).
+        if root.dark-glass : darkrim := Rectangle {
+            width: 100%; height: 100%; border-radius: root.corner-radius;
+            border-width: 1px; border-color: Theme.dark-glass-rim;
+        }
         // the solid surface fades IN over the glass while hot (and covers the blur completely at 1.0)
-        if root.glassy : Rectangle {
+        if root.glassy : solid := Rectangle { // named for the glass trial's rig (stage 5d)
             width: 100%; height: 100%; background: Theme.base;
-            opacity: root.hot ? 1.0 : 0.0;
-            animate opacity { duration: root.hot ? Theme.anim : Theme.anim-med; easing: ease; }
+            opacity: root.solid-amt; // eased by `solid-amt` itself (one fade, readable by the host)
         }
         @children
+    }
+
+    // THE DARK GLASS CHIP: the small status pill over the photo ("Loading…" on the stage, on each Compare half and on
+    // the mouse-over card; "Both halves are pinned — the wheel zooms"; "Scanning folder…"). With the new glass chosen
+    // (`Theme.new-glass`) its fill is "dark glass 55" (`Theme.dark-glass`) with the dark glass's white 10 % line
+    // (`Theme.dark-glass-rim`); with legacy blur its fill is `legacy-fill` (`Theme.block`; the scanning pill passes
+    // `Theme.base`) with the `Theme.border-strong` line. The host places and sizes it and puts its words inside.
+    // `lifted` (the scanning pill, the larger one): no line of its own; with the new glass the dark glass's line is drawn
+    // just inside its edge over the whole fill, and the host gives it legacy blur's resting elevation through
+    // `lift-shadow` (transparent with the new glass: dark glass has no shadow of its own, SE5). The line's colour is the
+    // only thing `lifted` switches on the chip itself (a transparent line draws no line), so every chip is the same
+    // kind of rectangle in both looks.
+    export component DarkGlassChip inherits Rectangle {
+        in property <color> legacy-fill: Theme.block;
+        in property <bool> lifted: false;
+        out property <color> lift-shadow: Theme.new-glass ? transparent : Theme.shadow-control;
+        border-radius: Theme.radius;
+        background: Theme.new-glass ? Theme.dark-glass : root.legacy-fill;
+        border-width: 1px;
+        border-color: root.lifted ? transparent : (Theme.new-glass ? Theme.dark-glass-rim : Theme.border-strong);
+        if root.lifted && Theme.new-glass : Rectangle {
+            border-radius: root.border-radius; border-width: 1px; border-color: Theme.dark-glass-rim;
+        }
     }
 
     // ── v1.0.0-rc (queue item 31, sheet 2.5) — THE REVIEW PANEL'S HOVER PREVIEW CARD. ──────────
@@ -99,17 +184,18 @@ import { ExifRow } from "structs.slint";
     //     hover that keeps it alive, and a focus taker would kill Esc and the arrow scrub. The
     //     tree's own display-only surfaces say the same thing (`tiplayer`: "DISPLAY-ONLY: no
     //     TouchArea (it can never steal pointer events)").
-    //   * NO `opacity:` and NO `animate`. An Opacity item over more than one child is an offscreen
-    //     layer that blits at its raw fractional device origin and bilinearly resamples everything
-    //     inside it (ledger L48) — the exact softness this feature exists to remove — and a fade
-    //     would put the photograph through one on every appearance. The owner's h4 ruling is "no
-    //     fade" for this reason.
-    //   * NO `clip:` and no radius OF ITS OWN. The rounded rim belongs to the `GlassPanel` inside;
+    //   * NO `opacity:` and NO `animate`: the owner's h4 ruling is "no fade". (An Opacity item over
+    //     more than one child is an offscreen layer, ledger L48: a fade would put the photograph
+    //     through one more on every appearance.)
+    //   * NO `clip:` and no radius OF ITS OWN. The rounded rim belongs to the `GlassPanel` inside
+    //     (handed the rim's own width as its corner, 13 November 2026: see `corner-radius` below);
     //     the photograph sits INSET on its own ground, so it never reaches a corner and needs no
     //     clip to keep it out of one. (The `GlassPanel` itself is a clip+radius layer host — every
-    //     one in the app is — which is why this component's x, y, width and height are all snapped
-    //     onto whole device pixels: `support::snap_dev` for the size, the `sfx` idiom below for the
-    //     origin, the same spelling the modal dialogs use.)
+    //     one in the app is. The renderer draws a layer that is at rest on whole pixels wherever its
+    //     host sits (Falcon's change R5, the renderer's `FALCON-CHANGES.md`), so the photograph is
+    //     not resampled by the layer; this component's x, y, width and height are snapped onto
+    //     whole device pixels so that the card's own edges are whole pixels too: `support::snap_dev`
+    //     for the size, the `sfx` idiom below for the origin, the same spelling the modal dialogs use.)
     //   * NO ternary on any class-selecting property (`border-*`, `radius`, `clip`, `drop-shadow-*`)
     //     anywhere in it — ledger L47: Slint resolves an element's native class from the mere
     //     PRESENCE of a binding, so `cond ? N : 0` silently changes the draw path in every state.
@@ -123,17 +209,25 @@ import { ExifRow } from "structs.slint";
     export component HoverPreview inherits Rectangle {
         in property <length> win-h: 100000px;   // the window hands its size down (a component root
         in property <length> cy: 0px;           // cannot read `parent` in its own bindings)
-        in property <length> box-w: 0px;        // computed by support::hover_box, already snapped
+        in property <length> box-w: 0px;        // the card, computed by support::hover_card (photo box + rim)
         in property <length> box-h: 0px;
         in property <image> img;
         in property <bool> loading: false;
         in property <float> sf: 1.0;            // win-sf: device px per logical px
+        // Glass trial, lane H, H5 (the owner, 13 November: "Apply to hover preview too"): the frame's glass is
+        // drawn (the host mounts it just under this card and decides when it fits); then the frame keeps no fill
+        // and no shadow of its own. `glass-rest` = the big panels take the glass (`big-d`): a frame without its
+        // glass is today's solid frame. Both false (legacy blur, "Big panels" at Today's, Solid) = exactly as before.
+        // Passed straight to the `GlassPanel`: no ternary here (L47), and the photo box is untouched.
+        in property <bool> glass: false;
+        in property <bool> glass-rest: false;
         property <float> sfx: max(root.sf, 0.5);
         width: root.box-w;
         height: root.box-h;
         // THE X IS SNAPPED, NOT THE BARE 511. At 125 % the card's left edge would land on device
-        // 638.75 and at the owner's 150 % on 766.5 — half a device pixel, on a layer host, which is
-        // the L48 smear this whole component is arranged to avoid. Same `round(v·s)/s` the modal
+        // 638.75 and at the owner's 150 % on 766.5 — half a device pixel, so the card's straight
+        // edges would be spread over two pixel columns (its content is drawn on whole pixels by the
+        // renderer either way: see the note on the layer host above). Same `round(v·s)/s` the modal
         // dialogs use. (DEVIATION from the spec's literal `x: 511px`, recorded in §C.)
         x: Math.round(511 * self.sfx) / self.sfx * 1px;
         // THE Y: the hovered tile's own measured centre, clamped at RENDER between the title bar and
@@ -146,11 +240,23 @@ import { ExifRow } from "structs.slint";
         y: Math.round(self.clamped-y / 1px * self.sfx) / self.sfx * 1px;
         GlassPanel {
             width: 100%; height: 100%;
+            // 13 November 2026 (the owner: "the rounded corners does not fit the photo - either give the image a
+            // mask to fit the rounding or reduce the rounding to fit the sharp corners"; the main session chose
+            // the second): the frame's outer corner is as round as the rim is wide. The photo box's sharp corner
+            // is then the centre of the frame's arc, so the rim is `Theme.space-1h` wide all the way round it, at
+            // every scale, with nothing of the photo hidden and no clip or layer round the photo. The glass's
+            // shape takes the same radius (`glass_trial::d_scene`, `Surface::Preview`). Pinned by
+            // `the_hover_previews_corner_is_its_rim`.
+            corner-radius: Theme.space-1h;
+            glass: root.glass;
+            solid-rest: root.glass-rest;
             // The rim, then the photo ground. `Theme.stage` is the token that means "photo ground"
             // (the compare halves letterbox on the naked stage colour); `image-fit: contain` is the
-            // filmstrip/grid rule — native aspect, no crop — and the box is already the picture's
-            // own shape, so the letterbox is at most a rounding pixel.
-            Rectangle {
+            // filmstrip/grid rule — native aspect, no crop. THIS box (not the card) has the picture's
+            // own shape: Rust sizes the card as this box plus the rim (`support::hover_card`, whose
+            // `HOVER_RIM` is this `Theme.space-1h`, pinned equal by `the_hover_previews_rim_is_one_number`),
+            // so the picture fills it with under one device pixel of ground on the short side.
+            hpground := Rectangle { // named for the glass trial's rig (lane H, H5: the glass's hole)
                 x: Theme.space-1h; y: Theme.space-1h;
                 width: parent.width - 2 * Theme.space-1h;
                 height: parent.height - 2 * Theme.space-1h;
@@ -158,17 +264,14 @@ import { ExifRow } from "structs.slint";
                 Image { source: root.img; image-fit: contain; width: 100%; height: 100%; }
             }
         }
-        // The compare half's own "Loading…" pill, verbatim — 26px, Theme.block + Theme.radius + a
-        // 1px border-strong, font-sm/600 in text-dim, centred. A conditional SIBLING, never a
-        // ternary on a class-selecting property (L47). It is shown only while a browse decode for
-        // THIS shot is genuinely in flight, so the word is never a lie (Nielsen H1).
-        if root.loading : Rectangle {
+        // The "Loading…" pill, the Compare halves' own: the shared `DarkGlassChip` (it follows the look), 26 px,
+        // font-sm/600 in text-dim, centred. A conditional SIBLING, never a ternary on a class-selecting property (L47).
+        // It is shown only while a browse decode for THIS shot is genuinely in flight, so the word is never a lie
+        // (Nielsen H1).
+        if root.loading : DarkGlassChip {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             width: hpill.preferred-width + 26px; height: 26px;
-            border-radius: Theme.radius;
-            background: Theme.block;
-            border-width: 1px; border-color: Theme.border-strong;
             hpill := Text {
                 x: 13px; text: @tr("falcon" => "Loading…");
                 color: Theme.text-dim; font-size: Theme.font-sm; font-weight: 600;
@@ -180,22 +283,21 @@ import { ExifRow } from "structs.slint";
     // Opaque (non-glass) panel chrome for MODAL dialogs sitting over a scrim (confirm / delete sheets).
     // One place for the modal fill + border + radius so every modal matches (Step 5b).
     export component SolidPanel inherits Rectangle {
-        background: Theme.base; // flat design: modals share the base surface
+        // A8 (S1): while its glass is drawn (the big panels' glass, Rust's slot for exactly this rectangle; the host
+        // decides) no fill and no shadow of its own (the glass draws its own); otherwise today's solid sheet.
+        in property <bool> glass: false;
+        background: root.glass ? transparent : Theme.base; // flat design: modals share the base surface
         border-radius: Theme.radius;
         border-width: 0px;
-        border-color: Theme.border;
-        // v0.8.80 (2B, owner ruling) — its VALUES SUPERSEDED by the 08-14 owner ruling (D17): "the
-        // heavy drop shadow can be fully retired for all panels and make this [the softened control
-        // class] the heaviest shadow for all". What 2B ruled — that the modal sheets cast the SAME
-        // blur/offset/colour as GlassPanel — is untouched and is why this block moved with it: the
-        // shared values are now 12 / 4 / Theme.shadow-control (CM-transformed since v0.8.48). EVERY
-        // SolidPanel site is a scrim-centred modal (confirm / rotation-reminder / welcome / delete-
-        // preset), so one elevation still reads correct at all four, and the scrim carries the
-        // separation from the photo that the blur used to over-serve. Codebase precedent for the
+        border-color: Theme.no-line;
+        // THE MODAL SHEETS CAST THE SAME blur/offset/colour AS GlassPanel (v0.8.80, 2B, owner ruling):
+        // 12 / 4 / Theme.shadow-control, the D17 class (see GlassPanel's note), colour-managed like
+        // every token. EVERY SolidPanel site is a scrim-centred modal, so one elevation reads correct
+        // at all of them, and the scrim carries the separation from the photo. Codebase precedent for the
         // three-property form: the toast card (main_window.slint) casts the same shadow WITH children
         // and NO clip — GlassPanel's clip serves its frosted-backdrop Image sampling, not the shadow.
         drop-shadow-blur: Theme.shadow-blur;
-        drop-shadow-color: Theme.shadow-control;
+        drop-shadow-color: root.glass ? transparent : Theme.shadow-control;
         drop-shadow-offset-y: Theme.shadow-dy;
         @children
     }
@@ -206,15 +308,22 @@ import { ExifRow } from "structs.slint";
         // v0.8.44 (G12): the shared titled-card rhythm lives HERE — set `title` and the card
         // renders its own title row (font-body, 12px sides, 7px below) inside the standard
         // pt16 / pb12 / sp9 column, so the tuner cards (resume-cap / Fast View / drag-cone /
-        // reveal-linger / GPU backend) stop re-hardcoding the same six literals. title == ""
+        // reveal-linger / GPU backend) do not each hard-code the same six literals. title == ""
         // (Adaptive Hi-Res, file associations, output gamut — cards whose first row is a
         // ToggleRow, or which hang the 12px side padding on their own wrapper) keeps the raw
         // pass-through: the column then contributes NO padding/spacing → byte-identical.
         in property <string> title: "";
-        border-radius: Theme.radius-ctrl; // V1 (v0.8.2): match the standalone ToggleRow card (radius-ctrl 9px) so the inner row hover (6px, inset 3px) is concentric (9-3=6); was Theme.radius 13px (overturns H3's card tier for settings groups)
-        background: Theme.block;
+        // A7 batch 2 (K2b, the owner's pick): A BLOCK ON A BIG PANEL'S GLASS. `blk` is its slot in `BigGlass` (-1, the
+        // default: not one, as on the welcome panel); while its panel's glass is drawn it gives up its fill, and its own
+        // frosted darkened glass is drawn under it in the panel's glass (`falcon_gpu::panel_glass`) where it pushes its
+        // rectangle, each frame it moves (window logical px).
+        in property <int> blk: -1;
+        out property <bool> on-glass: BigGlass.on(root.blk);
+        BlockSlot { slot: root.blk; width: 100%; height: 100%; } // its rectangle into its slot (structs.slint)
+        border-radius: Theme.radius-ctrl; // V1 (v0.8.2): the standalone ToggleRow card's corner (`radius-ctrl`), not the panels' `Theme.radius`, so a settings group and a lone toggle card match
+        background: root.on-glass ? transparent : Theme.block;
         border-width: 0px;
-        border-color: Theme.border;
+        border-color: Theme.no-line;
         VerticalLayout {
             padding-top: root.title == "" ? 0px : 16px;
             padding-bottom: root.title == "" ? 0px : 12px;
@@ -231,29 +340,161 @@ import { ExifRow } from "structs.slint";
         }
     }
 
+    // A8 (S1, the owner: "adjust the spacing around these K2b blocks so they look similar to the settings panel with
+    // this more cozy spacing"): A GROUP OF A DIALOG THAT BECOMES A BLOCK. `on` (the dialogs' new look, `dlg-d`): a block
+    // with Settings' rhythm (12 px inside, its corner), on its dialog's glass no fill (its block glass is drawn under it,
+    // its rectangle pushed through `BlockSlot`), on a dialog drawn without its glass the cards' block fill as Settings'
+    // on a solid panel; off: exactly today's plain rows (no padding, no fill, no slot).
+    export component DlgBlock inherits Rectangle {
+        in property <bool> on: false;
+        in property <int> blk: -1;
+        in property <length> gap: Theme.space-2;
+        out property <bool> on-glass: BigGlass.on(root.blk);
+        border-radius: Theme.radius-ctrl;
+        background: root.on && !root.on-glass ? Theme.block : transparent;
+        BlockSlot { slot: root.on ? root.blk : -1; width: 100%; height: 100%; }
+        VerticalLayout {
+            padding: root.on ? 12px : 0px;
+            spacing: root.gap;
+            @children
+        }
+    }
+
     // Uppercase section caption inside a panel (INPUT / PERFORMANCE / DISPLAY …). ONE tier so every
-    // section header restyles together (was hand-typed at font-sm/600 with a text-dim/text-mute split).
+    // section header restyles together.
     export component SectionLabel inherits Text {
         color: Theme.text-mute;
         font-size: Theme.font-sm;
         font-weight: 600;
     }
 
-    // Standard panel title row: title (title-size / 600) + an optional close(X) / minimize(−) button.
-    // ONE canonical 16-viewbox X so every panel's dismiss glyph matches (fixes Settings' bespoke
-    // 11-viewbox X and the Speed popup's minus-drawn-as-Close bug). mode 0=close / 1=minimize / 2=none.
+    // How a `PanelHeader`'s title cell takes the pointer (`lead`): `plain` = the title alone, no pointer surface;
+    // `hover` = it reports the pointer (`lead-hover`); `click` = a press calls `lead-clicked`, under the pointing hand;
+    // `drag` = a held press calls `drag-pressed`, `drag-by` at each move and `drag-released`, under the move cursor.
+    export enum HeaderLead { plain, hover, click, drag }
+    // The tier of a lead's text (`tier`, every lead but `plain`): `title` = the panel title's (15 px, 600, the text
+    // white); `chip` = a small dim chip's (11 px, 400, the dim text).
+    export enum HeaderTier { title, chip }
+
+    // THE PANEL TITLE ROW (the clean-up, step 1.4 g, 23 November 2026): the one title row of every panel that has one.
+    // The owner's rules 1, 2 and 6: one component a kind, a variation is a declared option, no second block. The title,
+    // then the host's extras (`@children`: the Events panel's pills, the Review and floating panels' pin, the info
+    // panel's "more" and chevron), then one dismiss button: a close (`mode` 0), a minimise (1) or none (2). The row is
+    // as tall as that 28 px button; the title never makes it taller.
+    //
+    // THE TITLE CELL (`lead`). `plain` is the title text itself, a cell of the row, with the optional `value` and `pill`
+    // after it: Settings, the Speed panel, Events, the font dialog, Review. Every other lead is the cell the Photo View's
+    // three panels share: a cell that stretches, holding a touch area under an eliding text that fills the cell, the
+    // touch area as wide as the text (`lead-hugs`) or the whole cell. Today's users:
+    //   - `hover`, `chip` tier (the develop panel's colour chip): `emphasis` while converting; the host shows the chip's
+    //     note card from `lead-hover`.
+    //   - `click`, `title` tier, `hover-accent` (the info panel's photo name): a press copies the name.
+    //   - `drag`, `title` tier, the whole cell (the floating info panel's name, its drag handle): the host moves the
+    //     panel by `drag-by` and publishes where it landed at `drag-released`.
+    //
+    // What stays the host's: whether the row is mounted, the column's padding and spacing around it, the rule under it,
+    // the panel's swallow area, the panel's hover list (`hot` is one term of it; the host names its own extras there by
+    // their ids), what each press writes, the tips, the chip's note card, and `spacing`, the layout's own (default
+    // `Theme.space-2`, 8 px; the develop panel sets 4 px, the two info panels 2 px).
+    //
+    //     rawhdr := PanelHeader {
+    //         height: 28px; spacing: Theme.space-1;
+    //         lead: HeaderLead.hover; tier: HeaderTier.chip; title: root.cs-chip; emphasis: root.cs-converting;
+    //         lead-live: !root.immersive || root.raw-revealed;
+    //         mode: 1; on-glass: rawpanel.glass; dismiss-live: (!root.immersive || root.raw-revealed) && !root.opening-photo;
+    //         changed lead-hover => { root.cs-hover = self.lead-hover; }
+    //         dismiss => { root.raw-min = true; }
+    //     }
+    //
+    // `lead` and `mode` are fixed for a host: the lead's touch area and the dismiss button are mounted by them (`if`), and
+    // a touch area unmounted under the pointer never reports leaving it (L22).
     export component PanelHeader inherits HorizontalLayout {
+        // IC13: the host's glass is drawn behind this header (the panels pass their `GlassPanel`'s `glass`): the dismiss
+        // mark's icon white and the button's wash on glass. False = the icon grey of a solid panel.
+        in property <bool> on-glass: false;
         in property <string> title;
-        in property <string> value;   // optional bold trailing value (e.g. the Speed popup's live fps)
-        in property <string> pill;    // optional description chip after the title (the Figma value-first header)
+        in property <string> value;   // optional bold trailing value (e.g. the Speed popup's live fps); `plain` lead
+        in property <string> pill;    // optional description chip after the title (the Figma value-first header); `plain` lead
         in property <int> mode: 0;
+        // Whether the dismiss button takes the pointer (its `hit`; false = the pointer passes through it).
+        in property <bool> dismiss-live: true;
+        // The title cell (see above). `lead-live`: whether its touch area takes the pointer (its `enabled`).
+        in property <HeaderLead> lead: HeaderLead.plain;
+        in property <bool> lead-live: true;
+        in property <bool> lead-hugs: true;
+        // The text in the accent while the pointer is on the lead (`hover-accent`), or always (`emphasis`, which in the
+        // `chip` tier is also its bold 700).
+        in property <bool> hover-accent: false;
+        in property <HeaderTier> tier: HeaderTier.title;
+        in property <bool> emphasis: false;
+        // The pointer is on the lead's touch area; on it or on the dismiss button (`hot`, the term of the host's hover
+        // list). Each part is mounted by an `if`, which a binding outside it cannot name, so each reports its own hover
+        // into the row (`changed`); Slint runs those handlers at the end of the pointer event that changed the hover,
+        // before the event returns, so `hot` is settled in the same frame as the hover itself.
+        out property <bool> lead-hover: false;
+        out property <bool> hot: root.lead-hover || root.dismiss-hover;
+        property <bool> dismiss-hover: false;
         callback dismiss;
+        callback lead-clicked();
+        // The `drag` lead: the left press; each move of the held pointer, by how far to move the row (`drag-by`); the
+        // release. `drag-by` is the pointer's travel since the press, measured from the place it pressed in the row
+        // (`pressed-x`, captured once at the press), so a host that moves the row with its panel by exactly what
+        // `drag-by` said (the floating panel) gets, at every move, the increment still to apply: a delta from the
+        // previous move's place in the row would count again the move it had just caused.
+        callback drag-pressed();
+        callback drag-by(dx: length, dy: length);
+        callback drag-released();
         spacing: Theme.space-2;
-        phtitle := Text {
+        if root.lead == HeaderLead.plain : phtitle := Text {
             text: root.title;
             color: root.value == "" ? Theme.text : Theme.text-dim;
             font-size: Theme.title-size; font-weight: 600;
             vertical-alignment: center; horizontal-stretch: (root.value == "" && root.pill == "") ? 1 : 0;
+        }
+        if root.lead != HeaderLead.plain : Rectangle {
+            horizontal-stretch: 1;
+            // Declared before the text, so the text paints over it; it fills the row's height (the 11 px chip centres in
+            // the row instead of floating as an island in a taller band).
+            phlead := TouchArea {
+                enabled: root.lead-live;
+                x: 0; width: root.lead-hugs ? min(phname.preferred-width, parent.width) : parent.width; height: parent.height;
+                mouse-cursor: root.lead == HeaderLead.click ? MouseCursor.pointer : root.lead == HeaderLead.drag ? MouseCursor.move : MouseCursor.default;
+                changed has-hover => { root.lead-hover = self.has-hover; }
+                clicked => {
+                    if (root.lead == HeaderLead.click) { root.lead-clicked(); }
+                }
+                moved => {
+                    if (self.pressed && root.lead == HeaderLead.drag) {
+                        // The drag-smoothness round (the owner, 15 November 2026: the floating panel "may drop frames when
+                        // dragging right after scrolled past a few photos and stopped"): every move of the drag tells the
+                        // publish gate, so the photos being prepared ahead wait for the hand. The host's drag reaches Rust
+                        // only at the release, so this call is all that tells Rust it is happening.
+                        Gesture.input();
+                        root.drag-by(self.mouse-x - self.pressed-x, self.mouse-y - self.pressed-y);
+                    }
+                }
+                pointer-event(e) => {
+                    if (root.lead == HeaderLead.drag) {
+                        // …and the press tells it too, so the hold is in place before the first frame of the drag rather
+                        // than one move late.
+                        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                            Gesture.input();
+                            root.drag-pressed();
+                        }
+                        if (e.kind == PointerEventKind.up) { root.drag-released(); }
+                    }
+                }
+            }
+            phname := Text {
+                width: 100%; height: 100%;
+                text: root.title;
+                color: root.emphasis || (root.hover-accent && phlead.has-hover) ? Theme.accent
+                    : root.tier == HeaderTier.chip ? Theme.text-dim : Theme.text;
+                font-size: root.tier == HeaderTier.chip ? Theme.font-sm : Theme.title-size;
+                font-weight: root.tier == HeaderTier.chip ? (root.emphasis ? 700 : 400) : 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
         }
         if root.pill != "" : VerticalLayout {
             alignment: center;
@@ -273,21 +514,20 @@ import { ExifRow } from "structs.slint";
         // between the title and the dismiss X. Headers without children are byte-identical.
         @children
         if root.mode != 2 : phclose := IconBtn {
-            width: Theme.hit-primary; height: Theme.hit-primary;
+            width: Theme.hit-primary; height: Theme.hit-primary; on-glass: root.on-glass; // A7: the wash on glass
+            hit: root.dismiss-live;
+            changed hovered => { root.dismiss-hover = self.hovered; }
             clicked => { root.dismiss(); }
-            // ── v0.8.138 (X2, owner report): THE × GROWS TO THE TITLE SIZE. ────────────────────
+            // ── THE × IS THE TITLE'S SIZE (v0.8.138, X2, owner report). ────────────────────────
             // "too small, make it bigger to match the title text of these panels" — users, relayed
-            // by the owner. The title beside it is `Theme.title-size` 15px, and the glyph was drawn
-            // in a 12px box, so the dismiss mark read as a footnote on a heading.
+            // by the owner. The title beside it is `Theme.title-size` 15px.
             //
             // THE BOX IS 16px, NOT 15px, AND THAT IS AN L41 DECISION, NOT A ROUNDING. 15-in-28
-            // centres at (28 - 15) / 2 = 6.5px — this resize would have MINTED a half-pixel origin
-            // of exactly the kind X1 above is spending a whole item removing, and on the app's most
-            // repeated glyph. 16-in-28 centres at (28 - 16) / 2 = 6px exactly: integer, even, and
+            // centres at (28 - 15) / 2 = 6.5px — a half-pixel origin on the app's most repeated
+            // glyph. 16-in-28 centres at (28 - 16) / 2 = 6px exactly: integer, even, and
             // one logical px larger than the title text rather than one smaller. The BUTTON is
-            // untouched at `Theme.hit-primary` 28px, so nothing about clicking this changes, and
-            // 16 < 28 means no header row can grow (the row's height is the IconBtn's, and the
-            // 15px Text is shorter than both).
+            // `Theme.hit-primary` 28px, and 16 < 28 means no header row can grow (the row's
+            // height is the IconBtn's, and the 15px Text is shorter than both).
             // STROKE stays `Theme.icon-stroke` 1.4px — its own token comment certifies that weight
             // for 13-16px glyphs, which is exactly the range this move lands in.
             // SCOPE: this component only. The toast / event-row 26px dismiss squares keep their
@@ -296,32 +536,26 @@ import { ExifRow } from "structs.slint";
             if root.mode == 0 : CloseGlyph {
                 x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2;
                 width: 16px; height: 16px;
+                tint: root.on-glass ? Theme.icon-glass : Theme.icon; // IC13
             }
-            // v0.8.138 (X1): the minimise arm draws the SHARED `MinimizeIcon` instead of a private
-            // 11x1.5px Rectangle. That twin had no caller (mode was 0 at all five PanelHeader
-            // sites), so it was a second minus mark drifting quietly out of step with the one three
-            // panels actually show — it is where the 1.5px weight X1 adopts came from. Routed
-            // rather than deleted: the capability is real and now costs one line that cannot drift.
-            if root.mode == 1 : MinimizeIcon { }
+            // v0.8.138 (X1): the minimise arm draws the SHARED `MinimizeIcon`, the one minus mark the
+            // panels show: one line that cannot drift from them.
+            if root.mode == 1 : MinimizeIcon { on-glass: root.on-glass; }
         }
     }
 
     // Flush full-width 1px horizontal rule (section separators in panels).
-    // v0.8.191: it inherits `AaHairline`, not `Rectangle`. The sentence that stood here said it
-    // "behaves identically to the inline `HRule { }` it replaces" because "a component inheriting
-    // Rectangle participates in a layout exactly like a bare Rectangle" — which is now the wrong
-    // premise for the right conclusion. The true fact is broader: Slint's LAYOUT properties bind
-    // on ANY element, a user component included, so `HRule { vertical-stretch: 0; }` at the two
-    // Settings mounts still binds exactly as it did against a builtin base. That is asserted, not
-    // assumed, in `every_panel_rule_and_menu_separator_is_the_shared_hairline`.
-    // ── v0.8.191 (H7, the app-wide hairline sweep): the SHARED `AaHairline`, drawn once. ────────
-    // This rule has SEVEN mounts and every one of them sits inside a GlassPanel — a clip + radius,
-    // i.e. an offscreen layer in BOTH window states — so its device row was decided by a
-    // panel-LOCAL y and was permanently different from mount to mount: one device row here, two
-    // there, in the same frame, at the same nominal weight. That is the AA-off plain-fill tie
-    // (L46 addendum), and an anti-aliased stroke does not have it at any phase. The slot is
-    // byte-identical to the plain fill it replaces (1px tall, layout-stretched); only the ink
-    // changed. The whole mechanism lives at glyphs.slint's `AaHairline` banner.
+    // It inherits the SHARED `AaHairline` (v0.8.191, H7, the app-wide hairline sweep), not
+    // `Rectangle`. Slint's LAYOUT properties bind on ANY element, a user component included, so
+    // `HRule { vertical-stretch: 0; }` at the two Settings mounts binds exactly as it would
+    // against a builtin base. That is asserted, not assumed, in
+    // `every_panel_rule_and_menu_separator_is_the_shared_hairline`.
+    // WHY A STROKE: every mount of this rule sits inside a GlassPanel (a clip + radius, i.e. an
+    // offscreen layer in BOTH window states). A plain AA-off fill there takes one device row at
+    // one mount and two at another, in the same frame, at the same nominal weight (the AA-off
+    // plain-fill tie, L46 addendum); an anti-aliased stroke does not have that at any phase. The
+    // slot is a plain fill's (1px tall, layout-stretched); only the ink differs. The whole
+    // mechanism lives at glyphs.slint's `AaHairline` banner.
     export component HRule inherits AaHairline {
         height: 1px;
         tint: Theme.divider;
@@ -344,26 +578,330 @@ import { ExifRow } from "structs.slint";
         animate opacity { duration: Theme.anim; easing: ease; }
     }
 
+    // B4 (19 November 2026; the owner: "use a soft falloff for the top too (appear when scrolled up for a bit, same logic
+    // as the bottom one which disappears if reaches the end)"): `PanelBottomFade` MIRRORED, the list's TOP edge. The
+    // same gradient in the panel's own colour with its opaque stop at the TOP edge, the same height and ease; `more` is
+    // "the list continues above" (scrolled down by more than 1 px), so it is gone at the very top. Pure paint. Mounted
+    // only while its surface shows the new glass (the released look keeps its one bottom edge): the caller's `if`.
+    export component PanelTopFade inherits Rectangle {
+        in property <bool> more: false;
+        height: 28px;
+        background: @linear-gradient(180deg, Theme.base 0%, Theme.base.with-alpha(0.0) 100%);
+        opacity: root.more ? 1.0 : 0.0;
+        animate opacity { duration: Theme.anim; easing: ease; }
+    }
+
+    // A7 (16 November 2026; P2 C, the owner's pick: the list fades out by itself, nothing painted on the glass): A BIG
+    // PANEL'S LIST FADES INTO THE PANEL'S OWN GLASS. While the panel shows its glass, the last `fade-h` (the panel's
+    // `*-fade-h`: 56 px on the big panels' glass) of its scrolling list is covered by the panel's own glass again with an
+    // opacity that rises row by row; its first `fade-h` the same way, mirrored, while it is scrolled down
+    // (`ListTopFadeGlass` below, B4). The panel's glass encode copies those rows of its glass out of the canvas into the
+    // fade texture (`glass-canvas-fade`, one band per panel's bottom edge: `band`, 0 to 3; its top edge in `band + 4`)
+    // with a straight alpha of (row + 0.5) / rows (`falcon_gpu::list_fade`), and this image shows them over the list. Per real pixel that is the sketch's `glass * (1 - keep) + list * keep` (option C
+    // of `proposals.p2`): the list fades out, the glass behind it stays as it is, nothing dark is painted. The fade
+    // texture is NO marker (the canvas is, and the renderer skips a marker image it did not draw), so this is an
+    // ordinary image: no flush, no submit of its own, no Slint layer. Mounted after its panel, outside the panel's
+    // rounded clip, in a frame at `ox`, `oy` of the window; placed on whole real pixels (`Theme.device-scale`), the
+    // same rounding Rust uses for the rows it writes (`glass_backdrop::Backdrop::set_fades`). `geo` is what the host
+    // pushes (window logical px). `more` and its ease as `PanelBottomFade`'s.
+    export component ListFadeGlass inherits Image {
+        in property <int> band;            // 0 Settings, 1 the Review panel, 2 the notifications panel, 3 the Folders panel (`fade_band`)
+        in property <length> ox: 0px;
+        in property <length> oy: 0px;
+        in property <length> list-x;       // the list's left edge, window logical px
+        in property <length> list-bottom;  // the list's bottom edge, window logical px
+        in property <length> list-w;
+        // A7 batch 2 (the architect's ruling B): 56 px on the big panels' glass (`BigGlass`), as the pictures the owner
+        // picked drew it (the list and its blocks fade over the panel's last 56 px); 28 before, and still in a frame where
+        // that glass is not drawn. One definition for the three panels (`glass-fade-h`); a solid panel keeps its
+        // own dark fade and height (`PanelBottomFade`).
+        in property <length> fade-h: 28px;
+        in property <bool> more: true;     // the list continues below (as `PanelBottomFade.more`)
+        in property <float> k: 1.0;        // the panel's own fade in
+        // THE STRIP COVERS EVERY REAL PIXEL THE LIST TOUCHES (the owner's pick, 17 November 2026): its columns run
+        // from floor(list-x * scale) to ceil((list-x + list-w) * scale) and its last row is ceil(list-bottom * scale),
+        // so a real column or row the list only partly covers is faded too (a block's edge there would otherwise
+        // stay unfaded, as at 125, 150 and 175 %, where the list's edges lie inside a pixel). Its first row is
+        // round((list-bottom - fade-h) * scale). `geo` carries those whole columns and rows, so Rust's rounding
+        // (`set_fades`) lands on the same ones.
+        property <float> col0: Math.floor(root.list-x / 1px * root.sc + 0.001);
+        property <float> row0: Math.round((root.list-bottom - root.fade-h) / 1px * root.sc);
+        out property <GlassRect> geo: {
+            x: root.col0 / root.sc * 1px,
+            y: root.row0 / root.sc * 1px,
+            w: root.strip-cols / root.sc * 1px,
+            h: root.strip-rows / root.sc * 1px
+        };
+        property <float> more-k: root.more ? 1.0 : 0.0;
+        animate more-k { duration: Theme.anim; easing: ease; }
+        property <float> sc: Theme.device-scale;
+        out property <int> strip-cols: Math.ceil((root.list-x + root.list-w) / 1px * root.sc - 0.001) - root.col0;
+        out property <int> strip-rows: Math.ceil(root.list-bottom / 1px * root.sc - 0.001) - root.row0;
+        image-fit: fill;
+        image-rendering: pixelated;
+        source-clip-x: 0;
+        source-clip-y: root.band * 256; // `glass_backdrop::FADE_BAND_H`
+        source-clip-width: root.strip-cols;
+        source-clip-height: root.strip-rows;
+        x: root.col0 / root.sc * 1px - root.ox;
+        y: root.row0 / root.sc * 1px - root.oy;
+        width: root.strip-cols / root.sc * 1px;
+        height: root.strip-rows / root.sc * 1px;
+        opacity: root.more-k * root.k;
+    }
+
+    // B4 (19 November 2026; the owner: "use a soft falloff for the top too (appear when scrolled up for a bit, same logic
+    // as the bottom one which disappears if reaches the end)"): `ListFadeGlass` MIRRORED, A BIG PANEL'S LIST'S TOP EDGE.
+    // While the list continues above (`more`: scrolled down by more than 1 px), its first `fade-h` (the SAME value as
+    // the panel's bottom edge) are covered by the panel's own glass with an opacity that rises row by row toward the
+    // list's top edge: the panel's glass encode writes those rows of its glass into the fade texture's band `band + 4`
+    // (`glass_backdrop::top_fade_band`), in the same pass as the bottom edge's, with the ramp mirrored
+    // (`falcon_gpu::list_fade`, (rows - row - 0.5) / rows). Its ease, the panel's own fade in `k` and whole real pixels as
+    // `ListFadeGlass`'s, mirrored: its first row is floor(list-top * scale), so a row the list only partly covers is
+    // faded too, its last the rounded bottom of the `fade-h`. `geo` is pushed for Rust only while the edge shows (an
+    // empty rectangle otherwise: nothing is written for an edge that is not shown). Pure paint, no input.
+    export component ListTopFadeGlass inherits Image {
+        in property <int> band;            // as `ListFadeGlass.band` (the panel's); its rows lie in band `band + 4`
+        in property <length> ox: 0px;
+        in property <length> oy: 0px;
+        in property <length> list-x;       // the list's left edge, window logical px
+        in property <length> list-top;     // the list's top edge, window logical px
+        in property <length> list-w;
+        in property <length> fade-h: 28px;
+        in property <bool> more: false;    // the list continues above (the mirror of `ListFadeGlass.more`)
+        in property <float> k: 1.0;        // the panel's own fade in
+        property <float> col0: Math.floor(root.list-x / 1px * root.sc + 0.001);
+        property <float> row0: Math.floor(root.list-top / 1px * root.sc + 0.001);
+        property <float> more-k: root.more ? 1.0 : 0.0;
+        animate more-k { duration: Theme.anim; easing: ease; }
+        property <float> sc: Theme.device-scale;
+        out property <bool> shown: (root.more || root.more-k > 0) && root.k > 0;
+        out property <int> strip-cols: Math.ceil((root.list-x + root.list-w) / 1px * root.sc - 0.001) - root.col0;
+        out property <int> strip-rows: Math.round((root.list-top + root.fade-h) / 1px * root.sc) - root.row0;
+        out property <GlassRect> geo: root.shown ? {
+            x: root.col0 / root.sc * 1px,
+            y: root.row0 / root.sc * 1px,
+            w: root.strip-cols / root.sc * 1px,
+            h: root.strip-rows / root.sc * 1px
+        } : { x: 0px, y: 0px, w: 0px, h: 0px };
+        image-fit: fill;
+        image-rendering: pixelated;
+        source-clip-x: 0;
+        source-clip-y: (root.band + 4) * 256; // `glass_backdrop::FADE_BAND_H`, `top_fade_band`
+        source-clip-width: root.strip-cols;
+        source-clip-height: root.strip-rows;
+        x: root.col0 / root.sc * 1px - root.ox;
+        y: root.row0 / root.sc * 1px - root.oy;
+        width: root.strip-cols / root.sc * 1px;
+        height: root.strip-rows / root.sc * 1px;
+        opacity: root.more-k * root.k;
+    }
+
+    // THE ONE PIECE THAT DRAWS A GLASS PICTURE: the tile its slot names in a glass canvas, drawn 1:1 where the slot
+    // says. Every glass picture in the markup is this piece: each surface's glass on the real backdrop
+    // (`GlassReg.canvas`, `src/glass_backdrop.rs`), the older engine's stage panels (`glass-canvas`), the floating EXIF
+    // panels and every band of the soft edge (the edge canvases, `src/soft_edge_wire.rs`); `GroupedBackdropGlass`
+    // (the title bar's row) is built on it. The host mounts it just UNDER its surface and outside the surface's
+    // rounded clip and any fading layer, and binds `source` to the canvas and `opacity` to "drawn": the image carries
+    // ONLY its own opacity (no children, and no `visible:` beside the opacity: an opacity over more than one lone item
+    // is a Slint layer, where the glass would go stale). 0 = not drawn and not read (the surface shows its own look
+    // that frame). `ox` / `oy`: where the image's parent lies in the window (the slot's place is in window logical px).
+    export component BackdropGlass inherits Image {
+        in property <GlassSlot> slot;
+        in property <length> ox: 0px;
+        in property <length> oy: 0px;
+        // THE COLUMNS DRAWN, for a slot shared by two hosts: the soft edge's shade below the title bar (`edge-c2`) is
+        // one slot, split at `c2-sx` between the grid dock (the columns before it) and the stage (the columns from it).
+        // The tile is cut to its columns [`col-from`, `col-to`) (real pixels of the canvas, from the tile's left); the
+        // picture then starts `col-from` real pixels right of the slot's place and is as wide as the columns it keeps.
+        // `col-to` at -1 (the default) = no cut: the whole tile, at the slot's place and size.
+        in property <int> col-from: 0;
+        in property <int> col-to: -1;
+        property <bool> cut: root.col-to >= 0;
+        property <int> cols: max(0, root.col-to - root.col-from);
+        image-fit: fill;
+        image-rendering: pixelated;
+        source-clip-x: root.slot.clip-x + root.col-from;
+        source-clip-y: root.slot.clip-y;
+        source-clip-width: root.cut ? root.cols : root.slot.clip-w;
+        source-clip-height: root.slot.clip-h;
+        x: root.slot.x + root.col-from * 1phx - root.ox;
+        y: root.slot.y - root.oy;
+        width: root.cut ? root.cols * 1phx : root.slot.w;
+        height: root.slot.h;
+    }
+
+    // THE GLASS REGISTRY'S TWO PIECES (the clean-up's step 1.2, 23 November 2026; `src/glass_registry.rs`): what a host of a
+    // glass surface mounts, with the surface's id (`GlassIds`), in place of the root properties, pushes and fit checks each
+    // host once wrote by hand.
+    // THE REPORTER: a child at 0, 0 of its surface, filling it (`width: 100%; height: 100%`), with no opacity, clip or
+    // transform of its own (as `BlockSlot`, structs.slint: an `opacity` moves an element's place onto a parent Slint
+    // injects, so only a plain child's `absolute-position` follows every move of its surface). `geo`: the surface's
+    // rectangle in the window (no width while it is not `shown`), pushed from `init` and on every change, which Slint runs
+    // before every render, so Rust reads this frame's rectangle in `BeforeRendering`. `fits`: a BINDING on that very value
+    // (never a copy whose arithmetic could differ) and the slot Rust writes in that `BeforeRendering`, so the surface's glass
+    // follows the slot in the same frame (a value a change handler handed on would be a frame late). The surface's `glass:`
+    // is its look gate and this `fits`. `id` may change (a floating EXIF panel's, when a row below it closes): the spot then
+    // pushes into its new row. It pushes again when Rust makes the registry's lists (`GlassReg.made`): a host open from the
+    // window's start is built before them.
+    // THE PHOTO-FED ENGINE'S HOSTS (the clean-up's step 1.3, job C): its seven panels report here too, and `scene-fits` is
+    // `fits` for that engine's own slot (`scene-slot`, the window's `glass-info` and the rest), which Rust plans for this
+    // very report: the same binding on the same rectangle, so no arithmetic stands between what is pushed and what is
+    // compared.
+    export component GlassSpot {
+        in property <int> id: -1;
+        in property <float> hover: 0;
+        in property <bool> shown: true;
+        in property <GlassSlot> scene-slot;
+        out property <GlassRect> geo: { x: self.absolute-position.x, y: self.absolute-position.y, w: root.shown ? self.width : 0px, h: self.height };
+        out property <bool> fits: GlassReg.fits(root.id, root.geo);
+        out property <bool> scene-fits: GlassReg.drawn-for(root.scene-slot, root.geo);
+        init => { GlassReg.push(root.id, { rect: root.geo, hover: root.hover }); }
+        changed geo => { GlassReg.push(root.id, { rect: root.geo, hover: root.hover }); }
+        changed hover => { GlassReg.push(root.id, { rect: root.geo, hover: root.hover }); }
+        changed id => { GlassReg.push(root.id, { rect: root.geo, hover: root.hover }); }
+        // The registry's lists made after this spot was built (`GlassReg.made`): its report again.
+        property <int> made: GlassReg.made;
+        changed made => { GlassReg.push(root.id, { rect: root.geo, hover: root.hover }); }
+    }
+    // THE PICTURE: the host's `BackdropGlass` on the registry's canvas and its id's slot. Mounted as every glass picture is
+    // (above): a sibling just under its surface, outside the surface's clip and fading layer, carrying only its own
+    // `opacity`. `ox` / `oy` stay the host's: where the picture's parent lies in the window.
+    export component GlassPicture inherits BackdropGlass {
+        in property <int> id: -1;
+        source: GlassReg.canvas;
+        slot: GlassReg.slots[root.id];
+    }
+
+    // THE CORNER STUB (the clean-up, step 1.4 f, 23 November 2026): the 40 px round stub a minimised panel leaves in its
+    // bottom corner of the Photo View: the develop panel's magnifier (`magstub`, left) and the info panel's "i"
+    // (`infostub`, right); a press brings its panel back. The owner's rules 1, 2 and 6: one component a kind, a variation
+    // is a declared option, no second block. The host keeps what is its own: when the stub is mounted (its `if`), where
+    // it stands (`x`, `y`: a component root cannot read its parent), how strongly it shows (`reveal`), whether it takes
+    // the pointer (`live`), what its press does (`clicked`), which keep-alive the pointer feeds (`hovered`), its id in the
+    // glass registry (`glass-id`), and its glyph, which is the instance's child, drawn in the 40 px panel over the touch
+    // area and reading `hot` and `glass`:
+    //
+    //     if root.raw-stub-mounted : magstub := CornerStub {
+    //         x: 18px; y: parent.height - self.height - root.float-bottom;
+    //         reveal: ...; live: ...; under: root.under-stubs; glass-on: root.glass-on;
+    //         backdrop: root.blur-backdrop; sw: root.content-w; sh: root.content-h; ox: -root.stage-x; oy: 0;
+    //         glass-id: GlassIds.mag-stub; canvas: root.glass-canvas; slot: root.glass-mag;
+    //         hovered(on) => { root.raw-panel-hot = on; }
+    //         clicked => { root.raw-min = false; }
+    //         MagnifierIcon { hot: magstub.hot; on-glass: magstub.glass; x: ...; y: ...; }
+    //     }
+    //
+    // The stub's root is a transparent 40 x 40 rectangle with no clip, no opacity and no input: it holds its report to the
+    // glass registry (`spot`, a plain child filling it), the glass picture(s) and the panel side by side, each picture just
+    // UNDER the panel and outside its rounded clip (a cached layer would freeze it). So `reveal` is the panel's opacity and
+    // each picture's, never the root's (an opacity over more than one item is a layer, where the glass would go stale).
+    export component CornerStub inherits Rectangle {
+        // How strongly the stub shows: the host's fade or reveal term (the panel's and the pictures' opacity).
+        in property <float> reveal: 1;
+        // Whether the pointer reaches the stub (its touch area's `enabled`).
+        in property <bool> live: true;
+        // The row "Under the pointer" for the stubs (the window's `under-stubs`: 0 Solid, 1 Calm, 2 Snap, 3 Lift; 0 with
+        // legacy blur). At Solid the solid surface fades in under the pointer over the glass; from Snap on the stub eases
+        // a hover amount for the glass renderer.
+        in property <int> under: 0;
+        // The idle frost of a frame without the glass (`GlassPanel`'s `backdrop`, `sw`, `sh`): the blurred stage, its
+        // size, and where the content's origin lies in the stub's HOST (`ox`, `oy`, as a panel of the host's own takes
+        // them; the stub hands its panel the same origin from its own corner).
+        in property <image> backdrop;
+        in property <length> sw;
+        in property <length> sh;
+        in property <length> ox;
+        in property <length> oy;
+        // Its id in the glass registry (`GlassIds`): its spot reports the stub's rectangle (window px) and the hover amount
+        // its panel eases for the glass renderer (`GlassPanel.hover-amt`), which both engines read.
+        in property <int> glass-id: -1;
+        // The glass, mounted only while the new glass is chosen (`glass-on`): the photo-fed engine's canvas and the stub's
+        // slot in it (its tile placed in the host's px, planned for the spot's report: `spot.scene-fits`).
+        in property <bool> glass-on: false;
+        in property <image> canvas;
+        in property <GlassSlot> slot;
+        // THE SECOND GLASS SOURCE (the "i" stub's, lane G, G2): in A/B Compare the scene model is idle and the stub's
+        // glass comes through the REAL BACKDROP, as the opened info panel's does. `second` mounts its picture (with
+        // `glass-on`; the registry's slot of `glass-id`); `second-on` (the window's `scene-d`) is whether the real backdrop
+        // has the glass this frame: then the first picture hides and the spot's `fits` decides the panel's glass.
+        // `second-ox`, `second-oy`: where the host's origin lies in the window. False (the magnifier stub, which its mount
+        // keeps out of Compare): one picture, from the scene model.
+        in property <bool> second: false;
+        in property <bool> second-on: false;
+        in property <length> second-ox;
+        in property <length> second-oy;
+        // Whether the panel's glass is drawn this frame, and whether the pointer is over the stub: for the glyph.
+        out property <bool> glass: panel.glass;
+        out property <bool> hot: ta.has-hover;
+        // The pointer came onto the stub (true) or left it (false): the host's reveal keep-alive.
+        callback hovered(on: bool);
+        // A press on the stub: the host brings its panel back.
+        callback clicked();
+        width: 40px;
+        height: 40px;
+        spot := GlassSpot { id: root.glass-id; hover: panel.hover-amt; scene-slot: root.slot; width: 100%; height: 100%; }
+        // The glass from the scene model's canvas, 1:1 at whole device pixels, shown while the panel is in its glass
+        // state and the real backdrop does not have it.
+        if root.glass-on : picture := BackdropGlass {
+            source: root.canvas; slot: root.slot; ox: root.x; oy: root.y;
+            visible: panel.glass && !root.second-on;
+            opacity: root.reveal;
+        }
+        if root.glass-on && root.second : dpicture := GlassPicture {
+            id: root.glass-id; ox: root.second-ox + root.x; oy: root.second-oy + root.y;
+            opacity: root.second-on && panel.glass ? root.reveal : 0;
+        }
+        panel := GlassPanel {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            opacity: root.reveal;
+            backdrop: root.backdrop;
+            sw: root.sw; sh: root.sh; ox: root.ox - root.x; oy: root.oy - root.y;
+            hover-glass: true;
+            hot: ta.has-hover;
+            solid-hover: root.under == 0;
+            track-hover: root.under >= 2;
+            glass: root.second-on ? spot.fits : spot.scene-fits;
+            ta := TouchArea {
+                enabled: root.live;
+                changed has-hover => { root.hovered(self.has-hover); }
+                clicked => { root.clicked(); }
+            }
+            @children
+        }
+    }
+
     // ── v0.8.159 (B2 mechanism 1, OWNER RULING Q19): THE EXPANDED EXIF LIST, ONE COMPONENT. ──────
     // "layout IDENTICAL to the expanded view of the current exif panel" — so it is not a layout
-    // that LOOKS identical, it is the same one. The markup below is main_window.slint's
-    // `info-view == 2` block moved here VERBATIM (v0.8.116's fade, v0.8.117's clamp, v0.8.118's
-    // height cap, the 7px row spacing, the 16px k/v gutter, the eliding value cell) with exactly
-    // two host assumptions lifted into parameters, which is what makes it safe to reuse (L7):
+    // that LOOKS identical, it is the same one: the docked panel's full view and the floating
+    // panel both render this component (the fade, the clamp, the height cap, the 7px row spacing,
+    // the 16px k/v gutter, the eliding value cell). Exactly two host assumptions are parameters,
+    // which is what makes it safe to reuse (L7):
     //
-    //   • `avail` — the docked host computed `root.stage-h - 230px` from the STAGE and from its own
-    //     chrome. A floating panel has neither, so the budget is the HOST's to state.
+    //   • `avail` — the height budget. The docked host computes it from the STAGE and from its own
+    //     chrome; a floating panel has neither, so the budget is the HOST's to state.
     //   • `interactive` — the docked host gates drag-scroll on `!immersive` (its M6 input gate).
     //
     // Everything else — the Flickable's viewport arithmetic, the `more` predicate, the fade's
     // min(28px, …) size and max(0px, …) clamp — is IDENTICAL for both hosts and stays inside.
-    // Its Flickable keeps the name `exflick`, so the rig rows written against the docked panel
-    // still find it (as `ExifRowsView::exflick`), which is also the proof that the docked panel is
-    // now RENDERING this component and not a survivor of the old inline copy.
+    // Its Flickable is named `exflick`: the rig rows for the docked panel find it as
+    // `ExifRowsView::exflick`, which is also the proof that the docked panel renders this component.
     export component ExifRowsView inherits Rectangle {
         in property <[ExifRow]> rows;
         in property <bool> interactive: true;
         in property <length> avail: 100000px;
+        // The EXIF list with the new glass (it follows the look, `Theme.new-glass`). The owner: "simply
+        // end no dark fade (do show the slider)": no bottom fade, and the list's scroll bar is shown (the app's
+        // MiniVBar, centred in the panel's 16 px right padding, only while the list overflows). False (legacy
+        // blur) = the list with its bottom fade and no bar.
+        in property <bool> glass-list: Theme.new-glass;
+        // Glass trial (lane G, G1): the pointer is on the list's scroll bar (its band takes the hover, so a host
+        // that ORs its touch surfaces for "under the pointer" must name it). False while the bar is not shown.
+        property <bool> bar-hot: false;
+        out property <bool> bar-engaged: root.glass-list && exflick.viewport-height > exflick.height + 1px && root.bar-hot;
         height: exflick.height;
         exflick := Flickable {
             width: parent.width;
@@ -371,6 +909,11 @@ import { ExifRow } from "structs.slint";
             height: exbox.preferred-height < root.avail ? exbox.preferred-height : root.avail;
             viewport-height: exbox.preferred-height;
             viewport-width: self.width;
+            // The drag-smoothness round: a scroll of this list by a hand tells the publish gate. `flicked`
+            // fires for a wheel notch or a drag-scroll only when the list really moved (Slint clamps first:
+            // a notch against either end, or over a list too short to scroll, fires nothing), and never for
+            // a write the app makes (new rows re-clamping the viewport, the scroll bar's own write below).
+            flicked => { Gesture.input(); }
             exbox := VerticalLayout {
                 width: parent.width;
                 spacing: 7px;
@@ -385,11 +928,20 @@ import { ExifRow } from "structs.slint";
         }
         // Declared AFTER the Flickable so it paints above it; pure paint (no TouchArea), so
         // drag-scroll and the wheel still reach the body.
-        PanelBottomFade {
+        if !root.glass-list : exfade := PanelBottomFade {
             x: exflick.x; width: exflick.width;
             height: min(28px, exflick.height);
             y: max(0px, exflick.y + exflick.height - self.height);
             more: exflick.viewport-height + exflick.viewport-y > exflick.height + 1px;
+        }
+        if root.glass-list && exflick.viewport-height > exflick.height + 1px : exbar := MiniVBar {
+            x: exflick.x + exflick.width + 4px; y: exflick.y;
+            width: 8px; height: exflick.height;
+            vp-h: exflick.height; content-h: exflick.viewport-height; vp-y: exflick.viewport-y;
+            soft: root.glass-list; // A7 (P6 B): the bar is shown only on the glass (`glass-list`): its light look with the edge
+            seek(y) => { exflick.viewport-y = y; }
+            init => { root.bar-hot = self.engaged; }
+            changed engaged => { root.bar-hot = self.engaged; }
         }
     }
 
@@ -400,14 +952,12 @@ import { ExifRow } from "structs.slint";
     //
     // GRAMMAR, all reused, nothing minted: GlassPanel skin (the app's floating-surface material,
     // with the same hover-glass solidify the docked EXIF panel has); `Theme.space-4` = 16px of
-    // panel padding (v0.8.160 Y8: this line used to call it "18px-class" — it is 16, which is what
-    // the `avail` arithmetic at the mount site has always subtracted); the × is `PanelHeader`'s
-    // exact dismiss button — a 28px `Theme.hit-primary`
-    // IconBtn around a 16px CloseGlyph; the filename wears the docked panel's own header tier
-    // (title-size / 600, eliding). THE PIN is the app's ONE pin signifier, ComparePinLabel's dot:
-    // filled + accent when pinned, hollow + text-mute when not. Its geometry is re-cut for L41 —
-    // a 12px dot in the 28px button centres at (28 − 12) / 2 = 8, integer and even, where the
-    // compare label's 11px dot would have landed on 8.5 in this host.
+    // panel padding (which is what the `avail` arithmetic at the mount site subtracts); the header
+    // is the shared title row (`PanelHeader`): the × its dismiss button — a 28px `Theme.hit-primary`
+    // IconBtn around a 16px CloseGlyph — and the filename its drag lead, in the docked panel's own
+    // header tier (title-size / 600, eliding). THE PIN is the icon set's upright pin (`PinGlyph`, as on the
+    // right pill): 16 px centred in the 28px button at (28 − 16) / 2 = 6, integer and even (L41),
+    // filled in the accent while pinned.
     //
     // NO RESIZE AFFORDANCE, no persistence, and NO modal behaviour: the panel is the user's own
     // state floating over the app, so it is not in the D1a popup gate. What it DOES take is the
@@ -430,6 +980,9 @@ import { ExifRow } from "structs.slint";
         // each exists — the root's own L22 clear compares against the same two properties.
         in property <string> tip-pinned;
         in property <string> tip-following;
+        // The new glass is chosen (it follows the look, `Theme.new-glass`): the list ends with no fade and shows its
+        // scroll bar (see `ExifRowsView.glass-list`, which takes this panel's value). False = legacy blur's panel.
+        in property <bool> glass-list: Theme.new-glass;
         callback close();
         callback toggle-pin();
         callback moved(float, float); // the CLAMPED landing position, published on release
@@ -446,57 +999,43 @@ import { ExifRow } from "structs.slint";
         x: clamp(root.px * 1px + root.ddx, 8px, max(8px, root.win-w - root.width - 8px));
         y: clamp(root.py * 1px + root.ddy, root.top-limit, max(root.top-limit, root.win-h - root.height - 8px));
         hover-glass: true;
-        hot: fxswallow.has-hover || fxdrag.has-hover || fxpin.hovered || fxclose.hovered;
+        // Glass trial (lane G): the list's scroll bar too (its band takes the hover, so without it the panel
+        // would drop out of its under-the-pointer look over its own bar).
+        hot: fxswallow.has-hover || fxhdr.hot || fxpin.hovered || fxrows.bar-engaged; // `fxhdr.hot`: the name and the ×
         // Clicks and drags stop here. The EXIF list above gets first chance to scroll;
         // unused wheels pass through this small overlay to the photo behind it.
         fxswallow := TouchArea {}
         fxcol := VerticalLayout {
             padding: Theme.space-4; spacing: 11px;   // the docked panel's own column
-            // ── the header strip: filename (elided) · pin · × ─ and the DRAG HANDLE.
-            HorizontalLayout {
+            // ── the header strip: filename (elided) · pin · ×, and the DRAG HANDLE: the shared title row
+            // (`PanelHeader`), its name a drag lead over the whole cell, its × the row's dismiss button.
+            fxhdr := PanelHeader {
                 spacing: 2px;
-                Rectangle {
-                    horizontal-stretch: 1;
-                    // The drag handle. Declared before the label so the label paints over it; a
-                    // TouchArea with no `clicked` arm consumes nothing but the press-drag.
-                    //
-                    // WHY THE ANCHOR IS `pressed-x` AND NOT A PER-EVENT `last`: this TouchArea
-                    // MOVES WITH THE PANEL, so a delta measured against the previous event's local
-                    // position double-counts the move it just caused. `pressed-x` is captured once
-                    // at press and never re-solved, so `mouse-x − pressed-x` is always the pointer's
-                    // travel since the press MINUS the offset already applied — which is exactly
-                    // the increment left to apply.
-                    fxdrag := TouchArea {
-                        mouse-cursor: move;
-                        moved => {
-                            if (self.pressed) {
-                                root.ddx += self.mouse-x - self.pressed-x;
-                                root.ddy += self.mouse-y - self.pressed-y;
-                            }
-                        }
-                        pointer-event(e) => {
-                            if (e.kind == PointerEventKind.up) {
-                                // Publish the CLAMPED landing (root.x/y are the clamped bindings),
-                                // so the session's "last dragged position" can never be a point
-                                // outside the window. Rust updates the row synchronously inside
-                                // this call, so zeroing the offset next does not flash.
-                                root.moved(root.x / 1px, root.y / 1px);
-                                root.ddx = 0px; root.ddy = 0px;
-                            }
-                        }
-                    }
-                    Text {
-                        width: 100%; height: 100%;
-                        text: root.name;
-                        color: Theme.text;
-                        font-size: Theme.title-size; font-weight: 600;
-                        vertical-alignment: center; overflow: elide;
-                    }
+                title: root.name;
+                lead: HeaderLead.drag;
+                lead-hugs: false;
+                on-glass: root.glass; // A7: the wash on glass; IC13: the ×'s icon white on glass
+                // The drag moves the panel by the live offset, and the row moves with the panel, so each `drag-by` is the
+                // increment still to apply (see `PanelHeader`).
+                drag-by(dx, dy) => {
+                    root.ddx += dx;
+                    root.ddy += dy;
                 }
+                drag-released => {
+                    // Publish the CLAMPED landing (root.x/y are the clamped bindings),
+                    // so the session's "last dragged position" can never be a point
+                    // outside the window. Rust updates the row synchronously inside
+                    // this call, so zeroing the offset next does not flash.
+                    root.moved(root.x / 1px, root.y / 1px);
+                    root.ddx = 0px; root.ddy = 0px;
+                }
+                // L39: this arm INVOKES and does nothing else. The close is Rust's — it owns
+                // the list, and a Slint-side dismissal beside the invoke is the double-arm class.
+                dismiss => { root.close(); }
                 // THE PIN, beside the filename exactly as the ruling asks. Pressed = pinned to this
                 // photograph; released = the panel follows the current image.
                 fxpin := IconBtn {
-                    width: Theme.hit-primary; height: Theme.hit-primary;
+                    width: Theme.hit-primary; height: Theme.hit-primary; on-glass: root.glass; // A7: the wash on glass
                     active: root.pinned;
                     // v0.8.160 (Y7): a dot is a signifier, not an instruction — the tip is
                     // STATE-DERIVED and names both the state and what a click does (L20's
@@ -504,32 +1043,24 @@ import { ExifRow } from "structs.slint";
                     // flip, so clicking while hovering swaps the sentence under the pointer.
                     tip: root.pinned ? root.tip-pinned : root.tip-following;
                     clicked => { root.toggle-pin(); }
-                    Rectangle {
-                        // L41: 12px in 28px → x = y = 8, integer AND even; 1.5px is the ledger's
-                        // minimum mark weight. ComparePinLabel's 11px dot would centre on 8.5 here.
-                        width: 12px; height: 12px; border-radius: 6px;
-                        x: (parent.width - 12px) / 2; y: (parent.height - 12px) / 2;
-                        background: root.pinned ? Theme.accent : transparent;
-                        border-width: 1.5px;
-                        border-color: root.pinned ? Theme.accent : Theme.text-mute;
-                    }
-                }
-                fxclose := IconBtn {
-                    width: Theme.hit-primary; height: Theme.hit-primary;
-                    // L39: this arm INVOKES and does nothing else. The close is Rust's — it owns
-                    // the list, and a Slint-side dismissal beside the invoke is the double-arm class.
-                    clicked => { root.close(); }
-                    CloseGlyph {
-                        x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2;
+                    // A2 (15 November 2026; 5b row 16 B): the set's upright pin, as on the right pill: 16 px
+                    // centred in the 28 px button, filled in the accent while pinned.
+                    PinGlyph {
                         width: 16px; height: 16px;
+                        x: (parent.width - 16px) / 2; y: (parent.height - 16px) / 2;
+                        tint: root.pinned ? Theme.accent : root.icon-ink; // IC13: the host's icon ink
+                        fill-tint: root.pinned ? Theme.accent : transparent;
                     }
                 }
             }
-            HRule { }
-            ExifRowsView {
+            // Glass trial, stage 5b: HAIRLINE 30 on the glass (`rule-ink` is today's divider whenever `glass`
+            // is false, so legacy blur and a fallback frame are today's).
+            HRule { tint: root.rule-ink; }
+            fxrows := ExifRowsView {
                 rows: root.rows;
                 interactive: true;
                 avail: root.avail;
+                glass-list: root.glass-list;
             }
         }
     }

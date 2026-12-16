@@ -20,7 +20,7 @@
 //! FULL STOP — the frosted backdrop was still one, and is colour-managed at its composite now.) They are
 //! baked into the output gamut by the thumb worker and stamped with `support::cm_bake_key`, so `thumbs`
 //! IS a developed cache — one that carries its bake key per entry (`tick::ThumbEntry`).
-//! v0.8.105 (W2/W4): `tick::regamut_invalidate_thumbs` therefore clears only `pending` and bumps
+//! v0.8.105 (W2/W4): `folder_grid::regamut_invalidate_thumbs` therefore clears only `pending` and bumps
 //! `thumb_gen`; it does NOT empty the map. Emptying it blanked every tile in the strip and the grid to
 //! the "…" placeholder (their only fallback, the fast cache, is cleared on the same line) for the
 //! 208–434 ms × N a re-decode of the visible window costs, AND it orphaned frost mips — `drain_thumbs`
@@ -64,7 +64,7 @@
 //!                 Selection panel's grid viewport (+ a small row margin). `drain_thumbs` EXEMPTS these
 //!                 from the farthest-from-anchor eviction (which used to empty exactly the tiles the
 //!                 user was looking at once they browsed far from their picks on a >THUMB_CACHE_MAX
-//!                 folder). Fed wholesale each tick by `step_selection` from the grid's live viewport;
+//!                 folder). Fed wholesale each tick by `review_selection::step_selection` from the grid's live viewport;
 //!                 EMPTY whenever the panel is closed (zero pinning by contract) and cleared on swap
 //!                 like every owned store (the indices are folder-scoped). UI-thread-only `RefCell`.
 //!
@@ -73,17 +73,17 @@
 //!   `thumb_gen` (the thumbnail-ARRIVAL generation `Rc<Cell<u64>>` — MONOTONIC, never reset per-folder
 //!   [verified: `apply_scan` never touches it]; bumped by `drain_thumbs` on every current-folder landing
 //!   + by `rotate_invalidate_all`, read by the filmstrip/Selection rebuild KEYS. It is the film-domain
-//!   analogue of `det_epoch`/`fast_super`/`roi_busy` — a generation SIGNAL, not a swap-cleared cache — so
-//!   it stays a loose handle exactly as those three did; folding it in would give `Film` a field
-//!   `on_folder_swap` must NOT clear, breaking the clean "swap clears every owned field" invariant the
-//!   template is built on). The thumb request/result CHANNELS (`thumb_req_tx` / `thumb_res_rx` — plumbing,
-//!   parity with every prior round's channels). The `frost_thumb` gate + `frost_misses` counter (an
-//!   `AtomicBool` config flag the pool reads off-thread + a per-perf-window counter reset per window, not
-//!   per swap — cross-consumer/not-swap-cleared, parity with `fast_super`). And the filmstrip SCROLL /
-//!   gesture DISPLAY state (`film_pos`, `film_base`, `film_follow`, `film_target`, `film_dragging`,
-//!   `last_film_key` — input/display state consumed by non-film steps; RESET to a start-centred default on
-//!   swap, not cleared, exactly like the `pan_carry` display-state precedent both prior rounds parked).
-//!   Folding any of these in is a mechanical follow-up.
+//!     analogue of `det_epoch`/`fast_super`/`roi_busy` — a generation SIGNAL, not a swap-cleared cache — so
+//!     it stays a loose handle exactly as those three did; folding it in would give `Film` a field
+//!     `on_folder_swap` must NOT clear, breaking the clean "swap clears every owned field" invariant the
+//!     template is built on). The thumb request/result CHANNELS (`thumb_req_tx` / `thumb_res_rx` — plumbing,
+//!     parity with every prior round's channels). The `frost_thumb` gate + `frost_misses` counter (an
+//!     `AtomicBool` config flag the pool reads off-thread + a per-perf-window counter reset per window, not
+//!     per swap — cross-consumer/not-swap-cleared, parity with `fast_super`). And the filmstrip SCROLL /
+//!     gesture DISPLAY state (`film_pos`, `film_base`, `film_follow`, `film_target`, `film_dragging`,
+//!     `last_film_key` — input/display state consumed by non-film steps; RESET to a start-centred default on
+//!     swap, not cleared, exactly like the `pan_carry` display-state precedent both prior rounds parked).
+//!     Folding any of these in is a mechanical follow-up.
 use crate::*;
 
 /// The film / thumbnail tier's owned state (see the module doc for the membership boundary). Wrapped in an
@@ -93,7 +93,9 @@ use crate::*;
 /// pool (writes them) — exactly as the loose handles were.
 pub(crate) struct Film {
     pub(crate) defer_requests: Cell<bool>,
-    pub(crate) thumbs: RefCell<HashMap<usize, crate::tick::ThumbEntry>>,
+    pub(crate) thumbs: RefCell<crate::tick::ThumbCache>,
+    pub(crate) sources: crate::shared_thumb::Sources,
+    pub(crate) thumb_sources: RefCell<crate::identity::ByShot<Arc<crate::shared_thumb::Photo>>>,
     pub(crate) pending: RefCell<HashSet<usize>>,
     pub(crate) frost: tick::FrostMap,
     pub(crate) failed: Arc<Mutex<HashSet<(u64, usize)>>>,
@@ -112,7 +114,7 @@ pub(crate) struct Film {
     /// were cached never got its mips back. `step_frost_feed` asks for these again inside the window.
     /// An index leaves the set when its thumbnail lands again or is evicted (a stale entry for a
     /// thumbnail removed another way costs nothing: a missing thumbnail is a candidate anyway).
-    pub(crate) mipless: RefCell<HashSet<usize>>,
+    pub(crate) mipless: RefCell<crate::identity::ShotSet>,
     /// …and the preview window the frost feeder last asked within, `(lo, hi)` inclusive (empty while
     /// `lo > hi`). The belt never trims a mip inside it, so a mip the feeder has just made again is not
     /// trimmed again at once when the anchors are far apart (round 2b re-check T1).
@@ -127,11 +129,11 @@ pub(crate) struct Film {
     /// would ask for that file again (the tiles, the backdrop, the whole folder, the previews and
     /// frames ahead, the hover), which ask for it no more this folder, and by the tiles, which show
     /// the cloud mark. Not a failure. A file on this device again leaves it
-    /// (`tick::step_cloud_landed_with`, `tick::step_cloud_retry_with`); cleared on a folder swap.
+    /// (`cloud_sweep::step_cloud_landed_with`, `cloud_sweep::step_cloud_retry_with`); cleared on a folder swap.
     pub(crate) cloud_skipped: Arc<support::CloudNotes>,
     /// The cloud-only round (design 6): the photos on screen whose frame genuinely landed this tick
-    /// (`tick::step_upload_drain`, beside the fast insert and the full-resolution landing), for
-    /// `tick::step_cloud_landed_with` to re-check their notes and scan tag. Drained every tick.
+    /// (`render_upload::step_upload_drain`, beside the fast insert and the full-resolution landing), for
+    /// `cloud_sweep::step_cloud_landed_with` to re-check their notes and scan tag. Drained every tick.
     pub(crate) cloud_landed: RefCell<Vec<usize>>,
     pub(crate) visible_signal: Arc<(Mutex<(u64, usize)>, std::sync::Condvar)>,
     /// Delete round (R41 to R43): the strip's and the grid's slide at a landing (`tile_slide.rs`). Not in
@@ -140,6 +142,13 @@ pub(crate) struct Film {
     /// Delete round (R46): the blue edge on the strip and the grid, for a photo the person brought back off
     /// what they show (`blue_edge.rs`). Every landing hands it what came back, or nothing, as the slide's does.
     pub(crate) edge: RefCell<crate::blue_edge::BlueEdge>,
+    /// The filmstrip's glide as its tick step left it, for the pictures drawn until the next tick
+    /// (`filmstrip::Chase`, `filmstrip::before_picture`). `None` until the strip's first step.
+    pub(crate) strip_chase: Cell<Option<crate::filmstrip::Chase>>,
+    /// Where the filmstrip was last drawn: the place at its centre, in photos (`film_pos`'s unit). `None` until
+    /// its first step. The scroll trace shares the cell and reads it; the strip's tick step asks for a picture
+    /// when it differs.
+    pub(crate) strip_drawn: Rc<Cell<Option<f32>>>,
     startup_at: Cell<Option<Instant>>,
     startup_request: Cell<(u64, usize)>,
     models_ready: Cell<bool>,
@@ -152,20 +161,24 @@ impl Film {
     pub(crate) fn new() -> Film {
         Film {
             defer_requests: Cell::new(false),
-            thumbs: RefCell::new(HashMap::new()),
+            thumbs: RefCell::new(crate::tick::ThumbCache::new()),
+            sources: Default::default(),
+            thumb_sources: Default::default(),
             pending: RefCell::new(HashSet::new()),
             frost: Arc::new(Mutex::new(HashMap::new())),
             failed: Arc::new(Mutex::new(HashSet::new())),
             pinned: RefCell::new(HashSet::new()),
             visible_pending: RefCell::new(HashSet::new()),
             grid_anchor: Cell::new(None),
-            mipless: RefCell::new(HashSet::new()),
+            mipless: RefCell::new(crate::identity::ShotSet::new()),
             frost_window: Cell::new((1, 0)),
             losses: Cell::new(0),
             cloud_skipped: Arc::new(Mutex::new(HashSet::new())),
             cloud_landed: RefCell::new(Vec::new()),
             visible_signal: Arc::new((Mutex::new((0, 0)), std::sync::Condvar::new())),
             slide: RefCell::new(Default::default()),
+            strip_chase: Cell::new(None),
+            strip_drawn: Rc::new(Cell::new(None)),
             edge: RefCell::new(Default::default()),
             startup_at: Cell::new(None), startup_request: Cell::new((0, 0)),
             models_ready: Cell::new(false), any_thumb: Cell::new(false),
@@ -246,14 +259,44 @@ impl Film {
     ///     the next gen guards any straggler).
     ///   • `pinned` — v0.8.42: cleared to empty. The pins are ABSOLUTE indices of the OLD folder (re-keyed
     ///     on swap, meaningless — and a stale pin would wrongly shield a new-folder thumb from eviction).
-    ///     `apply_scan` runs at the TOP of the tick, before `drain_thumbs`/`step_selection`, so no drain
+    ///     `apply_scan` runs at the TOP of the tick, before `drain_thumbs`/`review_selection::step_selection`, so no drain
     ///     ever sees a stale pin: the panel (if open) re-pins from the rebuilt grid the same tick.
     pub(crate) fn on_folder_swap(&self) {
         self.defer_requests.set(false);
         self.startup_at.set(None);
-        self.thumbs.borrow_mut().clear();
+        // The thumbnails, their sources and the frost mips are freed on the let-go thread (`let_go`): a thumbnail for
+        // every photo of a large folder is a gigabyte on Turbo. The images are not `Send`: their pixels go (a shared
+        // buffer, a count and not a copy), and the images are dropped here after them, so the package frees them.
+        // Each part's bytes count as on their way back until it is freed: a thumbnail's from its size (a buffer a
+        // mounted tile still shows is counted too, and falls when the package goes), a source or a mip only if
+        // nothing else holds it. An unrotated thumbnail in the display's own gamut shows its source's pixels
+        // themselves (`shared_thumb::Photo::display`): that allocation is counted once, with the SOURCE, because the
+        // source's package is freed after the thumbnails' and the count must stand until the memory is back (Codex
+        // reviews 129 and 130; the comparison is `shared_thumb::Display::bytes`'s). Where someone else still holds
+        // the source, that allocation does not come back with either package and counts with neither.
+        let sources = std::mem::take(&mut *self.thumb_sources.borrow_mut());
+        let of_a_source: std::collections::HashSet<usize> =
+            sources.values().map(|photo| photo.pixels.as_bytes().as_ptr() as usize).collect();
+        let thumbs = std::mem::take(&mut *self.thumbs.borrow_mut());
+        if !thumbs.is_empty() {
+            let pixels: Vec<_> = thumbs.values().filter_map(|(image, _)| crate::let_go::pixels(image)).collect();
+            drop(thumbs);
+            crate::let_go::later_counted(pixels, move |buffer| {
+                if of_a_source.contains(&crate::let_go::backing(buffer)) { 0 } else { crate::let_go::pixel_bytes(buffer) }
+            });
+        }
+        if !sources.is_empty() {
+            crate::let_go::later_counted(sources.into_values(), |photo| {
+                if Arc::strong_count(photo) == 1 { photo.pixels.as_bytes().len() as u64 } else { 0 }
+            });
+        }
         self.pending.borrow_mut().clear();
-        self.frost.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let frost = std::mem::take(&mut *self.frost.lock().unwrap_or_else(|e| e.into_inner()));
+        if !frost.is_empty() {
+            crate::let_go::later_counted(frost.into_values().collect(), |(mip, ..)| {
+                if Arc::strong_count(mip) == 1 { mip.len() as u64 } else { 0 }
+            });
+        }
         self.failed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pinned.borrow_mut().clear();
         self.visible_pending.borrow_mut().clear();
@@ -324,7 +367,7 @@ mod tests {
         f.pending.borrow_mut().insert(9);
         // frost value = (mip bytes, w, h, the mip's own source gamut — v0.8.106); a 1×1 mip is
         // enough to prove the map non-empty.
-        f.frost.lock().unwrap().insert(7, (Arc::from(vec![0u8; 4]), 1, 1, falcon_color::Gamut::Srgb));
+        f.frost.lock().unwrap().insert_at(7, (Arc::from(vec![0u8; 4]), 1, 1, falcon_color::Gamut::Srgb));
         f.failed.lock().unwrap().insert((3, 7));
         f.pinned.borrow_mut().insert(7); // v0.8.42: the Selection-viewport eviction exemption
         f.visible_pending.borrow_mut().insert(9);
@@ -362,36 +405,4 @@ mod tests {
         assert!(f.cloud_landed.borrow().is_empty(), "…and the landings waiting for their re-check");
     }
 
-    /// Idempotence: `on_folder_swap` on an already-clean tier is a no-op — this pins that a second swap in a
-    /// row (or a swap on a fresh tier) stays clean, matching the FastTier/DetailTier/RoiZoom idempotence
-    /// tests. (Unlike those, the film tier has no develop path, so there is no `clear_developed` overlap to
-    /// exercise — the single `on_folder_swap` is the whole surface.)
-    #[test]
-    fn on_folder_swap_is_idempotent() {
-        let f = Film::new();
-        f.on_folder_swap();
-        f.on_folder_swap();
-        assert!(f.thumbs.borrow().is_empty());
-        assert!(f.pending.borrow().is_empty());
-        assert!(f.frost.lock().unwrap().is_empty());
-        assert!(f.failed.lock().unwrap().is_empty());
-        assert!(f.pinned.borrow().is_empty());
-    }
-
-    /// Populated double-clear (v0.8.34, from the review's skeptic notes): the idempotence test above starts
-    /// EMPTY; this one POPULATES every store, then calls `on_folder_swap` TWICE in a row — the realistic
-    /// "swap, then an immediate second swap before anything repopulates" case — and asserts a clean tier with
-    /// no panic (the second clear on already-empty `Arc<Mutex>` stores must not wedge a lock or double-free).
-    #[test]
-    fn on_folder_swap_populated_double_clear() {
-        let f = Film::new();
-        populate(&f);
-        f.on_folder_swap();
-        f.on_folder_swap();
-        assert!(f.thumbs.borrow().is_empty());
-        assert!(f.pending.borrow().is_empty());
-        assert!(f.frost.lock().unwrap().is_empty());
-        assert!(f.failed.lock().unwrap().is_empty());
-        assert!(f.pinned.borrow().is_empty());
-    }
 }

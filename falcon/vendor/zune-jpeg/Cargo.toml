@@ -66,3 +66,8 @@ version = "0.5.1"
 level = "warn"
 priority = 0
 check-cfg = ["cfg(fuzzing)"]
+
+# Falcon: a patched vendored copy outside the workspace. Cargo does not cap the lints of a path
+# dependency, and its warnings are not Falcon's to fix, so they are silenced here.
+[lints.rust]
+warnings = "allow"

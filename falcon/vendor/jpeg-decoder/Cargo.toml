@@ -1,0 +1,34 @@
+[package]
+name = "jpeg-decoder"
+version = "0.3.2"
+edition = "2021"
+
+rust-version = "1.61.0"
+
+license = "MIT OR Apache-2.0"
+description = "JPEG decoder"
+authors = ["The image-rs Developers"]
+readme = "README.md"
+
+documentation = "https://docs.rs/jpeg-decoder"
+repository = "https://github.com/image-rs/jpeg-decoder"
+keywords = ["jpeg", "jpg", "decoder", "image"]
+exclude = ["/tests/*", "!/tests/*.rs"]
+
+[dependencies]
+rayon = { version = "1.5.1", optional = true }
+
+[features]
+default = ["rayon"]
+platform_independent = []
+allocation-test-probe = []
+# Opt-in, this depends on Rust nightly. Will be changed to a no-op feature when
+# the Rust feature is stabilized which is expected to be 1.61.
+nightly_aarch64_neon = []
+
+[lints.rust]
+# Falcon: a patched vendored copy outside the workspace. Cargo does not cap the lints of a path
+# dependency, and its warnings are not Falcon's to fix, so they are silenced here.
+warnings = "allow"
+# Upstream 0.3.2 also names the retired asmjs backend in its portable worker selection.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_arch, values("asmjs"))'] }

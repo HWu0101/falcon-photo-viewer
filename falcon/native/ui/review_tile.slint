@@ -1,0 +1,109 @@
+// THE REVIEW PANEL'S TILE, WIRED ONCE (the clean-up's step 1.7, part B (b), 23 November 2026).
+//
+// The Review panel's list is rows of two tiles (`review_panel.slint`, `for row[r] in root.rows`; the host in
+// `main_window.slint` binds `rows: root.rv-rows`). Each tile is a
+// `ReviewTile`: the drawing is `SelTile`'s (filmstrip.slint), unchanged; what this component adds is the wiring that
+// both tiles of a row share. It takes the inputs every tile gets from the window as ONE struct (`ReviewTileCtx`)
+// and reports everything a person does on it as ONE callback with ONE event shape (`acted(TileEvent)`). It decides
+// nothing: no branch on the view (the photo view's panel against the panel over the Library) and no rule stands
+// here. The window's `review-tile-event` decides what each act does.
+//
+// A tile stays the same element while the list scrolls or a row is rewritten (its hover, a held press and a drag in
+// flight survive): the row mounts its two tiles by name, never through a nested repeater (`review_rows_tests.rs`).
+
+import { SelTile } from "filmstrip.slint";
+
+// What happened on the tile.
+//  hover       the pointer arrived on or left one of the tile's surfaces, or a press began on it
+//  click       a clean left click on the picture, with its modifiers
+//  rate        a star (1 to 5)
+//  open        a double click on the picture
+//  flag        the flag badge
+//  reject      the reject badge
+//  menu        the right press (the tile's menu, at the pointer)
+//  drag-start  a press on the picture became a drag
+//  drag-move   the drag moved (window coordinates)
+//  drag-end    the drag was let go
+//  tip         the pointer arrived on or left the caption's folder name, or a press began there (the owner's 2C)
+//  bare        a click on the caption's folder name: the panel's empty space's click, as before that name took the pointer
+export enum TileAct { hover, click, rate, open, flag, reject, menu, drag-start, drag-move, drag-end, tip, bare }
+
+// One event shape for every act; a field an act does not use is its zero.
+//  idx      the tile's photo (its `item.idx`): every act but drag-move and drag-end
+//  hot      hover: the pointer is on one of the tile's surfaces; tip: the folder's tooltip is wanted
+//  pressed  hover: a press began on the picture (`hot` is false then)
+//  cy       hover: the picture's vertical centre in the window
+//  ctrl     click: Ctrl was held
+//  shift    click: Shift was held
+//  value    rate: the star (1 to 5)
+//  rating   rate: the tile's rating when the star was pressed (`item.rating`)
+//  x, y     menu, drag-move: the pointer in the window; tip: the tooltip's centre x and its top in the window
+//  thumb    drag-start: the picture the drag carries (`item.thumb`)
+//  text     tip: the folder's full name (`item.folder`)
+export struct TileEvent {
+    act: TileAct,
+    idx: int,
+    hot: bool,
+    pressed: bool,
+    cy: length,
+    ctrl: bool,
+    shift: bool,
+    value: int,
+    x: length,
+    y: length,
+    rating: int,
+    thumb: image,
+    text: string,
+}
+
+// What every tile of the panel takes from the window and that does not depend on the tile.
+//  glass-side    the panel is glass (the tile's side fill follows it)
+//  cur-idx       the photo outlined as current, in the panel's list
+//  edits-enabled marking is possible (no dialog is open)
+//  pinned        the panel's pin is on
+//  preview       Shift is held: the current tile previews the range origin
+//  ctrl-preview  Ctrl is held and the selection affordance is live
+//  lib           the panel stands over the Library
+//  compare       A/B Compare is on
+//  cmp-a-idx     the photo in Compare's half A
+//  cmp-b-idx     the photo in Compare's half B
+export struct ReviewTileCtx {
+    glass-side: bool,
+    cur-idx: int,
+    edits-enabled: bool,
+    pinned: bool,
+    preview: bool,
+    ctrl-preview: bool,
+    lib: bool,
+    compare: bool,
+    cmp-a-idx: int,
+    cmp-b-idx: int,
+}
+
+export component ReviewTile inherits SelTile {
+    in property <ReviewTileCtx> context;
+    callback acted(e: TileEvent);
+
+    glass-side: root.context.glass-side;
+    cur-idx: root.context.cur-idx;
+    edits-enabled: root.context.edits-enabled;
+    pinned: root.context.pinned;
+    preview: root.context.preview;
+    ctrl-preview: root.context.ctrl-preview;
+    // The Compare halves' marks are the photo view's only (never over the Library).
+    cmp-a: !root.context.lib && root.context.compare && root.item.idx == root.context.cmp-a-idx;
+    cmp-b: !root.context.lib && root.context.compare && root.item.idx == root.context.cmp-b-idx;
+
+    hover-changed(idx, hot, cy, pressed) => { root.acted({ act: TileAct.hover, idx: idx, hot: hot, cy: cy, pressed: pressed }); }
+    clicked-with(ctrl, shift) => { root.acted({ act: TileAct.click, idx: root.item.idx, ctrl: ctrl, shift: shift }); }
+    rate(v) => { root.acted({ act: TileAct.rate, idx: root.item.idx, value: v, rating: root.item.rating }); }
+    opened => { root.acted({ act: TileAct.open, idx: root.item.idx }); }
+    toggle-flag => { root.acted({ act: TileAct.flag, idx: root.item.idx }); }
+    toggle-reject => { root.acted({ act: TileAct.reject, idx: root.item.idx }); }
+    ctx(x, y) => { root.acted({ act: TileAct.menu, idx: root.item.idx, x: x, y: y }); }
+    drag-start => { root.acted({ act: TileAct.drag-start, idx: root.item.idx, thumb: root.item.thumb }); }
+    drag-move(x, y) => { root.acted({ act: TileAct.drag-move, x: x, y: y }); }
+    drag-end => { root.acted({ act: TileAct.drag-end }); }
+    caption-tip(on, x, y) => { root.acted({ act: TileAct.tip, idx: root.item.idx, hot: on, x: x, y: y, text: root.item.folder }); }
+    caption-click => { root.acted({ act: TileAct.bare }); }
+}

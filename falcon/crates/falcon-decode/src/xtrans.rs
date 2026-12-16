@@ -168,7 +168,9 @@ pub(crate) fn develop_xtrans(
     // repeat here, including odd sensor sizes, without cloning the decoded RAW.
     // Keep highlight values above white; rawler's color-stage highlight rule is
     // applied after camera WB/calibration, just as in its normal developer.
-    let mut scaled = Vec::with_capacity(count);
+    let _work=crate::admission::xtrans(count,active.d.w,active.d.h)?;
+    let mut scaled = Vec::new();
+    scaled.try_reserve_exact(count).map_err(|_| crate::DecodeError::Oom)?;
     for y in 0..raw.height {
         check_cancel(cancelled)?;
         for x in 0..raw.width {

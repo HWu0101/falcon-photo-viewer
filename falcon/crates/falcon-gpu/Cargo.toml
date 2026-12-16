@@ -18,3 +18,11 @@ falcon-color = { path = "../falcon-color" }
 # Integration tests build the fast-tier pipelines on a real device to validate the WGSL compiles.
 wgpu = "29"
 pollster = "0.4"
+# The glass trial's offscreen proof (`examples/glass_proof.rs`) reads an optional sample picture and
+# writes PNGs. Both are already in the lock at these versions (through falcon-decode), so nothing new
+# is fetched or built.
+png = "0.17"
+jpeg-decoder = "0.3"
+
+[lints]
+workspace = true

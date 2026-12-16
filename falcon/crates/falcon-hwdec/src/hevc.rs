@@ -1056,6 +1056,10 @@ pub fn split_item_nals(item: &[u8], length_size: u8) -> Result<Vec<ItemNal>, HwD
         if end > item.len() {
             return Err(HwDecError::Bitstream("item NAL runs past the end of the item"));
         }
+        if out.len() == MAX_TILE_NALS {
+            return Err(HwDecError::Unsupported("excessive NAL table"));
+        }
+        out.try_reserve(1).map_err(|_| HwDecError::NoRoom)?;
         out.push(ItemNal { nal_type: (item[p] >> 1) & 0x3f, start: p, len });
         p = end;
     }
@@ -1067,6 +1071,9 @@ pub fn split_item_nals(item: &[u8], length_size: u8) -> Result<Vec<ItemNal>, HwD
     }
     Ok(out)
 }
+
+// Limit the number of records a single tile can expand into, independent of byte length.
+pub(crate) const MAX_TILE_NALS: usize = 1 << 16;
 
 #[cfg(test)]
 mod tests {

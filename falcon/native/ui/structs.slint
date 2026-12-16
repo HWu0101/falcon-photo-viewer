@@ -1,7 +1,5 @@
-// v0.9.5 (ui.rs extraction series): the exported data structs (the Rust-facing model
-// rows) extracted VERBATIM from the slint! macro in src/ui.rs. They were already
-// `export struct` — the macro imports AND re-exports them, so the generated Rust API
-// (main.rs's FilmItem/ExifRow/… types) is unchanged.
+// The exported data structs (the Rust-facing model rows). The interface crate's macro imports AND
+// re-exports them, so Rust sees them as its own types (FilmItem, ExifRow, …).
 
     export struct FilmItem {
         thumb: image,
@@ -10,7 +8,13 @@
         badge: string,      // filetype label shown on the tile (JPG / PNG / TIFF / RAW / R+J / HEIC …)
         current: bool,
         valid: bool,
+        // Run boundary facts: the filmstrip draws a folder divider before a tile with `divider-before` (`FilmDivider`).
+        divider-before: bool,
+        divider-name: string,
         pending: bool, // presentation-only continuation tile; never a photo
+        // The photo's folder's name, for the Review tile's caption over the Library (the owner's LB3: the folder after
+        // every number, `SelTile`). Empty everywhere else: the photo view's tiles do not show it.
+        folder: string,
         unsupported: bool,  // a recognised image we can't decode (AVIF/JXL/…) — show a broken-image glyph
         // v0.8.120 (design-sweep Y48): this tile's THUMBNAIL DECODE FAILED at runtime (the
         // `film.failed` (generation, idx) latch). `unsupported` is the SCAN-time source class only,
@@ -31,7 +35,7 @@
         idx: int,
         rot: int, // v0.8.0: manual rotation quarter-turns (0..3) → SelTile badge
         // v0.8.129 (W1-1): this shot is in the transient multi-select working set. ONE field lights
-        // all three tile surfaces, and `make_film_item` (tick.rs) is its only production writer --
+        // all three tile surfaces, and `make_film_item` (folder_grid.rs) is its only production writer --
         // it reads the SelectSet, so the strip, the grid dock and the Selection panel cannot
         // disagree about what is selected. VOID cells arrive as FilmItem::default() => false.
         selected: bool,
@@ -58,7 +62,7 @@
     // `rows` is THIS panel's own EXIF — a panel pinned to a photograph shows that photograph's
     // metadata while the docked panel shows the current shot's, so the rows cannot be a shared
     // window-level property. They are produced by the SAME off-thread parse + `exif_cache` the
-    // docked panel reads (tick::step_float_exif), never a second parser.
+    // docked panel reads (photo_details::step_float_exif), never a second parser.
     //
     // `x`/`y` are LOGICAL px in window coordinates, carried as float rather than length because a
     // struct field's Rust type is what Rust has to write, and the drag publishes plain numbers.
@@ -80,10 +84,13 @@
         wb: string, ev: string, aperture: string,
         datetime: string, colorspace: string,
         artist: string, files: string,
+        // Glass trial, step 3 (branch `claude/glass-trial`): the pixel size, the value of the Full
+        // list's "Dimensions" row (e.g. `6000 × 4000`), for the Pills layout's opened panel (row 5).
+        dims: string,
     }
 
     // v0.8.65 (C3, J5-3): `warn` = the inline capture-collision message shown under the row whose
-    // capture was refused ("" = none). A collision no longer silently clears the other binding.
+    // capture was refused ("" = none). A collision never silently clears the other binding.
     export struct KeybindRow { action: string, label: string, key: string, capturing: bool, warn: string }
 
     // v0.9.16 (Round B assoc): one Mac FILE ASSOCIATIONS row (per ASSOC_FAMILIES family). `current`
@@ -107,6 +114,7 @@
 
     // A single entry in the unified events/notifications centre (top-right bell).
     export struct NotifRow {
+        key: int,           // the entry's own number: the row is known by it, so the list is written in place
         text: string,
         kind: int,          // severity: 0 info / 1 success / 2 warn / 3 error
         when: string,       // relative time, e.g. "just now" / "2m" / "1h"
@@ -127,6 +135,10 @@
         // leaving a logged row that states the colour problem and offers nothing. No live gate: the
         // Settings panel is always openable, so unlike Recover/Resume this one cannot go stale.
         open-settings: bool,
+        acm-key: string,
+        // The entry of a close that waits for the Library's saves carries its notice's "Close anyway" for as long as
+        // the wait lasts (`library_notices.rs`; the entry goes when the wait ends).
+        close-anyway: bool,
         // ── Delete round (R32 to R39): THE FOLD. A row of clean deletes one at a time (a run), or a
         // selection deleted together, lists its photos under its own arrow (owner: "folding into an
         // expandable notification card like deleted n photos [expand]-> show each one"; the list layout,
@@ -157,23 +169,18 @@
     // The ACTIVE display's row (`active`) mirrors the LIVE scalars (`output-gamut`,
     // `custom-gamut-label`, `custom-icc-*`) because that display IS the installed transform; every
     // other row is composed from its persisted entry. A DISCONNECTED display keeps its row — faded,
-    // marked "· not connected", collapsed BY DEFAULT but fully EXPANDABLE, with a Remove button in
+    // marked "(not connected)", collapsed BY DEFAULT but fully EXPANDABLE, with a Remove button in
     // its body (owner ruling D2) — so a dock/laptop configuration is visibly remembered and can be
     // forgotten without plugging the screen back in.
     //
-    // v0.8.108 (audit): TWO fields are GONE — `chip` and `custom-path`. Both were recomposed on every
-    // resolve and read by nothing; `chip`'s doc even described a state chip element the card does not
-    // render. What the header shows is `head`, composed in Rust, and the profile path is a Rust-side
-    // concern. (v0.8.109 / V12+V20: the count is two, not the three the v0.8.108 note claimed, and the
-    // card's DEFAULT section literal no longer assigns the two removed names — Slint's struct
-    // conversion silently drops extra fields when the literal is a strict superset, so those two
-    // assignments compiled while documenting fields this struct does not have.)
+    // What the header shows is `head`, composed in Rust; the profile's path is a Rust-side concern
+    // and is not in this struct.
     export struct DisplaySection {
         key: string,          // the STABLE display key — routed back through every callback, never shown
         name: string,         // friendly name — the section title
         // v0.8.107 (owner ruling D1) + v0.8.108: the section's HEADER LINE, composed in Rust. An OPEN
         // active section shows its name alone (its full body is right below it); every collapsed row,
-        // the active one included, shows "<name> — <its colour setting>". The "· not connected"
+        // the active one included, shows "<name> — <its colour setting>". The "(not connected)"
         // marker is NOT in this string — it is its own non-eliding sibling in the header row, so the
         // words that state the disconnection can never be the first thing elision cuts.
         head: string,
@@ -181,25 +188,26 @@
         // Rust ("Auto-detect this monitor" for the active/single section; "Auto-detect <name>" for
         // another display, falling back to "Auto-detect this display" for a name that would not fit).
         // The pill's Text has no elide and no max width, so its label IS the pill's minimum width in
-        // a 296 px card — and Slint cannot measure text, so the gate has to live here (the
-        // `custom-long` pattern, v0.8.76).
+        // a 296 px card — and Slint cannot measure text, so Rust supplies the bounded label.
         auto-label: string,
+        offer-acm: bool,
+        offer-windows-profile: bool,
+        restart-acm: bool,
         // Is this section's body mounted? Sections open and close INDEPENDENTLY (D1: this is not a
         // one-open accordion) — the open set lives in Rust, so the card carries no state of its own.
         // A ONE-ROW card (single display) is always mounted open and renders no header at all.
         expanded: bool,
-        gamut: int,           // 0 sRGB / 1 P3 / 2 AdobeRGB / 3 Rec.2020 / 4 Custom / 5 DCI-P3
+        gamut: int,           // 0 sRGB / 1 P3 / 2 AdobeRGB / 3 Rec.2020 / 4 Custom / 5 DCI-P3 / 6 P3 gamma 2.2
         custom-label: string, // this entry's Custom chip label ("Custom…" when it has no profile)
-        custom-long: bool,    // v0.8.76 full-row gate, computed PER ENTRY in Rust (Slint can't measure text)
         // v0.8.108 (audit A11): the failure state is per DISPLAY, not per live-scalar. It is set for
         // any display whose profile THIS SESSION tried and could not install — so a screen Falcon
         // proved unloadable keeps its dimmed chip, its warning row and its recovery sentence after
         // the window moves off it, instead of recomposing as a clean, working-looking row.
         custom-failed: bool,
         custom-warn: string,  // the Rust-composed failure FACT for this display ("" = no failure row)
-        custom-auto: bool,    // the failed profile is Falcon's OWN auto-detect artifact (→ point at Auto-detect)
-        connected: bool,      // false = configured but not plugged in: faded text, "· not connected", live controls
-        active: bool,         // this is the display the window is on ("· this screen")
+        custom-auto: bool,    // recover this profile with Auto-detect (including a Windows-supplied profile)
+        connected: bool,      // false = configured but not plugged in: faded text, "(not connected)", live controls
+        active: bool,         // this is the display the window is on ("(this screen)")
         // v0.8.109 (the TWINS ruling): this display shares its whole identity with an identical
         // sibling, so the only thing telling them apart is where they sit in the arrangement — which
         // a rearrangement swaps. Its settings are therefore live for the session and never written to
@@ -228,7 +236,7 @@
     //
     // `support::wm_preset_brief` and `support::wm_preset_recipe` (the hover tooltip) compose these
     // through the SAME three term helpers, so the chips and the tooltip cannot describe two
-    // different exports (L28), and `main.rs`'s `publish_presets` fills this model in the same walk
+    // different exports (L28), and `export_editor.rs`'s `publish_presets` fills this model in the same walk
     // as the names and the tips so row i's brief is row i's preset by construction.
     //
     // AN EMPTY FIELD MEANS "this preset has no such term", and the chip is then not mounted at all
@@ -249,3 +257,487 @@
         ph: float,
         has-preview: bool,
     }
+
+    // ── Glass trial (12 November 2026, branch `claude/glass-trial`; `src/glass_trial.rs`). ──────────
+    // One Settings → DEVELOPER row: its label, its steps and the selected step, all composed in Rust
+    // (`glass_trial::ROWS`), so the words the row shows, the trial's file and the log line share one
+    // source.
+    export struct GlassTrialRow { label: string, opts: [string], sel: int }
+    // A glass surface's rectangle (a host's report, `GlassReport`: window logical px, as its spot has it laid out, pushed
+    // from its `init` and `changed` handlers, which Slint runs before every render, so Rust reads this frame's rectangle
+    // when it draws the glass in `BeforeRendering`).
+    export struct GlassRect { x: length, y: length, w: length, h: length }
+    // Where one surface's glass is in its canvas and where it goes. `on` = the canvas holds this surface's glass, drawn
+    // for the rectangle `fx..fh` (the host's report, window logical px); a surface uses it only while its live rectangle
+    // is exactly that one (a guard: a stale tile can never show). `clip-*` = its tile in the canvas (canvas px); `x..h` =
+    // where the tile is drawn, whole device px, 1:1 (window logical px on the real backdrop; stage logical px for the
+    // photo-fed engine's panels, whose pictures lie in the stage). `gen` changes on every redraw of the photo-fed
+    // engine's canvas, so the cached layers that hold the tile repaint.
+    export struct GlassSlot {
+        on: bool,
+        fx: length, fy: length, fw: length, fh: length,
+        clip-x: int, clip-y: int, clip-w: int, clip-h: int,
+        x: length, y: length, w: length, h: length,
+        gen: int,
+    }
+
+    // THE GLASS REGISTRY (the clean-up's step 1.2, 23 November 2026; `src/glass_registry.rs`): ONE id a place in the
+    // markup that hosts a glass surface, ONE row a host in each list. ONE HOST A SLOT, NEVER TWO: a host that leaves runs no
+    // code and can still push after the one that comes in its place, so every host has its own id and row.
+    // A host reports through its `GlassSpot` and draws through its `GlassPicture` (panels.slint).
+    // What a host reports: its surface's rectangle (window logical px; no size = not shown) and its look under the pointer.
+    export struct GlassReport { rect: GlassRect, hover: float }
+    // Each host's id, in the window's paint order: its row in `GlassReg`, the same number as `GlassId::index` in Rust
+    // (`glass_registry_tests` checks each). After them the photo-fed engine's own hosts, which only report (their row in
+    // `reports`; `SceneHost::index`).
+    export global GlassIds {
+        out property <int> compare-a: 0;        // A/B Compare's A label, B label and control bar, on the stage
+        out property <int> compare-b: 1;
+        out property <int> compare-bar: 2;
+        out property <int> note-stage: 3;       // the colour space's note above the develop panel or the left pill
+        out property <int> info-stub: 4;        // the info panel's minimised "i" stub (also the photo-fed engine's)
+        out property <int> info: 5;             // the opened info panel (also the photo-fed engine's)
+        out property <int> right-pill: 6;       // the right pill (also the photo-fed engine's)
+        out property <int> note-fs: 7;          // the colour space's note above the full-screen line's row (its second host)
+        out property <int> library-heading: 8;  // the Library's surfaces over the roll (roll.slint): the floating heading,
+        out property <int> library-line: 9;     // the reading line, the note "Putting the dates in order…" and the bottom bar
+        out property <int> library-note: 10;
+        out property <int> library-bar: 11;
+        out property <int> library-levels: 12;  // the upper bar of a narrow window (the levels alone)
+        out property <int> settings: 13;         // Settings, then its section list's card
+        out property <int> sections: 14;
+        out property <int> speed: 15;           // the browsing-speed popup
+        out property <int> review: 16;          // the Review panel, then its jump list's card (review_panel.slint)
+        out property <int> jump: 17;
+        out property <int> folders-panel: 18;   // the Folders panel (folders_panel.slint)
+        out property <int> toast: 19;           // the notification toast, then the notifications panel
+        out property <int> events: 20;
+        out property <int> confirm: 21;         // the dialogs drawn before the floating EXIF panels (modal_host.slint)
+        out property <int> rotation-reminder: 22;
+        out property <int> export: 23;
+        out property <int> welcome: 24;
+        out property <int> assoc-prompt: 25;
+        out property <int> update-prompt: 26;
+        out property <int> float-exif-0: 27;    // the floating EXIF panels, by their row in `float-exif` (four at most)
+        out property <int> float-exif-1: 28;
+        out property <int> float-exif-2: 29;
+        out property <int> float-exif-3: 30;
+        out property <int> preview: 31;         // the Review panel's hover preview
+        out property <int> photo-menu: 32;      // the menus, on the menu shell (menu_panel.slint), in the file's order
+        out property <int> tile-menu: 33;
+        out property <int> language-list: 34;
+        out property <int> sort-menu: 35;
+        out property <int> row-menu: 36;        // the title bar's folder row: its menu, and the list behind its "…"
+        out property <int> row-list: 37;
+        out property <int> font-picker: 38;     // the dialogs drawn after the menus
+        out property <int> preset-delete: 39;
+        out property <int> display-forget: 40;
+        out property <int> meter-tip: 41;       // the preload meter's own tooltip
+        out property <int> about: 42;           // About, under the tooltip's layer
+        out property <int> tip: 43;             // the tooltip, the window's last surface
+        out property <int> raw: 44;             // the photo-fed engine's own: the develop panel, its magnifier stub,
+        out property <int> mag-stub: 45;        // the full-screen cull card, the left pill (reports only, no slot)
+        out property <int> cull: 46;
+        out property <int> left-pill: 47;
+    }
+    // The two lists, made by Rust with their full length once with the window, before any host can push
+    // (`glass_registry::init`): `reports`, a row a reporting host, written by the hosts' spots; `slots`, a row a table
+    // id, written by Rust in `BeforeRendering`, a row only when it changes (a written row marks dirty every binding that
+    // reads any row of the list, once one has read that row: `glass_registry::write_slots`). `canvas`: the real backdrop's glass canvas the pictures show. A
+    // global, so a spot and a picture inside any component reach them without the host handing anything down.
+    export global GlassReg {
+        in-out property <[GlassReport]> reports;
+        in-out property <[GlassSlot]> slots;
+        in-out property <image> canvas;
+        // Counted up by Rust each time it makes the lists (`glass_registry::init`). The window builds the hosts that are
+        // open from its start inside `MainWindow::new`, before the lists exist, so their first push is dropped; every
+        // spot pushes again when this changes (a host whose rectangle never changes afterwards would never report).
+        in-out property <int> made: 0;
+        // Is the glass of `id` drawn for exactly this rectangle this frame (a slot planned for it)? A guard: a stale or
+        // misplaced tile never shows. Exact equality, asked by the spot with the very rectangle it pushed.
+        public pure function fits(id: int, r: GlassRect) -> bool {
+            return root.drawn-for(root.slots[id], r);
+        }
+        // Is this slot drawn for exactly this rectangle (`GlassSpot.scene-fits` asks it of the photo-fed engine's slot)?
+        public pure function drawn-for(s: GlassSlot, r: GlassRect) -> bool {
+            return s.on && s.fx == r.x && s.fy == r.y && s.fw == r.w && s.fh == r.h;
+        }
+        // A host's report into its row (nothing for an id past the list Rust made).
+        public function push(id: int, r: GlassReport) {
+            if (id >= 0 && id < root.reports.length) {
+                root.reports[id] = r;
+            }
+        }
+    }
+
+    // A7 batch 2 (16 November 2026; Q7-G and K2b, the owner's picks): THE BIG PANELS ON THEIR GLASS. Rust sets which
+    // big panel's glass is drawn this frame (`glass_trial::set_d_slots`); its text takes the glass inks and its inner
+    // cards (the BLOCKS) give up their fill to their own frosted darkened glass, which Rust draws under them in the
+    // panel's glass (`falcon_gpu::panel_glass`). Each block pushes its rectangle (window logical px) into its slot from
+    // its own `init` and `changed` handlers, which Slint runs before every render, as the panels' rectangles above
+    // (Settings 0 to 63, the Review panel 64 to 71, the notifications' rows 72 to 199). The list each scrolls in pushes
+    // its view (`*-view`). `gen` counts the pushes, so a block that moved without a redraw of its own asks for one.
+    export global BigGlass {
+        in-out property <bool> set;
+        in-out property <bool> sel;
+        in-out property <bool> ev;
+        in-out property <[GlassRect]> blocks;
+        in-out property <int> gen;
+        in-out property <GlassRect> set-view;
+        in-out property <GlassRect> sel-view;
+        in-out property <GlassRect> ev-view;
+        // The Folders panel (folders_panel.slint): its glass drawn this frame, its one block (slot 292: the tree's) and its
+        // view.
+        in-out property <bool> fp;
+        in-out property <GlassRect> fp-view;
+        // The browse-speed panel (main_window.slint, `spdpanel`): its glass drawn this frame and its one block (slot 293:
+        // the Ultrafast switch row's, the owner, 7 December 2026: "the toggle should have the same rounded rectangle
+        // block under it like other settings entries"). The panel scrolls nothing: its view is the panel, as its spot
+        // reports it.
+        in-out property <bool> spd;
+        // A8 (S1, the owner's pick): THE DIALOGS ARE BIG PANELS. Each one's glass drawn this frame (Rust, with the slots),
+        // and the two with blocks: the export sheet (slots 216 to 279: 216 its runs card, 217 to 219 the editor's three
+        // groups, 220 on its preset cards), the welcome panel (280 to 287: its cards) and the confirmation (288 to 291: its
+        // switch card); the two views.
+        in-out property <bool> cf;
+        in-out property <bool> rot;
+        in-out property <bool> exp;
+        in-out property <bool> wel;
+        in-out property <bool> asc;
+        in-out property <bool> upd;
+        in-out property <bool> font;
+        in-out property <bool> pdel;
+        in-out property <bool> ddel;
+        in-out property <bool> abt;
+        in-out property <GlassRect> exp-view;
+        in-out property <GlassRect> wel-view;
+        // Whether the block in `slot` is on its panel's glass this frame.
+        public pure function on(slot: int) -> bool {
+            return slot >= 0 && (slot < 64 ? root.set : (slot < 72 ? root.sel : (slot < 200 ? root.ev
+                : (slot < 216 ? false : (slot < 280 ? root.exp : (slot < 288 ? root.wel : (slot < 292 ? root.cf : (slot < 293 ? root.fp : (slot < 294 ? root.spd : false)))))))));
+        }
+        // A block's rectangle into its slot (nothing for -1 or a slot past the list Rust made).
+        public function push(slot: int, r: GlassRect) {
+            if (slot >= 0 && slot < root.blocks.length) {
+                root.blocks[slot] = r;
+                root.gen += 1;
+            }
+        }
+    }
+
+// THE FIX OF THE LONE ROWS' BLOCKS (16 November 2026; the owner, on the second test build: "you missed out a lot of places in
+// settings where K2b material should be applied"): ONE WAY FOR A BLOCK TO PUSH ITS RECTANGLE, as a child that fills it.
+// A block read its own `absolute-position`; for an element with `opacity` (a lone `ToggleRow`: its 35 % switched-off
+// dim) Slint 1.17 moves the element's place in its parent's layout onto an `Opacity` element it injects as the
+// element's parent (`lower_property_to_element`), after the `absolute-position` binding was made, so that binding no
+// longer followed the element's own place: the lone rows pushed the rectangle they had when they were made, and their
+// glass was drawn there or nowhere. This child carries no `opacity` of its own and sits at 0, 0 in its block, so its
+// `absolute-position` follows every move of the block (its place in the layout and every scroll). `shown` false (a copy
+// list row hidden while it is dragged) pushes no size. A block whose slot number changes while it stays where it is (a
+// kept events row below a dismissed one, with the list at its end: the list's end comes up by the removed row and the
+// rows below it stand still on screen with a number one lower) pushes into its new slot too (lag round, 1 December
+// 2026; `panels_kept_tests.rs`). The slot it left is not emptied: another block may already have pushed into it, and
+// the slots past a list's last row are not drawn (`glass_trial::big_blocks`).
+export component BlockSlot {
+    in property <int> slot: -1;
+    in property <bool> shown: true;
+    property <GlassRect> geo: { x: self.absolute-position.x, y: self.absolute-position.y, w: root.shown ? self.width : 0px, h: self.height };
+    init => { BigGlass.push(root.slot, root.geo); }
+    changed geo => { BigGlass.push(root.slot, root.geo); }
+    changed slot => { BigGlass.push(root.slot, root.geo); }
+}
+
+// The visible list or roll supplies these values when its order, size or current photo changes.
+export struct LibraryCounter { order: int, text: string, widest-a: string, widest-b: string }
+
+// THE TITLE BAR'S PIECES AT THE WINDOW'S LEVEL (22 November 2026; Settings, DEVELOPER, "Title bar", for the owner to compare;
+// toolbar.slint, `tb-way`). Way A ("Glass pills"): every piece of the bar's centre group is a piece of the glass of the bar's
+// small pieces (the corner pills' glass with its own four values: Rust, `glass_backdrop::bar_glass`). Every glass piece is a
+// shape of ONE grouped glass surface (glass_group.slint, `GroupedBackdropGlass`; the window's `tbrow` in main_window.slint,
+// drawn at the window's level just under the bar, so the bar's own fade and layers never hold it). Way B ("Dark pills") has
+// no glass piece: its "where am I" and its switch's track are flat fills drawn at the same level (`glass` false, below).
+// A piece is described by ONE component, `TbGlassPiece`, a child at the piece's own rectangle that pushes it here; the
+// window turns the list into the surface's pieces and its fills. The slots, one per piece, in the surface's paint order:
+//   0 to 2   way A: the filmstrip, grid and Library buttons
+//   3        "where am I" (way A: glass; way B: the dark fill)
+//   4 to 6   way A: the counter, picks, rejects
+//   7        the Library's Photo | Library switch: its track (way A: glass; way B: the dark fill)
+//   8        way A: Back and Forward, one piece for the pair (toolbar.slint, `NavPair`)
+// ONE HOST A SLOT, NEVER TWO (22 November 2026): a slot holds what its piece pushed last, and when two hosts change
+// places in one frame (the switch leaves, the filmstrip button comes) the one that leaves can still push after the one
+// that comes has pushed its first rectangle; with a slot of its own that late push lands where the mask (`live`) hides
+// it. The switch and the filmstrip button shared slots 0 and 7, and the switch's 74 px rectangle stayed under the
+// filmstrip button after a trip to the Library and back (the owner: "the top bar filmstrip/grid/library gets
+// connected once went back from library view").
+// `glass` false: not a glass piece but a flat fill (`fill`) drawn at the window's level just under the glass surface (way B's
+// "where am I" and the Photo | Library switch's track), so a dialog's dim lies over it as over way A's glass. `mh` and
+// `mcy`: the text's measuring window of a glass piece
+// that carries text (its line box's height and its centre from the piece's top, from the host's own text; 0 = none, the
+// glass's usual square measure).
+// THE GROUPED GLASS ROW'S PIECES AND STATE (glass_group.slint draws them: `GroupedBackdropGlass`; declared here so a
+// piece's host can read `GlassRow.ready` by a binding). `GlassPiece`: `rect` is the live body in window logical
+// pixels; the two amounts are 0..1; a piece with zero area or zero fade is absent (set fade to 1 for a fully drawn
+// piece).
+export struct GlassPiece {
+    rect: GlassRect,
+    radius: length,
+    hover: float,
+    fade: float,
+    // Positive width and height select a text-scale measurement. Center is relative
+    // to the top of the body. With no window, the material keeps its normal measure.
+    measure-width: length,
+    measure-height: length,
+    measure-center-y: length,
+    // At-rest glass tint in sRGB. Alpha is its amount; transparent keeps the material.
+    tint: color,
+}
+// One independently positioned row per window. The layout publishes the pieces and
+// BeforeRendering returns the row's place on the canvas, through the ordinary backdrop hook.
+export global GlassRow {
+    in-out property <[GlassPiece]> pieces;
+    in-out property <GlassSlot> slot;
+    in-out property <int> revision;
+    // The row's glass is drawn THIS FRAME for the list as published: the hook has armed the slot for this revision
+    // (the marker's own `ready`, by the same three terms). A BINDING, read by the pieces' hosts when the frame is
+    // drawn: the hook arms the slot before rendering, after the change handlers of that frame's turn have run, so a
+    // value handed on by a change handler is one frame late (and a host then draws its flat fallback over the drawn
+    // glass for as long as a piece's look changes: the flicker under the pointer, 22 November 2026).
+    out property <bool> ready: root.slot.on && root.slot.gen == root.revision && root.pieces.length > 0;
+}
+export struct TbPiece { x: length, y: length, w: length, h: length, radius: length, hover: float, fade: float, glass: bool, fill: color, mh: length, mcy: length }
+export global TbGlass {
+    // One per slot, window logical px, pushed by each piece (Rust makes the list with the window).
+    in-out property <[TbPiece]> pieces;
+    // Bit i: slot i's piece is mounted this frame (MainToolbar, `tb-live`): a piece that unmounts runs no code, so
+    // its last rectangle stays in `pieces`; this mask is what says it is gone.
+    in-out property <int> live;
+    // The grouped surface is drawn this frame for the pieces as they are now (`GlassRow.ready`, a binding: never a
+    // value a change handler hands on, which is a frame late). False: every piece shows its host's flat fallback (the
+    // whole row together, never a half-drawn row).
+    out property <bool> ready: GlassRow.ready;
+    // The width of a text's measuring window: the glass's own "24 px across" (`falcon_gpu::glass::ADAPT_WINDOW`, the
+    // owner's 24 px), slid along the text's rows; only the rows come from the text.
+    out property <length> text-window: 24px;
+    public function push(i: int, p: TbPiece) {
+        if (i >= 0 && i < root.pieces.length) { root.pieces[i] = p; }
+    }
+}
+// One title-bar glass piece: placed by its host at the piece's rectangle (x, y, width, height). `shown` false pushes no
+// size (no glass). `hover` is the piece's own eased look under the pointer (the glass's own hover; 0 for none), `fade`
+// the piece's own opacity, which its glass at the window's level carries. `measure-height` and `measure-center-y`: the
+// line box of the text the piece carries and its centre from the piece's top (0: no text, the glass's usual measure).
+// `ok`: the grouped surface is drawn for the pieces as they are this frame (the host shows its flat fallback otherwise,
+// never a stale or misplaced glass).
+export component TbGlassPiece {
+    in property <int> slot: -1;
+    in property <bool> shown: true;
+    in property <length> radius: 8px;
+    in property <float> hover: 0;
+    in property <float> fade: 1;
+    in property <bool> glass: true;
+    in property <color> fill: transparent;
+    in property <length> measure-height: 0px;
+    in property <length> measure-center-y: 0px;
+    out property <bool> ok: root.glass && root.shown && TbGlass.ready;
+    property <TbPiece> geo: {
+        x: self.absolute-position.x, y: self.absolute-position.y, w: root.shown ? self.width : 0px, h: self.height,
+        radius: root.radius, hover: root.hover, fade: root.fade, glass: root.glass, fill: root.fill,
+        mh: root.measure-height, mcy: root.measure-center-y,
+    };
+    init => { TbGlass.push(root.slot, root.geo); }
+    changed geo => { TbGlass.push(root.slot, root.geo); }
+}
+// THE TITLE BAR'S ROW OF FOLDERS ("where am I" in ways A and B). `TbCrumb`: one name of the current photo's path, from the
+// drive to the file (Rust, `title_row::crumbs`): its words (a folder's name within its length limit), its full path as
+// the platform writes it, whether it is the file's name, and for the file's name its two patterns (`ta`, `tb`: every
+// digit as "8" and as "0"; empty for a folder and for a name without a digit). `TbItem`: one item of the row as shown
+// (Rust, `title_row::items`): a name (`kind` 0) or the "…" where names have gone (`kind` 1), with its place in the row,
+// and `room`: the room its name is given (0: its own width; the file's name: its pattern's room; at the narrowest bars
+// a name's share, `title_row::caps`). A folder's item also holds the "›" after its name, which is that folder's arrow
+// (the way into its menu): `arrow` says whether it is one (every folder but, in the Library, a last folder below the
+// Library's own not known to hold folders: `title_row`, "THE ARROWS"; the active folder always has it; its room is kept
+// either way). Every folder's menu is the folders inside it with the action rows under them, acting on that folder
+// (the owner, 2 December 2026: "the menu items should ALWAYS stay there no matter how long the folder list is").
+export struct TbCrumb { text: string, path: string, file: bool, ta: string, tb: string }
+export struct TbItem { kind: int, text: string, path: string, active: bool, file: bool, first: bool, last: bool, room: length, arrow: bool }
+// What the bar reports to the row (toolbar.slint): the room it gives the piece (`avail`: `pill-cap`, the row's ends
+// included), and the two rooms it can give it (`avail-nums`: with the three numbers in the bar, `cap-nums`, which can be
+// less than the piece's least 60 px; `avail-free`: without them, `cap-free`), from which Rust decides whether the
+// numbers stay (`nums-fit`: the row shows whole, beside them, every name it keeps: the "…", the open folder's and the
+// photo's names; the owner, 6 December 2026, "8 the 3 numbers"), and from `avail-pos` (the counter alone in the bar,
+// `cap-pos`, none while no counter can stand in the bar) whether the counter stays after the picks and the rejects leave
+// (`pos-fit`: the row's "…" and its last name, the photo's, fit there whole; the owner, 6 December 2026, messages 871 and
+// 874), and from `counter-on` (a counter is mounted: there is a count and counter words; a fact, since `cap-pos` itself
+// can come down to 0 in a narrow window) how the row with no number keeps the open folder in the "…" after the counter
+// has left (message 876, "B") and which names show (`title_row::decide`; Rust measures the names
+// themselves through the window's measuring text, `title_row::measure`). `active-weight`: the weight the active folder's name is drawn in
+// (`TbRowItem`) and measured at (`title_row::measure_at`): SemiBold, the weight of the info panel's "Focus 1:1" (the
+// owner, 24 November 2026: "for title bar I prefer option A the bolder text").
+// WHAT STANDS AFTER A FOLDER'S NAME (the owner, 1 December 2026: "build U2, but do note that the divider line don't
+// need to be there so just the 2 rectangular highlights ... the spacing is closer to U1, my guess is 16px instead of
+// U2's 20px"): `name-after`, the name's highlight runs this far past the name; `arrow-w`, the arrow's part, the "›"
+// centred in it (the owner's 16 px: THE ONE PLACE this number lives; `TbRowItem` draws by it and Rust reads it for the
+// row's width, `title_row::decide`); `next-gap`, the room before the next name. So one name's end is 4 + 16 + 5 =
+// 25 px before the next name.
+export global TbRow {
+    in-out property <length> avail;
+    in-out property <length> avail-nums;
+    in-out property <length> avail-free;
+    in-out property <bool> nums-fit: true;
+    in-out property <length> avail-pos;
+    in-out property <bool> pos-fit: true;
+    in-out property <bool> counter-on: true;
+    out property <int> active-weight: 600;
+    out property <length> name-after: 4px;
+    out property <length> arrow-w: 16px;
+    out property <length> next-gap: 5px;
+}
+
+// THE FOLDER FACTS, AS DRAWN (stage 6, the folder step; the contract `CONTRACT-STAGE6-folder-facts.md`): what Falcon
+// shows about a folder it has not opened, in the title bar's folder menu, on the front page's cards, in the Folders
+// panel and on a pinned folder. One Rust service finds the facts; the interface never lists a folder, reads a review
+// file or decodes a cover itself: a surface's feeder writes what arrived into these and the parts draw them
+// (folder_parts.slint: `MarksBar`, `FolderRow`). These fields are the common core of every such surface and keep their
+// names; a surface that needs more (a card's further covers, its blocks) adds its own beside them.
+// `FolderMark`: one marked photo of a folder, at its place in the folder's default order.
+export struct FolderMark { at: float, reject: bool }      // at: 0..1 along the bar; reject false = a pick
+// `FolderLine`: one folder. The facts arrive in this order, each as soon as it is known: the name and path at once;
+// then the counts (`counted`, and with them `only-folders`); then the marks; then the first cover.
+export struct FolderLine {
+    name: string, path: string,
+    open: bool,          // this is the folder the person has open
+    readable: bool,
+    counted: bool,       // false until the counts arrived: draw no count, no bar
+    photos: int, folders: int,
+    kind: int,           // 0 none, 1 RAW, 2 finished stills, 3 both (valid when counted)
+    own: int,            // 0 an ordinary folder, 1 Picks, 2 Rejected, 3 an export folder
+    marks: [FolderMark], picks: int, rejects: int,
+    thumb: image, thumb-valid: bool, cloud: bool,   // as FilmItem's three, for the first cover
+    only-folders: bool,  // counted: no photos of its own, but folders inside (its empty well shows `FoldersWell`)
+}
+
+// THE SORT MENU'S FOLDER OVERVIEW, AS DRAWN (`FolderOverview`, folder_parts.slint; Rust: `sort_overview/panel.rs`).
+// `OverviewBar`: one bar of its row: the folder's name and photo count (the tooltip's), where the bar stands in the
+// row (`x`, `w`: Rust's layout) and its marks at their places in the list's order, thinned to one a screen pixel.
+// `OverviewLabel`: one folder's name and count under its bar, where they have room (`x`: its left edge in the row).
+export struct OverviewBar { name: string, photos: int, x: length, w: length, marks: [FolderMark] }
+export struct OverviewLabel { x: length, name: string, count: string }
+
+// `TreeLine`: one row of the Folders panel's tree (folders_panel.slint, `FolderTreeRow`), worked out by Rust
+// (`folders_panel.rs`, from `folder_tree::Feeder`): the folder's facts (`line`), what the row draws (`shape`: 0 the name
+// only, 1 a thumbnail and the name, 2 one of Falcon's own folders with its icon, 3 the reveal button, 4 nothing: a slot
+// of the window with no row in it), where it stands
+// (`y`, `h` in the tree; the x of its arrow (the chevron), -1 none, of its thumbnail or icon, of its name or the button's left edge,
+// and of its highlight's and wash's left edge, in the panel), its count's words ("" none), whether its marks bar shows,
+// whether the folders inside it are not drawn under it (`folded`: its arrow points right; down otherwise), whether
+// its arrow shows only while the pointer is on the row (`arrow-pointed`), whether its folder
+// is pinned to the start screen (`pinned`: its pin button's state) and the reveal button's words.
+export struct TreeLine {
+    line: FolderLine,
+    can-open: bool,      // a click may ask for this folder's names even while the tree cannot read it
+    shape: int,
+    y: length, h: length,
+    chevron-x: length, thumb-x: length, name-x: length, wash-x: length,
+    count: string, marks-known: bool,
+    folded: bool,
+    arrow-pointed: bool,
+    pinned: bool,
+    words: string,
+}
+
+// `FindLine`: one row of the Folders panel's search list ("Go to folder"; folders_panel.slint, `FolderFindRow`), worked
+// out by Rust (`folders_panel/find.rs`, from the search's rows): what it draws (`shape`: 0 a folder, 1 the heading
+// "Pinned", 2 the words "No folder named …", 3 the button "Search folders next to …", 4 nothing, 5 the dividing line
+// between the tree and the pinned list under it), where it stands in the list (`y`,
+// `h`), and for a folder: its facts (`line`), its place in the whole list (`index`, which a click sends back), its name
+// in three runs (`before`, the typed part `hit`, `after`), its parent folder's path as words, already cut at its START
+// to the room it has (`parent`), its count's words ("" none), whether its drive is not connected (`away`) and whether
+// its marks bar shows (`bar`) and whether it is pinned to the start screen (`pinned`: its pin button's state).
+// `words`: the heading's, the message's or the button's words.
+export struct FindLine {
+    line: FolderLine,
+    shape: int,
+    index: int,
+    y: length, h: length,
+    before: string, hit: string, after: string,
+    parent: string,
+    count: string,
+    away: bool,
+    bar: bool,
+    pinned: bool,
+    words: string,
+}
+
+// The front-page card payload for the start screen. The three slots keep their photo order.
+export struct FolderCardCover {
+    state: int,  // 0 pending, 1 picture, 2 cloud only, 3 failed, 4 no photo
+    thumb: image,
+}
+export struct FolderCardBlock {
+    name: string, path: string, own: int, cloud: bool, counted: bool,
+    photos: int, folders: int, kind: int, cells: [int], more: int,
+}
+
+// THE FRONT PAGE OF FOLDER CARDS (stage 6; front_page.slint draws them, `front_page_view.rs` writes them). Every place and
+// size is worked out in Rust (`front_page_view::layout`), in app px, so the drawing does no arithmetic of its own and the
+// tests compare the two. `FrontRect`: a rectangle in its parent (the card's cover, or the block).
+export struct FrontRect { x: length, y: length, w: length, h: length }
+// One cover slot of a card. `state`: 0 not answered yet (the cover's dark fill shows), 1 a picture, 2 the photo is only
+// in the cloud (the cloud outline; nothing was read), 3 it could not be read, 4 no such photo (the cover's fill).
+export struct FrontCover { at: FrontRect, state: int, picture: image }
+// One small filled folder on a block of folders: its place in the block and what its folder holds (`kind`, as a block's).
+export struct FrontCell { at: FrontRect, kind: int }
+// One block of a card: a subfolder of the card's folder. `kind`: 0 not counted yet (or a folder only in the cloud),
+// 1 RAW, 2 finished stills, 3 both, 4 only folders, 5 nothing viewable. `plus` > 0: the block stands for that many
+// folders not shown ("+n folders"). `glyph`: the outline folder of a block with photos (or nothing viewable). A block of
+// folders: its small folders (`cells`), the "+n" on them (`more` > 0, in `more-at`, at `more-size`) and the chevron.
+// `cloud`: the cloud outline in the folder's outline, on a block whose folder's photos are all only in the cloud (none:
+// no size).
+export struct FrontBlock {
+    name: string, path: string, at: FrontRect, kind: int, plus: int,
+    glyph: FrontRect, cloud: FrontRect,
+    cells: [FrontCell], more: int, more-at: FrontRect, more-size: length, chev: FrontRect,
+}
+// One card: the folder's facts (`line`, the common core above), its place on the page (`at`), its `look` (0 its name
+// only, 1 its own photos, 2 only folders, 3 photos and folders, 4 "No photos", 5 a pinned folder that is away), the count
+// line as worded, its cover slots and its blocks. `bar-y` and `button-y`: the tops of the marks bar and of the pair "Show
+// all in photo view" | "Show all in library" (-1: none).
+export struct FrontCard {
+    line: FolderLine, at: FrontRect, look: int, count: string,
+    covers: [FrontCover], blocks: [FrontBlock], bar-y: length, button-y: length,
+}
+// One pinned folder on the start screen (`pinned_folders/screen.rs` writes them, in pin order): its facts as the
+// feeder gave them, and `card`, the front page's card at two thirds as drawn (its size in `at`; where it stands is the
+// start screen's `places`, so a new layout moves no card's row).
+export struct PinnedFolderCard {
+    name: string, path: string, own: int, cloud: bool,
+    availability-known: bool, available: bool, counted: bool,
+    photos: int, folders: int, kind: int,  // FolderLine kinds plus 4 only folders, 5 nothing viewable
+    marks-known: bool, marks: [FolderMark], picks: int, rejects: int,
+    covers: [FolderCardCover], blocks: [FolderCardBlock],
+    card: FrontCard,
+}
+
+// THE DIALOG STACK (the clean-up's step 1.4 (e), 23 November 2026): the window's modal layers, innermost first, the
+// order a person's Escape peels them (the reverse of their mount order in `main_window.slint`). The window's
+// `layer-open` holds each one's open condition in this order, and `dialog_stack.rs`' table each one's facts (the app
+// is not compiled when its rows leave this order). Ten are dialogs (`dim-<K>`); three are layers for Escape only: the
+// Language list in Settings (`language`), the watermark's large preview (`wm-large`), and the export sheet's preset
+// editor (`exp-editor`, open inside the sheet, so `exp` is open with it).
+export enum ModalLayerKey { about, language, ddel, pdel, font, upd, asc, wel, wm-large, exp-editor, exp, rot, cf }
+// What the open layers say, computed once from that table (`dialog_stack::facts`) and read by the window as `layers`.
+// `top-plus-one`: the place of the innermost open layer plus one (0: none open; a callback with no handler returns 0), and
+// `top` its key (read only while `top-plus-one` > 0): the layer Escape answers. `enter-stays`: an open layer answers Enter
+// (`enter-top`: the innermost of those, the one Enter answers). `dims`: how many open layers dim the title bar. `real`,
+// `blocking`, `swallows-keys`, `modal-not-dialog`: one of the open layers is in that column of the table.
+export struct LayerFacts {
+    top-plus-one: int,
+    top: ModalLayerKey,
+    enter-stays: bool,
+    enter-top: ModalLayerKey,
+    dims: int,
+    real: bool,
+    blocking: bool,
+    swallows-keys: bool,
+    modal-not-dialog: bool,
+}

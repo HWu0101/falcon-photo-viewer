@@ -1,0 +1,230 @@
+// THE MENU SHELL (the clean-up, step 1.4 a, 23 November 2026): ONE component for what every in-app menu wrapped round
+// its rows by hand: the overlay under the title bar with its click-away, the menu's glass picture, the panel, the
+// scroll body and its two soft edges. The owner's rules 1, 2 and 6: one component a kind, a variation is a declared
+// option, no second block. A host keeps its open flag and its rows, which are the instance's children:
+//
+//     if root.sort-open : sortmenu := MenuPanel {
+//         y: root.content-top; height: parent.height - self.y; width: 100%;   // the overlay: the window under the bar
+//         anchor-x: ...; anchor-y: ...; menu-width: ...; placement: ...;      // where the panel stands
+//         glass-id: GlassIds.sort-menu;                                         // its host's id in the glass registry
+//         blur: root.menu-blur-src;
+//         dismissed => { root.sort-open = false; }
+//         placed(geo, local) => { root.context-menu-x = local.x; ... }          // the legacy blur's crop, where it owns it
+//         MenuItem { ... } ...
+//     }
+//
+// NOT here, on purpose (they belong to the one dialog and menu stack, a later step): the open flags and anchors,
+// `menu-open`, `close-bar-menus()`, the hosts' `changed <open>` handlers that reset `menu-blur-ready`, and Escape (the
+// window's key handler and Rust's ladder). Each row closes its menu as it always did.
+//
+// TWO DECLARED OPTIONS FOR A MENU WHOSE LIST CAN BE LONG (29 November 2026; the owner, asked what a list of 82 folders
+// does to the title bar's folder menu: "q1 d" = the menu opens with the open folder's row in view AND its action rows
+// stay fixed at the bottom while the folders scroll above them):
+// - `footer`: rows that stay at the panel's bottom, under the scroll body and inside the same glass, each the built
+//   `MenuItem`, with one separator above them that stays with them. A component has one place for its children, so the
+//   footer's rows are given as data (`MenuFoot`) and a click is `footer-clicked(index)`. The panel's height counts
+//   the footer, so its height cap, its soft edges (at the scroll body's two edges) and the keep-inside-the-window rule
+//   hold as they are. `footer-alone`: the menu has no row above the footer (no scroll body's room, no separator).
+//   With no footer nothing of this is drawn and the panel is what it was. `footer` is the list the rows are made
+//   from: a list given again (a binding that reads something that changed) makes every row anew (Slint's repeater
+//   drops its rows for a new list), so a host whose rows' words or states change gives a fixed `footer` and the rows
+//   as they are now in `footer-now` (same order; each row reads its own entry, so a change makes nothing anew).
+//   While the panel is hidden (`shown` false) its footer's rows keep no wash (`MenuItem`'s `kept`, `live`).
+// - `show-y`, `show-height`: a row of the body (its top and height in the body) that is in view the moment the menu
+//   opens, and still when that row's place changes before the person scrolls: centred in the list where the list is
+//   long enough, else as far as the list scrolls; with no animation.
+//
+// ONE DECLARED OPTION FOR A ROW THAT IS DRAGGED (30 November 2026; the Sort menu's folder overview, whose line is
+// dragged like a small scroll bar): `still`. While it is true the scroll body takes no press: a press reaches the row
+// in the same instant (not 100 ms later) and no drag is taken from it for a scroll, however far the hand drifts up or
+// down, also in a menu cut at the window's bottom. The wheel scrolls the body as ever. The row turns it on while the
+// pointer is on its dragged part or holds it (`FolderOverview.grip`), so every other row and place of the body
+// scrolls by a drag as before.
+
+import { Theme } from "theme.slint";
+import { GlassPanel, GlassSpot, GlassPicture, PanelBottomFade, PanelTopFade } from "panels.slint";
+import { GlassRect } from "structs.slint";
+import { MenuItem, MenuSep } from "menu.slint";
+
+// Where the panel stands against its anchor (its y) and how tall it may grow, in the overlay. x is the same for every
+// placement: at the anchor, kept 8 px inside both edges of the window.
+export enum MenuPlacement {
+    // At the pointer or under a trigger, kept 8 px above the overlay's bottom, its height capped 16 px short of the
+    // overlay's; a menu taller than that scrolls (the photo menu, the Review tile's menu, Settings' Language list).
+    context,
+    // Hanging from the title bar: it keeps its anchor and may reach the overlay's bottom; only a menu taller than the
+    // room left scrolls (the Sort menu).
+    dropdown,
+}
+
+// What the panel's frost samples while the panel shows no glass (`GlassPanel`'s `backdrop`, `sw`, `sh`, `ox`, `oy`):
+// the blurred picture, its size, and where the content's origin lies in the overlay. The window writes the two kinds
+// once (`menu-blur-src`, `full-blur-src`) and each menu passes one.
+export struct MenuBlur { backdrop: image, w: length, h: length, x: length, y: length }
+
+// One row of a menu's fixed footer: `MenuItem`'s icon (0 = none; the icon's column is kept), words, `enabled`, its
+// view chip at the right, and `icon-on` (`MenuItem`'s: the icon blue and filled, as the pin row's while its folder
+// is pinned), and `shortcut` (`MenuItem`'s key chip at the right: the folder menu's "Go to folder…"; "" none).
+export struct MenuFoot { icon: int, text: string, enabled: bool, photo-chip: bool, library-chip: bool, icon-on: bool, shortcut: string }
+
+export component MenuPanel inherits Rectangle {
+    // The anchor: x in the window, y from the overlay's top (a host that holds a window y passes `Y - root.content-top`).
+    in property <length> anchor-x;
+    in property <length> anchor-y;
+    in property <length> menu-width;
+    in property <MenuPlacement> placement: MenuPlacement.context;
+    // The menu's host in the glass registry (`GlassIds`, structs.slint): the shell's spot reports the panel under it and its
+    // picture shows the slot planned for it. The glass is drawn only while the new glass is chosen and that slot fits the
+    // panel's rectangle of this frame.
+    in property <int> glass-id: -1;
+    in property <MenuBlur> blur;
+    // The panel's idle frost in a frame without its glass (`GlassPanel.hover-glass`).
+    in property <bool> hover-glass: true;
+    // The body's left and right padding (the rows run edge to edge at 0).
+    in property <length> side-pad: 0px;
+    // A dragged row has the pointer or holds it: the scroll body takes no press. See the head of this file.
+    in property <bool> still: false;
+    // The fixed footer's rows (none: no footer), whether they are the whole menu, and the row of the body to have in
+    // view when the menu opens (`show-y` below 0: none). See the head of this file.
+    in property <[MenuFoot]> footer;
+    in property <[MenuFoot]> footer-now;
+    in property <bool> footer-alone: false;
+    in property <length> show-y: -1px;
+    in property <length> show-height: 0px;
+    callback footer-clicked(int);
+    // Whether the menu is shown, for a host that keeps it made while it is closed (`visible` false, the host's own
+    // flag here too; the title bar's folder menu): the panel announces its rectangle again each time it shows (`placed`).
+    in property <bool> shown: true;
+    // The person moved the list (the wheel, a drag: the Flickable's `flicked`), which ends the binding that keeps
+    // `show-y` in view for as long as this menu is made: a host that keeps the menu made while it is closed makes it
+    // anew at its next opening, so that opening stands on `show-y` again.
+    callback scrolled();
+
+    // The panel's rectangle in the window, and the body's own sizes (a host whose width follows its rows reads
+    // `natural-width`). `rule-ink` and `glass` are the panel's, for the rows (`MenuSep { tint: <id>.rule-ink; }`).
+    out property <GlassRect> geo: { x: panel.x + root.x, y: panel.y + root.y, w: panel.width, h: panel.height };
+    // How far the body is scrolled (0 at its top): a host that makes only the rows near the view reads it.
+    out property <length> body-scroll: -flick.viewport-y;
+    // The height the body is drawn in (above the footer): with `body-scroll`, the rows a person sees.
+    out property <length> body-height: flick.height;
+    out property <length> natural-width: max(body.preferred-width, foot.preferred-width);
+    out property <length> natural-height: root.full-height;
+    out property <brush> rule-ink: panel.rule-ink;
+    out property <bool> glass: panel.glass;
+
+    // A press of any button beside the panel (the host sets its open flag false).
+    callback dismissed();
+    // The panel's rectangle, in the window (`geo`) and in the overlay (`local`, the panel's own x, y, width and height),
+    // at the panel's first instant, whenever either changes and whenever it shows again (`shown`), so the legacy blur's
+    // crop sees the rectangle the menu is drawn at from the frame it opens in. (The glass needs no call: the shell's own
+    // spot reports the panel.)
+    callback placed(geo: GlassRect, local: GlassRect);
+
+    property <GlassRect> local: { x: panel.x, y: panel.y, w: panel.width, h: panel.height };
+    // Where the list stands for `show-y` (the Flickable's `viewport-y`, below).
+    property <length> place-y: root.show-y < 0px ? 0px
+        : -max(0px, min(root.show-y + root.show-height / 2 - flick.height / 2, flick.viewport-height - flick.height));
+    changed geo => { root.placed(root.geo, root.local); }
+    changed local => { root.placed(root.geo, root.local); }
+    // Shown again: its rectangle announced, and the list where a menu made now would stand. The binding below keeps it
+    // there unless the person moved the list (`scrolled`, after which the host makes the menu anew); a trackpad's first
+    // touch ends the binding without moving the list or saying `flicked` (Slint's Flickable), so a place that no
+    // longer matches is written here, before the menu's first frame.
+    changed shown => {
+        if (root.shown) {
+            if (flick.viewport-y != root.place-y) { flick.viewport-y = root.place-y; }
+            root.placed(root.geo, root.local);
+        }
+    }
+    // The two lengths each placement is built from, written once so neither of y and height reads the other.
+    // The footer's height (0 without one), and the whole menu's: the body's and the footer's.
+    property <length> foot-height: root.footer.length > 0 ? foot.preferred-height : 0px;
+    property <length> full-height: (root.footer-alone ? 0px : body.preferred-height) + root.foot-height;
+    property <length> context-height: min(root.full-height, root.height - 16px);
+    property <length> dropdown-y: max(0px, root.anchor-y);
+
+    away := TouchArea {
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) { root.dismissed(); }
+        }
+    }
+    // The menu's glass through the real backdrop, mounted just UNDER the panel and outside its rounded clip (a cached
+    // layer would freeze it), in this overlay, which has no clip and no opacity. Only with the new glass; with legacy
+    // blur the overlay holds the panel alone. The image carries only its own opacity (no `visible:`, no children: an
+    // opacity over more than one item is a layer, and the glass in it would go stale).
+    if Theme.new-glass : picture := GlassPicture {
+        id: root.glass-id; ox: root.x; oy: root.y;
+        opacity: panel.glass ? 1 : 0;
+    }
+    panel := GlassPanel {
+        glass: Theme.new-glass && spot.fits;
+        init => { root.placed(root.geo, root.local); }
+        // The panel's report to the glass registry (a plain child filling it: `GlassSpot`).
+        spot := GlassSpot { id: root.glass-id; width: 100%; height: 100%; }
+        hover-glass: root.hover-glass;
+        width: root.menu-width;
+        x: max(8px, min(root.anchor-x, root.width - self.width - 8px));
+        // A floor at the overlay's top for `context` and `dropdown`, and a height cap with the scroll body and its
+        // soft edges below as the absorber: while the whole menu fits, its height is the body's and nothing scrolls.
+        y: root.placement == MenuPlacement.context ? max(0px, min(root.anchor-y, root.height - root.context-height - 8px))
+            : root.dropdown-y;
+        height: root.placement == MenuPlacement.context ? root.context-height
+            : min(root.full-height, root.height - root.dropdown-y);
+        backdrop: root.blur.backdrop;
+        sw: root.blur.w; sh: root.blur.h; ox: root.blur.x; oy: root.blur.y;
+        // A press inside the panel never reaches the click-away, and the menu has the wheel first: its list (`flick`,
+        // above) takes the steps it can, and this takes the rest (the list fits, or stands at an end), so a step over
+        // the menu never moves what lies under it (the Library, the Review panel pinned over it; Codex review 140,
+        // finding 7).
+        TouchArea { scroll-event(e) => { return EventResult.accept; } }
+        flick := Flickable {
+            // Inert at every window tall enough for the menu (the viewport is the body's own height), and the way to
+            // the rows below the window's edge at every window that is not.
+            interactive: !root.still;
+            flicked => { root.scrolled(); }
+            // Above the fixed footer (the panel's whole height without one).
+            x: 0px; y: 0px; width: parent.width; height: parent.height - root.foot-height;
+            viewport-height: body.preferred-height;
+            // The row to show, in view from the menu's first frame: its middle at the view's middle, held at the list's
+            // two ends. A BINDING, not a write at `init` (the rows of a `for` are not there yet at `init`, so the list
+            // has no height to scroll): it follows the rows as they arrive and holds until the person scrolls, which
+            // writes the place and ends the binding for as long as this menu is made (`scrolled`).
+            viewport-y: root.place-y;
+            body := VerticalLayout {
+                padding-top: Theme.menu-gap; padding-bottom: Theme.menu-gap;
+                padding-left: root.side-pad; padding-right: root.side-pad;
+                spacing: Theme.menu-gap;
+                @children
+            }
+        }
+        fade := PanelBottomFade {
+            x: flick.x; width: flick.width;
+            y: flick.y + flick.height - self.height;
+            more: flick.viewport-height + flick.viewport-y > flick.height + 1px;
+        }
+        // B4 (19 November 2026; the owner: "use a soft falloff for the top too"): the list's TOP edge, the bottom edge
+        // mirrored (`PanelTopFade`), only while the panel shows its glass (legacy blur keeps its one bottom edge).
+        if panel.glass : topfade := PanelTopFade {
+            x: flick.x; width: flick.width;
+            y: flick.y;
+            more: flick.viewport-y < -1px;
+        }
+        // THE FIXED FOOTER, under the scroll body: the separator (the body's last row left its own gap above it), then
+        // the rows at the menu rows' own spacing and the body's own bottom padding. Empty without a footer.
+        foot := VerticalLayout {
+            x: 0px; y: parent.height - root.foot-height; width: parent.width; height: root.foot-height;
+            padding-top: root.footer-alone ? Theme.menu-gap : 0px;
+            padding-bottom: root.footer.length > 0 ? Theme.menu-gap : 0px;
+            spacing: Theme.menu-gap;
+            if root.footer.length > 0 && !root.footer-alone : MenuSep { extra-inset: 3px; tint: panel.rule-ink; }
+            for f[i] in root.footer : MenuItem {
+                property <MenuFoot> now: i < root.footer-now.length ? root.footer-now[i] : f;
+                edge-to-edge: true; icon-slot: true; kept: true; live: root.shown;
+                icon: self.now.icon; text: self.now.text; enabled: self.now.enabled;
+                photo-chip: self.now.photo-chip; library-chip: self.now.library-chip;
+                icon-on: self.now.icon-on; shortcut: self.now.shortcut;
+                clicked => { root.footer-clicked(i); }
+            }
+        }
+    }
+}

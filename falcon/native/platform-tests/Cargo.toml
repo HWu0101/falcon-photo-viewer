@@ -1,7 +1,7 @@
 [package]
 name = "falcon-platform-tests"
 version = "0.0.0"
-description = "Falcon's checks that need a process of their own: the Mac title-bar move test and the Windows Shell icon tests"
+description = "Falcon's checks that need a process of their own: the Mac title-bar move test, the Windows Shell icon tests and the glass trial's renderer test"
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -24,6 +24,54 @@ required-features = ["mac-native-tests"]
 name = "windows_shell_icons"
 path = "windows_shell_icons.rs"
 
+# The glass trial (stage 5a): Falcon's patched FemtoVG renderer, headless on a real GPU. Its own
+# process, because it installs its own Slint platform.
+[[test]]
+name = "backdrop"
+path = "backdrop.rs"
+
+# ZOOMFIX (27 November 2026): the textures layers let go, kept by exact size (the vendored renderer's `layer_pool.rs`),
+# headless on a real GPU beside upstream's way. Its own process for the same reason as `backdrop`.
+[[test]]
+name = "layer_pool"
+path = "layer_pool.rs"
+
+# The lag round (1 December 2026): one texture per run-time picture, shared and kept (the vendored renderer's
+# `picture_cache.rs`), headless on a real GPU beside upstream's way. Its own process for the same reason as `backdrop`.
+[[test]]
+name = "shared_pictures"
+path = "shared_pictures.rs"
+
+# The lag round (1 December 2026): a shadow whose colour changes is coloured again from its kept blurred shape (the
+# vendored renderer's `shadow_masks.rs`), headless on a real GPU beside upstream's way. Its own process likewise.
+[[test]]
+name = "shadow_masks"
+path = "shadow_masks.rs"
+
+# The new look's icons (step A2, 15 November 2026): every line icon drawn offscreen by the patched renderer at 100,
+# 150 and 200 % and measured in its pixels (centring, crispness, the filmstrip icon's equal squares). Its own
+# process for the same reason as `backdrop`; a plain `main`, so its report prints in order.
+[[test]]
+name = "icons"
+path = "icons.rs"
+harness = false
+
+# A3b (15 November 2026): the REAL main window drawn offscreen by the patched renderer in the states the stage's
+# change touches, so a change that must not change the look is proven byte for byte (FALCON_LOOK_OUT /
+# FALCON_LOOK_REF). Its own process for the same reason as `backdrop`; a plain `main`.
+# A2b (15 November 2026): the comparison sheet the owner needs to choose between the filmstrip and grid icons as built
+# and the drawings C and B as drawn (RULINGS-A2.md part 3). Test-only: it draws only with FALCON_ICON_VARIANTS_OUT set,
+# and nothing in the app changes. Its own process for the same reason as `backdrop`; a plain `main`.
+[[test]]
+name = "icon_variants"
+path = "icon_variants.rs"
+harness = false
+
+[[test]]
+name = "stage_look"
+path = "stage_look.rs"
+harness = false
+
 [features]
 # Test-only entry point: ordinary Windows checks must not build a Mac launcher.
 mac-native-tests = []
@@ -36,7 +84,29 @@ objc2 = "0.5"
 objc2-foundation = { version = "0.2", features = ["NSGeometry", "NSRange"] }
 objc2-app-kit = { version = "0.2", features = ["NSResponder", "NSView", "NSWindow"] }
 
+# The glass trial's renderer test: the same Slint, renderer and wgpu the app resolves (the renderer is
+# the vendored, patched copy through the workspace's [patch.crates-io]).
+[dev-dependencies]
+slint = { version = "1.17", default-features = false, features = ["compat-1-2", "renderer-femtovg-wgpu", "unstable-wgpu-29"] }
+i-slint-renderer-femtovg = { version = "=1.17.0", default-features = false, features = ["unstable-wgpu-29"] }
+pollster = "0.4"
+# The main window itself, for `stage_look` (the interface crate the app links; no second copy is compiled).
+falcon-ui = { path = "../ui" }
+# A3c: the soft edge's pass, for `stage_look`'s edge proof (it compiles the app's own `src/soft_edge_wire.rs`).
+falcon-gpu = { path = "../../crates/falcon-gpu" }
+# The fix of the lone rows' blocks (16 November 2026): the walk of the blocks finds each block by its element (the same
+# introspection the app's rig rows use), independent of the rectangle the block pushed.
+i-slint-backend-testing = "=1.17.0"
+# The title bar's row of folders (24 November 2026): the app's `src/title_row.rs` is compiled into `stage_look`, so the
+# lane that draws photo steps publishes and decides the row with the app's own code; these are its two crates (the
+# versions the app resolves).
+unicode-segmentation = "1"
+unicode-width = "0.2"
+
 [target.'cfg(windows)'.dev-dependencies]
+# Exercise a real wgpu-core OOM/invalid buffer without exhausting device memory.
+# ZOOMFIX (27 November 2026): `dx12` too, for the texture reaper's counters (`layer_pool`).
+wgpu-hal = { version = "=29.0.3", default-features = false, features = ["vulkan", "dx12", "falcon-test-buffer-refusal"] }
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 winreg = "0.55"
 libloading = "0.8"
@@ -45,3 +115,6 @@ libloading = "0.8"
 # (`../build_shell_icons.rs`), plus its test-only variant with a different identity.
 [target.'cfg(windows)'.build-dependencies]
 cc = "1"
+
+[lints]
+workspace = true

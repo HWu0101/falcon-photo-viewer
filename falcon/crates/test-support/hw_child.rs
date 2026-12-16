@@ -17,8 +17,8 @@
 //! Known limits, accepted in round 2b: there is no job object, so a child outlives a parent killed
 //! from outside; and a child stuck in a kernel-mode driver call cannot be reaped (`ended: false`; the
 //! row still fails, and says so).
-#![allow(dead_code)]
 
+#![allow(dead_code, reason = "shared by about 24 test targets, each using a part; every item has at least one user (checked 24 November 2026)")]
 use std::time::{Duration, Instant};
 
 /// Every wrapped row normally finishes in seconds, child start included; the slowest file,

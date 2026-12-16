@@ -5,9 +5,10 @@
 //! `GetAdapterLuid`, Vulkan's `PhysicalDeviceIDProperties`), never from a name or a second adapter
 //! request. DXGI then reports Falcon's process use and Windows' allowance for it; the
 //! `GPU Adapter Memory` performance counter reports the whole card (every process), which is the
-//! number that moves when another application fills the card. A reading that fails is unavailable,
-//! never zero. Round 1 only logs these and uses Falcon's own use for the Performance tier's target;
-//! it never shrinks a cache in the foreground.
+//! number that moves when another application fills the card. A failed local query leaves the last good Windows sample and its time intact.
+//! An unavailable whole-card or non-local reading stays absent. The background policy uses Falcon's
+//! own use for its card-share target. While Falcon is in front, fresh budget readings give the
+//! visible view priority over parked graphics allocations.
 //!
 //! Round 2c (the Mac background rule, plan `2026-10-26_mode_control_2b/PLAN.md`): on the Mac the
 //! same sampler reads Falcon's footprint (what macOS charges the process, unified memory included),
@@ -19,12 +20,13 @@ use crate::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Sample {
     pub(crate) at: Instant,
-    /// Falcon's process on the card (DXGI LOCAL `CurrentUsage`) and Windows' allowance for it. On
+    /// Falcon's local graphics memory (dedicated on a separate card, shared RAM on integrated graphics)
+    /// and Windows' allowance for it (DXGI LOCAL `CurrentUsage` and `Budget`). On
     /// the Mac: Falcon's footprint, and no allowance (0).
     pub(crate) own_local: u64,
     pub(crate) own_budget: u64,
-    /// Falcon's use of system memory through the card (NON_LOCAL): diagnostic, never added to the above.
-    pub(crate) own_nonlocal: u64,
+    /// DXGI NON_LOCAL usage and allowance when the query succeeded. Diagnostic only.
+    pub(crate) own_nonlocal: Option<NonLocal>,
     /// The whole card's dedicated use across every process; `None` when the counter is unavailable.
     pub(crate) card_used: Option<u64>,
     /// The card's dedicated memory. On the Mac: Apple's recommended graphics budget, 0 when Metal
@@ -34,18 +36,27 @@ pub(crate) struct Sample {
     pub(crate) mac: Option<MacMemory>,
 }
 
+/// A successful DXGI non-local query may report zero for both figures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NonLocal {
+    pub(crate) used: u64,
+    pub(crate) budget: u64,
+}
+
 /// macOS's memory pressure, as `kern.memorystatus_vm_pressure_level` reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PressureLevel {
     Normal,
+    #[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "read only on macOS; the tests build it on every host"))]
     Warning,
+    #[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "read only on macOS; the tests build it on every host"))]
     Critical,
 }
 
 impl PressureLevel {
     /// The sysctl's values (the kernel's `NOTE_MEMORYSTATUS_PRESSURE_*` bits: 1, 2, 4); any other
     /// value is unreadable, never "normal".
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the Mac sampler and the tests read it
+    #[cfg(any(target_os = "macos", test))] // the Mac sampler and the tests read it
     pub(crate) fn from_level(level: i32) -> Option<PressureLevel> {
         match level {
             1 => Some(PressureLevel::Normal),
@@ -84,7 +95,7 @@ impl MacMemory {
 }
 
 /// The pages swapped out between two readings of the counter; `None` unless both were read.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the Mac sampler and the tests read it
+#[cfg(any(target_os = "macos", test))] // the Mac sampler and the tests read it
 pub(crate) fn swapouts_since(before: Option<u64>, now: Option<u64>) -> Option<u64> {
     Some(now?.saturating_sub(before?))
 }
@@ -107,7 +118,7 @@ pub(crate) fn describe_mac_readings(footprint: Option<u64>, budget: u64, m: &Mac
     )
 }
 
-/// A reading older than this is ignored (the sampler runs once a second).
+/// Only diagnostics may use a reading older than this (the sampler runs once a second).
 const STALE_AFTER: Duration = Duration::from_secs(3);
 
 /// Shared between the sampler thread, the rendering notifier that starts it and the tick.
@@ -121,6 +132,17 @@ impl GpuMemory {
     pub(crate) fn latest(&self, now: Instant) -> Option<Sample> {
         let s = (*self.latest.lock().unwrap_or_else(|e| e.into_inner()))?;
         (now.saturating_duration_since(s.at) <= STALE_AFTER).then_some(s)
+    }
+
+    /// The last reading whatever its age (18 November 2026, the laptop log: the app log writes it with its age), or
+    /// None before the first or while the sampler is writing one: never waited for, so it may be read inside a wgpu
+    /// callback (the out-of-memory line).
+    pub(crate) fn last_any(&self) -> Option<Sample> {
+        match self.latest.try_lock() {
+            Ok(s) => *s,
+            Err(std::sync::TryLockError::Poisoned(e)) => *e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     /// Start the sampler for the device Slint renders with: Windows', or since round 2c the Mac's
@@ -159,21 +181,21 @@ impl GpuMemory {
 
 /// The performance-counter instance prefix for an adapter LUID, as Windows names it
 /// (`luid_0x00000000_0x000169d6`), so the reading is the rendering adapter's and no other's.
-#[cfg_attr(not(windows), allow(dead_code))] // the Windows sampler and the tests read it
+#[cfg(any(windows, test))] // the Windows sampler and the tests read it
 pub(crate) fn counter_instance_prefix(high: i32, low: u32) -> String {
     format!("luid_0x{:08x}_0x{:08x}", high as u32, low)
 }
 
 /// Vulkan reports a LUID as the Windows structure's eight bytes: `LowPart`, then `HighPart`,
 /// both little-endian.
-#[cfg_attr(not(windows), allow(dead_code))] // the Windows sampler and the tests read it
+#[cfg(any(windows, test))] // the Windows sampler and the tests read it
 pub(crate) fn luid_from_bytes(b: [u8; 8]) -> (i32, u32) {
     (i32::from_le_bytes([b[4], b[5], b[6], b[7]]), u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 /// The whole-card reading: the sum over every instance of the rendering adapter (one per physical
 /// part), and `None` when no instance carries its LUID.
-#[cfg_attr(not(windows), allow(dead_code))] // the Windows sampler and the tests read it
+#[cfg(any(windows, test))] // the Windows sampler and the tests read it
 pub(crate) fn card_use_for(prefix: &str, instances: &[(String, i64)]) -> Option<u64> {
     let mut total = None;
     for (name, value) in instances {
@@ -183,6 +205,9 @@ pub(crate) fn card_use_for(prefix: &str, instances: &[(String, i64)]) -> Option<
     }
     total
 }
+
+#[cfg(windows)]
+pub(crate) use windows_impl::{device_adapter, local_room};
 
 #[cfg(windows)]
 mod windows_impl {
@@ -284,7 +309,18 @@ mod windows_impl {
         unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut info) }.ok().map(|()| info)
     }
 
-    /// The sampler: once a second, for the life of the process.
+    /// The DXGI adapter behind `device`: for the sampler below, and where a HEIC lane is identified (`hwheic_room.rs`).
+    pub(crate) fn device_adapter(device: &wgpu::Device) -> Option<IDXGIAdapter3> {
+        let (high, low) = device_luid(device)?;
+        let luid = LUID { LowPart: low, HighPart: high };
+        unsafe { CreateDXGIFactory1::<IDXGIFactory4>().ok()?.EnumAdapterByLuid(luid).ok() }
+    }
+
+    pub(crate) fn local_room(adapter: &IDXGIAdapter3) -> Option<u64> {
+        let info = own_use(adapter, true)?;
+        Some(info.Budget.saturating_sub(info.CurrentUsage))
+    }
+
     pub(super) fn run(latest: Arc<Mutex<Option<Sample>>>, high: i32, low: u32) {
         let luid = LUID { LowPart: low, HighPart: high };
         // SAFETY: DXGI factory and adapter lookups; both are owned by this thread.
@@ -304,18 +340,52 @@ mod windows_impl {
             if counter.is_some() { "available" } else { "unavailable" }
         ));
         loop {
-            let sample = own_use(&adapter, true).map(|l| Sample {
-                at: Instant::now(),
-                own_local: l.CurrentUsage,
-                own_budget: l.Budget,
-                own_nonlocal: own_use(&adapter, false).map_or(0, |n| n.CurrentUsage),
-                card_used: counter.as_ref().and_then(CardCounter::read),
-                card_total,
-                mac: None,
-            });
-            *latest.lock().unwrap_or_else(|e| e.into_inner()) = sample;
+            record_reading(&latest, card_total, |local| own_use(&adapter, local), || counter.as_ref().and_then(CardCounter::read));
             std::thread::sleep(Duration::from_secs(1));
         }
+    }
+
+    fn record_reading(
+        latest: &Mutex<Option<Sample>>,
+        card_total: u64,
+        query: impl Fn(bool) -> Option<DXGI_QUERY_VIDEO_MEMORY_INFO>,
+        card_used: impl FnOnce() -> Option<u64>,
+    ) {
+        let Some(local) = query(true) else {
+            return;
+        };
+        let nonlocal = query(false);
+        let sample = Sample {
+            at: Instant::now(),
+            own_local: local.CurrentUsage,
+            own_budget: local.Budget,
+            own_nonlocal: nonlocal.map(|n| NonLocal { used: n.CurrentUsage, budget: n.Budget }),
+            card_used: card_used(),
+            card_total,
+            mac: None,
+        };
+        *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(sample);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn failed_local_query_preserves_the_last_sample_and_its_age_for_diagnostics() {
+            let memory = GpuMemory::default();
+            let local = DXGI_QUERY_VIDEO_MEMORY_INFO { CurrentUsage: 13, Budget: 29, ..Default::default() };
+            let read = |info| record_reading(&memory.latest, 31, |_| info, || Some(17));
+            read(None);
+            assert_eq!(memory.last_any(), None);
+            read(Some(local));
+            let first = memory.last_any().unwrap();
+            read(None);
+            assert_eq!(memory.last_any(), Some(first), "a failure keeps the reading and original timestamp");
+            assert_eq!(memory.latest(first.at + STALE_AFTER), Some(first));
+            assert_eq!(memory.latest(first.at + STALE_AFTER + Duration::from_millis(1)), None);
+        }
+
     }
 }
 
@@ -419,7 +489,7 @@ mod mac_impl {
                 at: Instant::now(),
                 own_local: own,
                 own_budget: 0,
-                own_nonlocal: 0,
+                own_nonlocal: None,
                 card_used: None,
                 card_total: budget.unwrap_or(0),
                 mac: Some(mac),
@@ -461,7 +531,7 @@ mod tests {
     fn an_old_reading_is_not_served() {
         let m = GpuMemory::default();
         let t0 = Instant::now();
-        *m.latest.lock().unwrap() = Some(Sample { at: t0, own_local: 1, own_budget: 2, own_nonlocal: 0,
+        *m.latest.lock().unwrap() = Some(Sample { at: t0, own_local: 1, own_budget: 2, own_nonlocal: None,
             card_used: None, card_total: 3, mac: None });
         assert!(m.latest(t0 + Duration::from_secs(2)).is_some());
         assert!(m.latest(t0 + Duration::from_secs(4)).is_none());
@@ -482,7 +552,7 @@ mod tests {
         assert_eq!(swapouts_since(Some(9), Some(9)), Some(0), "nothing swapped this second");
         assert_eq!(swapouts_since(None, Some(9)), None, "the first reading has nothing to compare with");
         assert_eq!(swapouts_since(Some(5), None), None);
-        let s = Sample { at: Instant::now(), own_local: 2_500_000_000, own_budget: 0, own_nonlocal: 0, card_used: None,
+        let s = Sample { at: Instant::now(), own_local: 2_500_000_000, own_budget: 0, own_nonlocal: None, card_used: None,
             card_total: 21_000_000_000,
             mac: Some(MacMemory { pressure: Some(PressureLevel::Warning), swap_used: Some(1_000_000_000), swapouts: Some(12) }) };
         assert_eq!(

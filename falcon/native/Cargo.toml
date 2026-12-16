@@ -1,6 +1,6 @@
 [package]
 name = "falcon-native"
-version = "1.1.2"
+version = "2.0.0"
 description = "Falcon — native (Slint + wgpu) photo culler"
 edition.workspace = true
 license.workspace = true
@@ -37,6 +37,12 @@ slint = { version = "1.17", default-features = false, features = [
     "unstable-winit-030",
 ] }
 i-slint-backend-winit = { version = "1.17", default-features = false }
+# The Library tile border uses Slint's exact `ease` evaluator and animation clock.
+i-slint-core = { version = "=1.17.0", default-features = false }
+# The glass trial (stage 5a): the backdrop hook of Falcon's patched FemtoVG renderer
+# (`backdrop::set_backdrop_hook`), the same crate Slint renders with (vendored, see the workspace's
+# [patch.crates-io]).
+i-slint-renderer-femtovg = { version = "=1.17.0", default-features = false, features = ["unstable-wgpu-29"] }
 # The interface: the `.slint` files in `ui/`, compiled once in their own crate (`crate::ui`).
 falcon-ui = { path = "ui" }
 falcon-decode = { path = "../crates/falcon-decode" }
@@ -49,6 +55,8 @@ falcon-gpu = { path = "../crates/falcon-gpu" }
 # SDR gamut transforms (source gamut → user-selected output gamut) for colour-managed display.
 falcon-color = { path = "../crates/falcon-color" }
 rayon = "1"
+# Two inline zoom cache entries keep publication allocation-free after sharing succeeds.
+arrayvec = { version = "0.7", default-features = false }
 # Enumerate installed system fonts (family names + file paths) for the Text-watermark font picker.
 # Pure-Rust, no native deps; we only use it to list families + locate each one's file.
 fontdb = "0.23"
@@ -63,6 +71,12 @@ rfd = "0.15"
 trash = "5"
 # The system's preferred languages, in order (already in the build through Slint).
 sys-locale = "0.3"
+# Folder search reads combining-mark categories from the Unicode data already in the build.
+icu_properties = "2.2"
+# The title bar's folder names are cut at a count of characters as a person counts them (grapheme clusters; a
+# full-width one counts as two): both already in the build through Slint.
+unicode-segmentation = "1"
+unicode-width = "0.2"
 
 # Query the GPU's video-memory budget (DXGI) so the texture caches scale to the actual
 # VRAM — bigger cards cache more (smoother), small/busy cards stay safe. Windows-only.
@@ -81,6 +95,9 @@ windows = { version = "0.62", features = [
     # diagnostic behind FALCON_DEBUG_CHROME — proved winit's fullscreen exit transiently
     # restores WS_CAPTION (the "bright corner" root cause).
     "Win32_UI_WindowsAndMessaging",
+    # Lane F (13 November 2026): SetWinEventHook / UnhookWinEvent for the fullscreen backstop's
+    # EVENT_OBJECT_CLOAKED hook (user32.dll, already imported; no new DLL).
+    "Win32_UI_Accessibility",
     # Auto-detect the monitor's assigned ICC for the custom output gamut (#76): the modern per-display
     # association (QueryDisplayConfig → ColorProfileGetDisplayDefault — what Windows Settings' Color
     # profile dropdown writes, per-user aware), with GetDC + GetICMProfileW as the fallback.
@@ -90,6 +107,7 @@ windows = { version = "0.62", features = [
     "Win32_Devices_Display",
     # v0.8.29 boot instrumentation: GetProcessTimes/GetCurrentProcess — the "process-create -> main()"
     # pre-main span (AV scan / loader / hydration) that heads falcon.log for the slow-launch field report.
+    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     # A Shell DLL must match native Explorer, even when Falcon runs under emulation.
     "Win32_System_SystemInformation",
@@ -124,6 +142,21 @@ windows = { version = "0.62", features = [
     # It links kernel32.dll, so an ordinary static import, and the only NEW import this feature may add
     # is kernel32!GetDriveTypeW.
     "Win32_Storage_FileSystem",
+    "Win32_Security",
+    # 16 November 2026 (the Library, stage 2): a drive's kind for the pace of its reads
+    # (`support::volume`): IOCTL_STORAGE_QUERY_PROPERTY's bus type and seek penalty. Win32_System_Ioctl
+    # has the structures (no function); Win32_System_IO has DeviceIoControl, which links kernel32.dll, so
+    # an ordinary static import, and the only NEW import these may add is kernel32!DeviceIoControl, once
+    # something calls it (nothing does yet). No new crate: features of the same windows 0.62.
+    "Win32_System_Ioctl",
+    "Win32_System_IO",
+    # The Windows memory log uses kernel32's K32GetProcessMemoryInfo for Falcon's own memory and
+    # K32GetPerformanceInfo for system-wide commit and available RAM. GetProcessHandleCount comes from Threading.
+    "Win32_System_ProcessStatus",
+    # The folder search compares names in one Unicode form (`folder_search/form.rs`): NormalizeString. It
+    # links kernel32.dll, so an ordinary static import, and the only NEW import this feature may add is
+    # kernel32!NormalizeString. A feature of the same windows 0.62: no new crate.
+    "Win32_Globalization",
 ] }
 # 2026-10-25 (graphics-memory sharing, round 1): Vulkan's PhysicalDeviceIDProperties, to read the
 # rendering device's LUID through wgpu's own Vulkan device. The SAME ash 0.38 wgpu-hal already
@@ -155,7 +188,7 @@ cc = "1"
 serde_json = "1"
 
 # macOS (v0.9.7, Phase 6): the Mac arms of the capability/OS seams. `flock` (LOCK_EX|LOCK_NB) for the
-# single-instance advisory lock (support::claim_primary_instance) — the Mac analogue of the Windows
+# single-instance advisory lock (claim_primary_instance in src/process_life.rs) — the Mac analogue of the Windows
 # named mutex. VRAM sizing reuses falcon_decode::total_ram_bytes() (its own sysctl arm), so no direct
 # sysctl call is needed here. Not pulled on Windows/Linux.
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -183,6 +216,10 @@ falcon-ui = { path = "ui", features = ["mac-probe"] }
 # plus i-slint-core for synthetic pointer dispatch (process_mouse_input) and change-handler
 # flushing. TEST-ONLY: resolver = "2" keeps these out of the shipping build.
 [dev-dependencies]
+falcon-nvjpeg = { path = "../crates/falcon-nvjpeg", features = ["routing-test-probe"] }
+falcon-decode = { path = "../crates/falcon-decode", features = ["thumbnail-test-probe", "cloud-test-probe", "jpeg-allocation-test-probe"] }
+jpeg-decoder = { version = "0.3", features = ["allocation-test-probe"] }
+jpeg-encoder = "0.6"
 i-slint-backend-testing = "=1.17.0"
 i-slint-core = "=1.17.0"
 # The diagnostics bar's own input test (`mac_experiment_ui.rs`) runs on Windows too. Every target of
@@ -190,7 +227,7 @@ i-slint-core = "=1.17.0"
 # crate is still compiled once for the bin and its tests.
 falcon-ui = { path = "ui", features = ["mac-probe"] }
 # v0.8.167: block on wgpu's adapter/device futures in the live-GPU publish rows
-# (`support::publish_tests`). Test-only, and the same version falcon-gpu's own suites use.
+# (`gpu_upload_tests.rs`). Test-only, and the same version falcon-gpu's own suites use.
 pollster = "0.4"
 # v1.0.0-rc PNG EXPORT (queue item 35): the round's end-to-end row mints a TRANSPARENT PNG source
 # and drives `export_web_run` headless over it. TEST-ONLY -- the shipped binary reads and writes PNG
@@ -198,3 +235,6 @@ pollster = "0.4"
 # file it needs without a committed binary fixture. Same version falcon-decode pins, already in the
 # lock, pure Rust.
 png = "0.17"
+
+[lints]
+workspace = true

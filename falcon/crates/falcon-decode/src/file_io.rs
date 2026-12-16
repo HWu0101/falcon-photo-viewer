@@ -7,7 +7,7 @@ use std::{
 };
 
 pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
-    write_with_sync(path, data, sync_file)
+    write_atomic_observed(path, data, |_| ())
 }
 
 pub fn sync_file(file: &File) -> io::Result<()> {
@@ -40,11 +40,15 @@ fn sync_with_fallback(
     }
 }
 
-fn write_with_sync(
-    path: &Path,
-    data: &[u8],
-    sync: impl FnOnce(&File) -> io::Result<()>,
-) -> io::Result<()> {
+/// Inspect the closed temporary file before publication. Its metadata belongs to these
+/// bytes even if another process immediately replaces the destination.
+pub fn write_atomic_observed<T>(path: &Path, data: &[u8], observe: impl FnOnce(&Path) -> T) -> io::Result<T> {
+    write_with_sync(path, data, sync_file, observe)
+}
+
+fn write_with_sync<T>(
+    path: &Path, data: &[u8], sync: impl FnOnce(&File) -> io::Result<()>, observe: impl FnOnce(&Path) -> T,
+) -> io::Result<T> {
     static TEMP_ID: AtomicU64 = AtomicU64::new(0);
     let n = TEMP_ID.fetch_add(1, Ordering::Relaxed);
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -64,7 +68,9 @@ fn write_with_sync(
             .map_err(|e| stage("write temporary file", e))?;
         sync(&file).map_err(|e| stage("sync temporary file", e))?;
         drop(file);
-        fs::rename(&temp, path).map_err(|e| stage("replace target file", e))
+        let observation = observe(&temp);
+        fs::rename(&temp, path).map_err(|e| stage("replace target file", e))?;
+        Ok(observation)
     })();
     // The closure closes the handle on both success and error (including Windows).
     if result.is_err() {
@@ -111,7 +117,7 @@ mod tests {
         assert_eq!(fs::read(&p).unwrap(), b"new");
         let e = write_with_sync(&p, b"lost", |_| {
             Err(io::Error::new(io::ErrorKind::StorageFull, "disk full"))
-        })
+        }, |_| ())
         .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::StorageFull);
         assert!(e.to_string().contains("sync temporary file"));

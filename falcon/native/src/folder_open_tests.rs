@@ -2,92 +2,6 @@
 use super::*;
 
 #[test]
-fn partial_photo_edits_do_not_enable_whole_folder_or_file_operations() {
-    let source = include_str!("main.rs");
-    for callback in ["discard_rotations", "apply_rotations", "copy_picks", "move_rejects",
-        "delete_recycle", "export_web", "open_export", "toggle_xmp_sync", "xmp_backfill_confirm"] {
-        // Assert the production callback gate, so native menus and shortcut calls
-        // cannot bypass a disabled Slint control. This is the owner-approved scope.
-        let marker = format!("app.on_{callback}(move");
-        let body = source.split_once(&marker).unwrap().1.split_once("{ return; }").unwrap().0;
-        assert!(body.contains("a.get_opening_photo()"), "{callback} must wait for the folder");
-        assert!(body.trim_end().ends_with("a.get_opening_photo())"), "{callback}: the opening alone decides");
-    }
-}
-
-/// Queue entry 6 (owner, 2 November 2026: "always allow and remove the setting"; recorded then as
-/// "sorting, selection and file or whole-folder actions still wait"). The callbacks are closures in
-/// `main`, so the row reads their gates from the source, as the row above does:
-/// - The eleven review handlers (a star, a flag, a reject, a clear, a turn, Ctrl+Z, Ctrl+Y, and the
-///   grid's, the Review list's and the menus' by-index forms) carry no wait for the folder.
-/// - Every sort, selection gesture, bulk form over a selection, Compare, "next unrated", copy, delete,
-///   move and their ways back still starts with the folder's wait.
-/// - Ctrl+Z waits for the folder before taking back a delete or a move, and before the nudge.
-///
-/// FALSIFIER (L28): put `a.get_opening_photo()` back at the top of `on_set_rating`; drop it from
-/// `on_sort_pick`, `on_bulk_mark` or `on_recover_delete`; take the arm check out of `on_undo`.
-#[test]
-fn review_actions_never_wait_for_the_folder_and_folder_actions_still_do() {
-    let source = include_str!("main.rs");
-    let body = |callback: &str| {
-        let marker = format!("app.on_{callback}(move");
-        let (_, rest) = source.split_once(&marker).unwrap_or_else(|| panic!("{callback} is wired"));
-        rest.split_once("app.on_").map_or(rest, |(b, _)| b)
-    };
-    for review in ["set_rating", "set_flag", "set_reject", "clear_mark", "rotate_shot", "undo", "redo",
-        "sel_set_rating", "sel_toggle_flag", "sel_toggle_reject", "sel_unmark"] {
-        let first = body(review).split_once("{ return; }").map_or("", |(head, _)| head);
-        assert!(!first.contains("get_opening_photo"), "{review} is a review action: it never waits for the folder");
-    }
-    for waits in ["sort_pick", "sort_dir_pick", "set_filter", "sel_gesture", "select_all_displayed", "clear_selection",
-        "restore_selection", "bulk_mark", "bulk_rate_ask", "bulk_unmark", "bulk_rate_ask_key", "bulk_rate_yes", "bulk_rotate",
-        "bulk_delete_ask", "reveal_selected", "select_new_edited", "toggle_compare", "sel_to_compare", "next_unrated",
-        "copy_files", "copy_selected", "copy_shortcut", "delete_key", "delete_shot", "delete_flag_reject", "recover_delete",
-        "undo_move", "empty_rejected"] {
-        // Its own gate, at the top of its body, before anything is done (Ctrl+C and Del ask the open
-        // menu's row first, which waits too).
-        let gate = body(waits).find(".is_some_and(|a| a.get_opening_photo()) { return; }");
-        assert!(gate.is_some_and(|at| at < 700), "{waits} still waits for the whole folder");
-    }
-    let undo = body("undo");
-    let wait = "if !matches!(arm, Some(support::UndoArm::Stack(_))) && awz_u.upgrade().is_some_and(|a| a.get_opening_photo()) {";
-    let at = |s: &str| undo.find(s).unwrap_or_else(|| panic!("on_undo: {s}"));
-    assert!(at(wait) < at("if support::undo_waits_for_landing(arm, returning) {"), "a delete or move taken back waits first");
-    assert!(at(wait) < at("let nudge = history_u.borrow_mut().nudge_once();"), "and the nudge isn't spent");
-}
-
-/// Queue entry 6 (the owner's row: "browsing keys work while the browse-speed panel or Settings is
-/// open"), the Rust half. Home, End and the grid's arrows step through `on_sel_jump`, which now waits
-/// only for the real dialogs and the welcome guide (`browse-blocked`); the grid's arrows at an
-/// unfinished edge step through `on_grid_boundary_step`, which reads the keys' own gate. The clicks that
-/// reach `on_sel_jump` keep waiting for the two panels: the Resume button asks `inspection-blocked`
-/// itself, the thumbnails ask `neighbour-browse-allowed` (the rig row
-/// `the_browsing_keys_work_with_settings_or_the_speed_panel_open`), and the filmstrip's own click is
-/// unchanged. The callbacks are closures in `main`, so this reads their gates from the source.
-///
-/// FALSIFIER (L28): `on_sel_jump` reads `get_inspection_blocked()` again; the Resume button loses its
-/// own check; `on_grid_boundary_step` reads `get_photo_popup_open()` again.
-#[test]
-fn browsing_keys_step_in_rust_with_the_two_panels_open_and_clicks_still_wait() {
-    let source = include_str!("main.rs");
-    let body = |callback: &str| {
-        let marker = format!("app.on_{callback}(move");
-        let (_, rest) = source.split_once(&marker).unwrap_or_else(|| panic!("{callback} is wired"));
-        rest.split_once("app.on_").map_or(rest, |(b, _)| b)
-    };
-    let jump = body("sel_jump");
-    let at = |s: &str, what: &str| jump.find(what).unwrap_or_else(|| panic!("{s}: {what}"));
-    assert!(at("sel_jump", "if a.get_browse_blocked() {") < at("sel_jump", "photo_open::pending_direction("), "Home, End and the grid's arrows step with either panel open");
-    assert!(!jump.contains("get_inspection_blocked"), "sel_jump no longer waits for the two panels");
-    let resume = body("resume_jump");
-    let check = resume.find("if !a.get_inspection_blocked() {").expect("the Resume button waits for the two panels");
-    assert!(check < resume.find("a.invoke_sel_jump(idx as i32);").unwrap(), "…before it steps");
-    let edge = body("grid_boundary_step");
-    assert!(edge.find("if a.get_browse_keys_blocked() { return; }").is_some_and(|g| g < 120), "the grid's arrows at an edge read the keys' gate first");
-    assert!(body("film_clicked").contains("if a.get_photo_popup_open() { return; }"), "the filmstrip's click is unchanged");
-}
-
-#[test]
 fn latest_explicit_open_cancels_both_queued_and_running_old_results() {
     let request = AtomicU64::new(0);
     let pending = Mutex::new(None::<&str>);
@@ -109,39 +23,6 @@ fn latest_explicit_open_cancels_both_queued_and_running_old_results() {
     // Internal post-op reloads do not call begin_explicit_scan and leave a pending
     // different-folder request eligible. This distinction was the F2 regression.
     assert_eq!(request.load(Ordering::Relaxed), a);
-}
-
-#[test]
-fn startup_has_one_async_open_without_filesystem_probes() {
-    // Integration wiring is part of the regression: the correct request helper is
-    // useless if argv still scans inline, or the same-folder branch skips it.
-    let source = include_str!("main.rs");
-    let boot = source
-        .split("    let launch_target =")
-        .nth(1)
-        .unwrap()
-        .split("    // v0.8.85: the FOLDER-AWARE")
-        .next()
-        .unwrap();
-    assert!(!boot.contains("scan_folder"));
-    assert!(!boot.contains("sort_shots"));
-    assert!(source.contains("slint::Timer::single_shot(Duration::ZERO, move || open(path))"));
-    let open = source
-        .split("    let begin_reload: Rc<dyn Fn(PathBuf)>")
-        .nth(1)
-        .unwrap();
-    let open = open
-        .split("    // ── v0.8.49: the position-chip SORT menu picks")
-        .next()
-        .unwrap();
-    assert!(!open.contains("resolve_target("));
-    assert!(
-        open.find("support::begin_explicit_scan").unwrap() < open.find(".spawn(move ||").unwrap()
-    );
-    assert!(
-        open.find(".spawn(move ||").unwrap()
-            < open.find("support::resolve_existing_target").unwrap()
-    );
 }
 
 #[test]
@@ -240,8 +121,8 @@ fn a_relative_command_line_target_is_made_absolute() {
 
 /// R1 alias (1 November safety round): a generated temp folder holding `shown`, removed on drop.
 /// Links are removed first, and only the link itself, never its target.
-struct AliasFolder {
-    root: PathBuf,
+pub(crate) struct AliasFolder {
+    pub(crate) root: PathBuf,
     links: Vec<PathBuf>,
 }
 impl Drop for AliasFolder {
@@ -259,6 +140,33 @@ fn alias_folder(tag: &str) -> AliasFolder {
     std::fs::create_dir(root.join("other")).unwrap();
     AliasFolder { root, links: Vec::new() }
 }
+#[cfg(windows)]
+pub(crate) fn cloud_fixture() -> AliasFolder {
+    use windows::{core::HSTRING, Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_OFFLINE}};
+    let scratch = alias_folder("cloud");
+    let folder = scratch.root.join("shown");
+    let photo = folder.join("online.jpg");
+    std::fs::write(&photo, []).unwrap();
+    for path in [&photo, &folder] {
+        // SAFETY: generated file or directory, with a path valid for this call.
+        unsafe { SetFileAttributesW(&HSTRING::from(path.as_os_str()), FILE_ATTRIBUTE_OFFLINE) }.unwrap();
+    }
+    scratch
+}
+
+#[cfg(windows)]
+#[test]
+fn a_remembered_cloud_folder_at_launch_does_not_request_names() {
+    let scratch = cloud_fixture();
+    let folder = scratch.root.join("shown");
+    let settings = Settings { last_dir: folder.display().to_string(), ..Default::default() };
+    let memory = FolderMemory::new(&settings, "", 0);
+    assert!(memory.open_folder.borrow().is_none());
+    let begin: Rc<dyn Fn(PathBuf)> = Rc::new(|path| { let _ = cloud_listing(open_platform(), &path, || false); });
+    open_at_launch(None, &begin);
+    assert_eq!(falcon_decode::walk::guard_entries_under(&scratch.root), 0);
+}
+
 /// A second spelling of `dir`: a junction on Windows (no admin rights needed), a symbolic link on Unix.
 fn link_to(folder: &mut AliasFolder, dir: &Path) -> PathBuf {
     let link = folder.root.join("link");
@@ -372,36 +280,6 @@ fn an_open_of_the_shown_folder_by_another_spelling_rescans_it_as_shown() {
     assert_eq!(route(&renamed, true), None);
 }
 
-/// R1 alias (1 November safety round), the wiring the tests above can't see: the open worker
-/// reads both answers, `begin_resolved` rescans the on-screen spelling and does no file-system work,
-/// every async scan carries the identity, and `apply_scan` records it beside `scanned_dir`.
-/// FALSIFIER: rescan the requested path, a worker that never asks, a scan that drops the identity,
-/// or no record at acceptance.
-#[test]
-fn explicit_opens_compare_folder_identities_off_the_interface_thread() {
-    let source = include_str!("main.rs").lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-    let section = |from: &str, to: &str| source.split_once(from).unwrap().1.split_once(to).unwrap().0.to_owned();
-    let open = section("    let begin_reload: Rc<dyn Fn(PathBuf)> = {", "\n    };");
-    let spawn = open.find(".spawn(move ||").unwrap();
-    assert!(open.find("let shown = shown_folder.borrow().clone();").unwrap() < spawn, "snapshotted before the worker starts");
-    for wired in [
-        "let identity = target.as_ref().ok().and_then(|(dir, _)| support::folder_identity(dir));",
-        "let shown_alias = shown.alias_of(identity, support::folder_identity);",
-        "support::ResolvedOpen { id, path, requested_at, target, identity, shown_alias }",
-    ] {
-        assert!(open[spawn..].contains(wired), "the open worker: {wired}");
-    }
-    let resolved = section("    let begin_resolved: Rc<dyn Fn(support::ResolvedOpen)> = {", "\n    };");
-    assert!(resolved.contains("let again = support::reopen_on_screen(\n                len_atomic.load(Ordering::Relaxed) > 0, &cur_dir.borrow(), &dir, shown_alias.as_deref(), sel.as_deref());"));
-    // R3: the reopen hands its worker the on-screen folder from `reopen_on_screen`, never the request.
-    assert!(resolved.contains("if let Some((dir, sel)) = again {") && !resolved.contains("reload(path, None)"));
-    assert!(!resolved.contains("folder_identity"), "no file-system identity read on the interface thread");
-    assert_eq!(resolved.matches(" had_file, from_ledger, identity, manifest").count(), 3, "first photo, nearby, final");
-    let reload = section("    let reload: Rc<dyn Fn(PathBuf)> = {", "\n    };");
-    assert!(reload.contains(" had_file, from_ledger, identity: None, manifest,"), "the synchronous rescan reads none");
-    assert!(source.contains("*scanned_dir.borrow_mut() = dir.display().to_string(); // v0.8.121 (F20): same rule, same line\n            shown_folder.borrow_mut().record(&dir.display().to_string(), identity);"));
-}
-
 /// R3 (1 November safety round): an explicit reopen of the folder on screen (a drop, either picker,
 /// the Mac's Open Recent or a Finder open) scans on a worker. With its reader held, the interface
 /// (this thread) still runs: a rating and a rotation changed meanwhile survive acceptance, in the
@@ -482,7 +360,7 @@ fn a_reopen_scans_off_the_interface_thread_and_keeps_edits_made_meanwhile() {
 /// R3 (1 November safety round): the rescan after a file operation or a sort pick reads the folder
 /// after that change, so a reopen still scanning (an older listing) is retired, even if its result
 /// is already waiting. A pending open of another folder is left alone.
-/// FALSIFIER: `reload` never retires the reopen, or retires whatever request is pending.
+/// FALSIFIER: `order_again` never retires the reopen, or retires whatever request is pending.
 #[test]
 fn a_file_operation_rescan_retires_a_reopen_still_scanning() {
     let request = AtomicU64::new(0);
@@ -491,7 +369,7 @@ fn a_file_operation_rescan_retires_a_reopen_still_scanning() {
     let id = support::begin_explicit_scan(&request, &slot);
     reopen.start(id, Some("A.png".into()));
     assert!(support::publish_latest(&request, &slot, id, "older listing"));
-    // `reload`'s first step:
+    // `order_again`'s first step:
     assert!(reopen.superseded_by_rescan(request.load(Ordering::Relaxed)));
     support::begin_explicit_scan(&request, &slot);
     assert!(slot.lock().unwrap().is_none(), "the older listing never lands");
@@ -505,59 +383,6 @@ fn a_file_operation_rescan_retires_a_reopen_still_scanning() {
     assert!(support::publish_latest(&request, &slot, other, "B"));
     assert_eq!(reopen.take_landing(id), None);
     assert!(!support::PendingReopen::default().superseded_by_rescan(request.load(Ordering::Relaxed)), "nothing pending");
-}
-
-/// R3 (1 November safety round), the wiring the tests above can't see: `begin_resolved`'s reopen
-/// branch records the reopen and scans on a worker (never `reload`, no "Scanning…"), sorted by the
-/// live attr; `apply_scan` takes the landing and settles it right after the live carry, before
-/// promotion; `reload` retires a reopen still scanning before it flushes and rescans.
-/// FALSIFIER: the reopen calls `reload` again (the 1.1.0 freeze), shows the scanning overlay, never
-/// records itself, sorts by the file's attr, or acceptance/retirement is unwired.
-#[test]
-fn explicit_reopens_scan_on_a_worker_and_settle_at_acceptance() {
-    let source = include_str!("main.rs").lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-    let section = |from: &str, to: &str| source.split_once(from).unwrap().1.split_once(to).unwrap().0.to_owned();
-    let resolved = section("    let begin_resolved: Rc<dyn Fn(support::ResolvedOpen)> = {", "\n    };");
-    let branch = resolved.split_once("if let Some((dir, sel)) = again {").expect("the reopen branch").1
-        .split_once("\n                return;\n").expect("its return").0.to_owned();
-    let spawn = branch.find(".spawn(move ||").expect("a worker");
-    assert!(!branch.contains("reload(") && !branch.contains("set_scanning(true)") && !branch[..spawn].contains("scan_folder"),
-        "no rescan or overlay on the interface thread");
-    assert!(branch.find("reopen_pending.borrow_mut().start(id, sel.clone());").unwrap() < spawn, "recorded before the worker starts");
-    assert!(branch.contains("let live_sort = folder_attrs.borrow().sort.clone();"));
-    for wired in [
-        "let read = |dir: &Path| falcon_decode::scan_folder_with_metadata_cancellable(dir, cancelled);",
-        "support::reopen_scan(id, dir.clone(), sel, live_sort, &sort_lru_snap, sort_cap, date_read, false, &local_warn, read)",
-        "if support::publish_latest(&scan_id, &scan_done, id, done) {",
-    ] {
-        assert!(branch[spawn..].contains(wired), "the reopen worker: {wired}");
-    }
-    let apply = section("    let apply_scan: Rc<dyn Fn(ScanDone)> = {", "\n    };");
-    let take = apply.find("let reopen = reopen_pending.borrow_mut().take_landing(done.id);").expect("the landing is taken");
-    let carry = apply.find("support::carry_live_review_on_rescan(").unwrap();
-    let settle = apply.find("photo_open::settle_reopen(&mut done, requested);").expect("settled");
-    assert!(take < carry && carry < settle && settle < apply.find("photo_open::Promotion::take(").unwrap());
-    // Open-time check (2 November): the live list and the incoming list take what readers learned
-    // from one snapshot, before anything compares them; and the photo on screen is corrected in the
-    // tick before that tick's own snapshot of the list.
-    // FALSIFIER: the block moves below the carry or the take, or the tick step is removed or moved
-    // below `let (shots_now, gen_now) = {`.
-    let learned = apply.find("falcon_decode::BytesLearned::snapshot()").expect("the overlay");
-    assert!(apply.find("let mut done = done;").unwrap() < learned && learned < carry, "before the carry reads `old`");
-    assert!(learned < apply.find("photo_open::Promotion::take(").unwrap(), "and before promotion compares");
-    assert!(apply[learned..].contains("tick::correct_list_from(&learned, &shots);"), "the live list");
-    assert!(apply[learned..].contains("learned.corrected(s)"), "the incoming list");
-    let snapshot = source.find("let (shots_now, gen_now) = {").expect("the per-tick snapshot");
-    let on_screen = source.find("tick::step_checked_kind(*cur_t.borrow(), &shots_t, &thumb_gen_t);").expect("the tick step");
-    assert!(on_screen < snapshot, "the label is corrected before this tick reads the list");
-    let compare_halves = &source[on_screen..snapshot];
-    for half in ["tick::step_checked_kind(cmp_a_idx_t.get(), &shots_t, &thumb_gen_t);", "tick::step_checked_kind(cmp_b_idx_t.get(), &shots_t, &thumb_gen_t);"] {
-        assert!(compare_halves.contains(half), "both Compare halves are looked at: {half}");
-    }
-    let reload = section("    let reload: Rc<dyn Fn(PathBuf)> = {", "\n    };");
-    let retire = reload.find("if reopen_pending.borrow_mut().superseded_by_rescan(scan_id.load(Ordering::Relaxed)) {\n                support::begin_explicit_scan(&scan_id, &scan_done);\n            }")
-        .expect("a rescan retires a reopen still scanning");
-    assert!(retire < reload.find("flush_old();").unwrap());
 }
 
 fn opened(name: &str, jpg: Option<&str>, raw: Option<&str>) -> Shot {
@@ -618,103 +443,6 @@ fn an_explicit_open_matches_actual_files_and_names_an_unlisted_one() {
     assert_eq!(support::unlisted_target(false, &sel, None), sel);
 }
 
-/// Date taken sort (L54): the landing file is worked out when the reread runs, from the live list. A
-/// person who browsed from P3 to P9 during the read stays on P9 in the new order, and `keep_view`'s
-/// same-photo check then keeps their zoom and Compare. Named by photo, never by position (L52).
-/// FALSIFIER: restore `land_file` captured at the pick in `apply_pick`, or post it with the request.
-#[test]
-fn the_landing_is_the_photo_on_screen_now() {
-    let names = ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9"];
-    let file = |n: &str| format!("{n}.JPG");
-    let mut shots: Vec<Shot> = names.iter().map(|n| opened(n, Some(&file(n)), None)).collect();
-    let (at_the_pick, on_screen_now) = (2, 8);
-    assert_eq!(shots[at_the_pick].name, "P3");
-    let landing = support::landing_file(&shots, on_screen_now);
-    assert_eq!(landing.as_deref(), Some("P9.JPG"));
-    shots.reverse();
-    let landed = support::select_match(&shots, &landing).expect("still listed");
-    assert_eq!(shots[landed].name, "P9");
-    assert_eq!(support::landing_file(&shots, 99), None, "no photo there");
-    // A RAW+JPEG pair lands by its primary file, a pathless shot by its name.
-    assert_eq!(support::landing_file(&[opened("HWU_1", Some("HWU_1.JPG"), Some("HWU_1.CR3"))], 0).as_deref(), Some("HWU_1.JPG"));
-    assert_eq!(support::landing_file(&[opened("HWU_2", None, Some("HWU_2.CR3"))], 0).as_deref(), Some("HWU_2.CR3"));
-    assert_eq!(support::landing_file(&[opened("HWU_3", None, None)], 0).as_deref(), Some("HWU_3"));
-    // The wiring: the pick posts only the folder, and the drain asks the live list.
-    let source = include_str!("main.rs").lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-    let section = |from: &str, to: &str| source.split_once(from).unwrap().1.split_once(to).unwrap().0.to_owned();
-    let pick = section("let apply_pick = Rc::new(move |method: SortMethod, desc: bool| {", "\n        });");
-    assert!(!pick.contains("land_file") && !pick.contains("landing_file(") && !pick.contains("file_name()"), "the pick captures no landing");
-    assert!(source.contains("let sort_reload_req = Arc::new(Mutex::new(None::<PathBuf>));"), "the request carries only the folder");
-    let drain = section("if let Some(p) = sort_asked {", "mk!(\"reload_req\");");
-    let order = ["let snap = shots_t.lock()", "support::landing_file(&snap, *cur_t.borrow())", "(&*reload_t)(path);"];
-    let spots: Vec<usize> = order.iter().map(|s| drain.find(s).unwrap_or_else(|| panic!("the drain: {s}"))).collect();
-    assert!(spots.windows(2).all(|w| w[0] < w[1]), "the drain's order: {spots:?}");
-}
-
-/// Keeping the view on a sort change: `view.reset_for_swap` makes the next tick's `step_bookkeeping`
-/// clear the tiles, so a kept view's tiles come back right after that clear, and `apply_scan` restores
-/// the view last, after every reset, reading it before the swap. Pinned by source: the real-window
-/// check is the main session's.
-/// FALSIFIER: move the append above `step_bookkeeping`, remove it, or restore before the resets.
-#[test]
-fn kept_tiles_return_after_the_clear() {
-    let source = include_str!("main.rs").lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-    let book = source.find("let c = step_bookkeeping(").expect("the one bookkeeping call");
-    let append = source.find("roi_t.tiles.borrow_mut().append(&mut roi_t.kept_tiles.borrow_mut());").expect("the tiles return");
-    let publish = source.find("prep_priority::PREP.publish(support::ExplicitSet::new(c, compare_t.get(), cmp_a_idx_t.get(),").expect("the publish");
-    assert!(book < append && append < publish, "right after the clear, before any step asks for tiles");
-    let apply = source.split_once("    let apply_scan: Rc<dyn Fn(ScanDone)> = {").unwrap().1.split_once("\n    };").unwrap().0;
-    let order = [
-        "let kept_view = rescan_carry.as_ref().and_then(|carry| {",
-        "*listing_stamps.borrow_mut() = new_stamps;",
-        "*s = new_arc.clone();",
-        "reset_transient_ui(&a, &del_pending, id != 0);",
-        "carry.restore(",
-        "kept.restore(&a, &view.compare, (&cmp_a_idx, &cmp_b_idx), &roi);",
-    ];
-    let spots: Vec<usize> = order.iter().map(|s| apply.find(s).unwrap_or_else(|| panic!("apply_scan: {s}"))).collect();
-    assert!(spots.windows(2).all(|w| w[0] < w[1]), "read before the swap, restored after every reset: {spots:?}");
-}
-
-/// R3 and the view rule, the wiring no rig reaches: `apply_scan` reads the scroll before the swap and the
-/// reset, puts the strip back and replaces the slot after them, at every landing. The tick takes it
-/// before `step_selection` rebuilds the rows the panel's half reads, and each half runs before the step
-/// that would recentre. Nothing asks for the view any more: every carrying reread keeps it.
-/// FALSIFIER: take the slot after `step_selection`, run the grid's half after `step_folder_grid`, read
-/// the free scroll after `reset_for_swap`, set the slot only when there is something in it, or bring
-/// the request back.
-#[test]
-fn a_landings_scroll_is_read_first_and_held_beside_its_steps() {
-    let source = include_str!("main.rs").lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-    assert!(!source.contains("keep_view_req"), "every carrying reread keeps the view");
-    let apply = source.split_once("    let apply_scan: Rc<dyn Fn(ScanDone)> = {").unwrap().1.split_once("\n    };").unwrap().0;
-    let order = [
-        "let kept_scroll = rescan_carry.as_ref().and_then(|carry| {",
-        "carry.keep_scroll(*current.borrow(), generation.load(Ordering::Relaxed), leading, view.free_scroll())",
-        "*s = new_arc.clone();",
-        "view.reset_for_swap(start);",
-        "kept.restore(&a, &view.compare, (&cmp_a_idx, &cmp_b_idx), &roi);",
-        "if let Some(strip) = kept_scroll.as_ref().and_then(|kept| kept.strip) {",
-        "view.restore_free_scroll(strip);",
-        "landing_scroll.set(photo_open::KeptScroll::after(landing_scroll.take(), kept_scroll));",
-    ];
-    let spots: Vec<usize> = order.iter().map(|s| apply.find(s).unwrap_or_else(|| panic!("apply_scan: {s}"))).collect();
-    assert!(spots.windows(2).all(|w| w[0] < w[1]), "apply_scan's order: {spots:?}");
-    let set_at_top_level = apply.split_once("view.restore_free_scroll(strip);").unwrap().1;
-    assert!(set_at_top_level.trim_start().starts_with("}\n            landing_scroll.set(photo_open::KeptScroll::after(landing_scroll.take(), kept_scroll));"), "set at every landing, so a re-sort leaves nothing behind");
-    let order = [
-        "let kept_scroll = landing_scroll_t.take();",
-        "tick::sel_hold_start(&app, kept, gen_now, &last_sel_view, &sel_model)",
-        "step_selection(",
-        "tick::sel_hold_finish(&app, hold, &sel_model, &sel_vp_prog);",
-        "tick::hold_grid_on_landing(&app, kept, gen_now, len, &last_grid_view, &last_grid_c, &grid_vp_prog);",
-        "step_folder_grid(",
-    ];
-    let tick = source.split_once(order[0]).expect("the tick takes it").1;
-    let spots: Vec<usize> = order[1..].iter().map(|s| tick.find(s).unwrap_or_else(|| panic!("the tick: {s}"))).collect();
-    assert!(spots.windows(2).all(|w| w[0] < w[1]), "the tick's order: {spots:?}");
-}
-
 /// Falsifier (1.1.0-rc.1, issue #11 batch M5): show the permission hint off the Mac, for an
 /// ordinary read error, or with other wording than the owner's (27 October).
 #[test]
@@ -726,84 +454,6 @@ fn a_denied_folder_gets_the_mac_permission_hint() {
     assert_eq!(support::folder_denied_notice(true, false), None);
     assert_eq!(support::folder_denied_notice(false, true), None);
     assert_eq!(support::folder_denied_notice(false, false), None);
-}
-
-/// Falsifier (1.1.0-rc.1, issue #11 batch M5 + O2): the worker drops the denied kind, a scan path
-/// skips the unlisted check, the hint or the notice isn't pushed, the notice shows on a partial
-/// stage, or a resume offer competes with it. Pinned by source: the glue runs only in the app.
-#[test]
-fn every_scan_path_carries_the_denied_and_unlisted_answers() {
-    let src = include_str!("main.rs");
-    let main = src.split_once("\nmod tests {").map_or(src, |(p, _)| p);
-    assert!(main.contains("let scan_denied = matches!(scan_res, Err(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied);"));
-    assert!(main.contains("let unlisted_target = support::unlisted_target(scan_err, &sel, matched);"), "the final async scan");
-    assert!(main.contains("(matched.unwrap_or(0), support::unlisted_target(false, &sel, matched))"), "the sync re-open");
-    assert!(main.contains("support::folder_denied_notice(scan_denied, cfg!(target_os = \"macos\"))"));
-    let notice = main.find("tr_format!(\"Couldn't show {name} — opened its folder instead.\"").expect("the notice");
-    let (_, between) = main[..notice].rsplit_once("if !partial {").expect("a partial guard before the notice");
-    assert!(!between.contains('}'), "only the final scan says it: the notice sits inside `if !partial`");
-    assert!(main.contains("support::resume_offer_allowed(id != 0, land.is_some()) && new_len > 0 && unlisted_target.is_none()"));
-}
-
-/// Keeping prepared work (2 November), the glue the rows on `RescanCarry` can't see, because it only
-/// runs in the app: taken after the list is corrected and before the swap, put back after every reset
-/// (a refused carry is then exactly today's wipe), a memory replaced at every landing, every full
-/// listing passing its stamps, and neither partial stage. The Mac menu's Undo row asks `on_undo`'s
-/// question; that block only compiles on a Mac, so the source is the only thing Windows can check.
-///
-/// FALSIFIER (L28): move take after the swap; restore before the Undo wipe (Undo silently lost); a
-/// full-scan builder passes `None` (the gain silently lost); a partial builder passes stamps; the
-/// memory is written only when carrying; the cost gate or an unconditional line changes.
-#[test]
-fn the_rescan_carry_is_wired_around_the_list_swap() {
-    let code = |src: &str| src.split_once("\nmod tests {").map_or(src, |(p, _)| p).replace("\r\n", "\n")
-        .lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-    let main = code(include_str!("main.rs"));
-    let at = main.find("    let apply_scan: Rc<dyn Fn(ScanDone)> = {").expect("apply_scan");
-    let apply = &main[at..at + main[at..].find("\n    };").expect("its end")];
-    let order = [
-        "falcon_decode::BytesLearned::snapshot()",
-        "photo_open::Promotion::take(",
-        "let new_stamps = done.stamps.take();",
-        "photo_open::rescan_carries(done.id, reopen.is_some(), scan_same_folder, applying_at_swap.load(Ordering::SeqCst))",
-        "photo_open::RescanCarry::take((&old, &done.shots), (previous, listed), done.start,",
-        "*listing_stamps.borrow_mut() = new_stamps;",
-        "*s = new_arc.clone();",
-        "drop_developed_caches(&fast.cache, &detail, &roi, &l2);",
-        "if !promoted && rescan_carry.is_none() { support::reset_fast_cost(); }",
-        "*undo_stack.borrow_mut() = UndoRedo::default();",
-        "promotion.restore(",
-        "carry.restore((&fast, &detail, &film, &roi), &l2, &rot, &undo_stack, (&meta, generation.load(Ordering::Relaxed)));",
-    ];
-    let spots: Vec<usize> = order.iter().map(|s| apply.find(s).unwrap_or_else(|| panic!("apply_scan: {s}"))).collect();
-    assert!(spots.windows(2).all(|w| w[0] < w[1]), "apply_scan's order: {spots:?}");
-    // At the closure's own indent: nothing makes these conditional.
-    for line in ["*listing_stamps.borrow_mut() = new_stamps;", "support::reset_fast_latency(generation.load(Ordering::Relaxed));",
-        "hwheic::note_folder_swap();", "film.arm_open(id, new_len);", "*undo_stack.borrow_mut() = UndoRedo::default();"] {
-        assert!(apply.contains(&format!("\n            {line}\n")), "unconditional: {line}");
-    }
-    assert_eq!(apply.matches("*listing_stamps.borrow_mut()").count(), 1, "one writer, the landing");
-    assert!(apply.contains("let ScanDone { changed_sources: _, stamps: _, partial,"), "the destructure names the field");
-    assert!(main.contains("let listing_stamps = Rc::new(RefCell::new(None::<support::ListingStamps>));"), "one cell, with one writer above");
-    // Every builder decides.
-    let builders: Vec<&str> = main.match_indices("ScanDone {").map(|(at, _)| &main[at..])
-        .filter(|s| !s.starts_with("ScanDone { changed_sources: _")).collect();
-    assert_eq!(builders.len(), 4, "the sync reload, the first photo, the nearby batch, the final scan");
-    let stamps_of = |s: &str| {
-        let body = &s[..s.find('}').expect("closed")];
-        body.split_once("stamps: ").expect("a builder names its stamps").1.split_once(", partial").expect("beside `partial`").0.to_owned()
-    };
-    assert_eq!(stamps_of(builders[0]), "Some(stamps)", "the sync reload");
-    assert_eq!(stamps_of(builders[1]), "None", "the first photo");
-    assert_eq!(stamps_of(builders[2]), "None", "the nearby batch");
-    assert_eq!(stamps_of(builders[3]), "(!scan_err).then(|| support::listing_stamps(metadata))", "the final scan");
-    assert!(main.contains("sort_scanned_shots(&mut new_vec, method, desc, &sel_map, &scan.metadata);"), "the reload's sort reads it");
-    assert!(main.contains("let stamps = support::listing_stamps(scan.metadata);"), "and then the reload keeps it");
-    let support = code(include_str!("support.rs"));
-    assert!(support.contains("stamps: Some(listing_stamps(scan.metadata)), partial: false,"), "a reopen's listing is the baseline too");
-    // The Mac Edit menu.
-    assert!(main.contains("mm::undo_kind_for(\n                        support::live_undo_arm(\n                            u.top_seq(),"), "the Mac row asks the same question");
-    assert!(main.contains("undo: undo_kind,"), "and publishes the answer");
 }
 
 /// Falsifier (1.1.0-rc.1, issue #11 batch M5): a refused listing reports another kind, so the
@@ -835,4 +485,566 @@ fn a_refused_folder_listing_reports_permission_denied() {
         falcon_decode::FolderCatalogue::read(&d, || false).err().map(|e| e.kind()),
         Some(std::io::ErrorKind::PermissionDenied)
     );
+}
+
+/// Open-time check (2 November): the label corrects itself when the photo is looked at.
+mod open_time_check_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    const PNG: &[u8] = include_bytes!("../../crates/falcon-decode/tests/fixtures/mismatch/png_named_jpg.jpg");
+    const AVIF: &[u8] = b"\0\0\0\x18ftypavif\0\0\0\0mif1miaf";
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("falcon_ot_tick_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// **The photo on screen takes what its bytes said, and nothing moves.**
+    ///
+    /// FALSIFIER (L28): the step writes `kind` only (`has_jpg` or `sniffed` stay stale), skips the
+    /// `thumb_gen` bump, or calls `make_mut` when nothing changed (the Arc is no longer pointer-equal).
+    #[test]
+    fn the_photo_on_screen_takes_what_its_bytes_said_and_nothing_moves() {
+        let dir = scratch("onscreen");
+        std::fs::write(dir.join("a.jpg"), PNG).unwrap();
+        std::fs::write(dir.join("liar.JPG"), PNG).unwrap();
+        std::fs::write(dir.join("raw_mate.CR3"), b"a RAW nobody reads in this row").unwrap();
+        std::fs::write(dir.join("raw_mate.jpg"), AVIF).unwrap();
+        std::fs::write(dir.join("z.jpg"), PNG).unwrap();
+        let shots = falcon_decode::scan_folder(&dir).unwrap();
+        let idx = |n: &str| shots.iter().position(|s| s.name == n).unwrap();
+        let (liar, mate, a) = (idx("liar"), idx("raw_mate"), idx("a"));
+        assert_eq!((shots[liar].kind, shots[liar].sniffed), (SrcKind::Jpeg, None), "the scan's name state");
+        assert!(shots[mate].has_jpg, "the scan's name state");
+        let owner = Mutex::new(crate::identity::LiveList::unlanded(shots.clone()));
+        let thumb_gen = Cell::new(7u64);
+
+        // A reader opens the photo on screen, and the next tick's step takes the answer.
+        let _ = falcon_decode::shot_by_bytes(&shots[liar]);
+        assert!(step_checked_kind(liar, &owner, &thumb_gen));
+        let live = owner.lock().unwrap().clone();
+        assert_eq!((live[liar].kind, live[liar].has_jpg, live[liar].sniffed), (SrcKind::Png, true, Some(SrcKind::Png)));
+        assert_eq!(thumb_gen.get(), 8, "the tiles rebuild");
+        for (now, was) in live.iter().zip(shots.iter()) {
+            assert_eq!(
+                (now.id, &now.name, &now.raw, &now.jpg, now.cloud_placeholder),
+                (was.id, &was.name, &was.raw, &was.jpg, was.cloud_placeholder),
+                "nothing moves or is renamed"
+            );
+        }
+
+        // Nothing more to take: no second clone, no second rebuild.
+        let held = live.clone();
+        assert!(!step_checked_kind(liar, &owner, &thumb_gen));
+        assert!(Arc::ptr_eq(&held, &owner.lock().unwrap()), "no copy of the list when nothing changed");
+        assert_eq!(thumb_gen.get(), 8);
+        assert!(!step_checked_kind(a, &owner, &thumb_gen), "a photo nobody has read stays as it is");
+        assert!(!step_checked_kind(9_999, &owner, &thumb_gen), "an empty or shorter list is not a panic");
+
+        // A RAW whose same-name file is an AVIF named .jpg: the RAW becomes the picture.
+        let _ = falcon_decode::shot_by_bytes(&shots[mate]);
+        assert!(step_checked_kind(mate, &owner, &thumb_gen));
+        let live = owner.lock().unwrap().clone();
+        assert_eq!(
+            (live[mate].kind, live[mate].has_jpg, live[mate].sniffed),
+            (SrcKind::Jpeg, false, Some(SrcKind::Unsupported)),
+            "a passenger: the file stays on the shot, the RAW is the picture"
+        );
+        assert!(live[mate].jpg.is_some(), "still visible and deletable");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **Every new list carries what readers learned**, on both sides of the comparison, so promotion
+    /// keeps its frames, zoom and undo and no rescan puts the name's format back.
+    ///
+    /// FALSIFIER (L28): drop the `make_mut` pass in `correct_list_from` (`same_photo` fails for the
+    /// misnamed photo). The order inside `apply_scan` is pinned by `folder_open_tests`.
+    #[test]
+    fn every_new_list_carries_what_readers_learned() {
+        let dir = scratch("newlist");
+        std::fs::write(dir.join("a.jpg"), PNG).unwrap();
+        std::fs::write(dir.join("liar.JPG"), PNG).unwrap();
+        std::fs::write(dir.join("z.png"), PNG).unwrap();
+        let live = falcon_decode::scan_folder(&dir).unwrap();
+        let mut incoming = falcon_decode::scan_folder(&dir).unwrap();
+        let liar = live.iter().position(|s| s.name == "liar").unwrap();
+        let _ = falcon_decode::shot_by_bytes(&live[liar]);
+        // The live list has already been corrected on screen; a rescan comes back with the name.
+        let owner = Mutex::new(crate::identity::LiveList::unlanded(live));
+        assert!(step_checked_kind(liar, &owner, &Cell::new(0)));
+        let corrected = owner.lock().unwrap().clone();
+        assert!(!crate::photo_open::same_photo(&corrected[liar], &incoming[liar]), "the shape the overlay exists for");
+
+        let learned = falcon_decode::BytesLearned::snapshot().expect("this row just learned a file");
+        correct_list_from(&learned, &owner);
+        for s in incoming.iter_mut() {
+            if let Some(fixed) = learned.corrected(s) {
+                *s = fixed;
+            }
+        }
+        let live = owner.lock().unwrap().clone();
+        for (a, b) in live.iter().zip(incoming.iter()) {
+            assert!(crate::photo_open::same_photo(a, b), "{} is the same photo on both lists", a.name);
+        }
+        assert_eq!(incoming[liar].kind, SrcKind::Png, "and the rescan did not put the name back");
+
+        // A live list that hasn't been corrected yet (a neighbour learned from a thumbnail) takes it too.
+        let fresh = falcon_decode::scan_folder(&dir).unwrap();
+        let held = Arc::new(fresh);
+        let owner = Mutex::new(crate::identity::LiveList::unlanded(held.clone()));
+        correct_list_from(&learned, &owner);
+        assert_eq!(owner.lock().unwrap()[liar].kind, SrcKind::Png);
+        assert_eq!(held[liar].kind, SrcKind::Jpeg, "copy-on-write: a worker's snapshot keeps its list");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// BACK AND FORWARD THROUGH THE WINDOW'S OWN WIRING (`wire_front`, the window's `nav-back` and `nav-forward`, the
+/// tick's look `front_nav::look_at_window`), a person's way through three places and back: a front page of "2026", scrolled,
+/// a card into "event" (its photos), the Library button; arrow-key steps between photos on the way. Then Back, Back
+/// (the front page put back at its scroll place, the restore of the front page's own Back arrow, now the control's),
+/// Forward; and a new step from the middle drops Forward.
+///
+/// FALSIFIERS (each seen red once): `front_nav::FrontNav::see` making a step of a changed photo (the arrow keys would
+/// make places: Back would go to the photo before); `wire_nav`'s arm for the place under the Library removed (Back from
+/// the Library would open the folder again instead of the switch's Photo half); `see` without its `truncate` (Forward would stay
+/// after a new step from the middle).
+#[test]
+fn back_and_forward_walk_a_chain_of_three_places_and_the_arrow_keys_keep_it() {
+    use front_nav::{look_at_window, photo_side, place_now};
+    let app = crate::test_rig::boot_photo(1000., 700.);
+    let memory = FolderMemory::new(&Settings::default(), "", 0);
+    let year = std::env::temp_dir().join("2026");
+    let event = year.join("event");
+    let shot = |n: &str| event.join(n);
+    let next = Rc::new(RefCell::new(None));
+    wire_front(&app, &memory, {
+        let next = next.clone();
+        Rc::new(move |path, trip| *next.borrow_mut() = Some((path, trip)))
+    });
+    // The window as the tick sees it: the open folder, the Library's folder, the photo shown.
+    let look = |open: &Path, photo: Option<&Path>| {
+        let library = Some(open);
+        look_at_window(&app, &memory.front, false, place_now(&app, Some(open), library, false, photo), photo_side(&app, Some(open), library, false, photo));
+    };
+    let land = |dir: &Path, front_page: bool, id: u64, trip: Option<front_nav::Trip>| {
+        memory.front.borrow_mut().resolved(id, trip.unwrap_or_default());
+        memory.front.borrow_mut().land(id, front_page);
+        memory.land(dir, !front_page, front_page, None);
+        publish_landing(&app, dir, front_page);
+        app.set_empty_state(front_page);
+    };
+    land(&year, true, 1, None);
+    app.set_front_scroll_y(-41.75);
+    look(&year, None);
+    assert!(!app.get_nav_back_on() && !app.get_nav_forward_on(), "nothing came before: both halves dimmed");
+    // A card: the page's folder is a place already, with its scroll.
+    app.invoke_front_enter(event.to_string_lossy().as_ref().into(), 41.75);
+    let (target, trip) = next.take().unwrap();
+    assert_eq!(target, event);
+    land(&event, false, 2, trip);
+    look(&event, Some(&shot("1.jpg")));
+    assert!(app.get_nav_back_on() && !app.get_nav_forward_on());
+    assert_eq!(app.get_nav_back_label(), "2026");
+    // Arrow keys: the same place, its photo kept.
+    look(&event, Some(&shot("2.jpg")));
+    look(&event, Some(&shot("3.jpg")));
+    // The Library button: the third place.
+    app.invoke_toolbar_action("library".into(), 0., 0.);
+    look(&event, Some(&shot("3.jpg")));
+    assert_eq!(app.get_nav_back_label(), "event");
+    // Back: the switch's Photo half (nothing opens), at the photo left.
+    app.invoke_nav_back();
+    assert!(next.borrow().is_none() && !app.get_library_mounted(), "the photo view of the same folder: the switch's Photo half");
+    look(&event, Some(&shot("3.jpg")));
+    assert!(app.get_nav_back_on() && app.get_nav_forward_on());
+    assert_eq!((app.get_nav_back_label().as_str(), app.get_nav_forward_label().as_str()), ("2026", "event"));
+    // Back: the front page, put back at its scroll place.
+    app.invoke_nav_back();
+    let (target, trip) = next.take().unwrap();
+    assert_eq!(target, year);
+    land(&year, true, 3, trip);
+    assert_eq!(memory.front.borrow_mut().take_restored_scroll(), Some(41.75));
+    look(&year, None);
+    assert!(!app.get_nav_back_on() && app.get_nav_forward_on(), "at the oldest place: Back dimmed, Forward on");
+    // Forward: the photo left.
+    app.invoke_nav_forward();
+    let (target, trip) = next.take().unwrap();
+    assert_eq!(target, shot("3.jpg"), "Forward opens the photo the person left");
+    land(&event, false, 4, trip);
+    assert_eq!(memory.front.borrow_mut().take_restored_scroll(), None);
+    look(&event, Some(&shot("3.jpg")));
+    assert!(app.get_nav_forward_on(), "the Library is still ahead");
+    // A new step from the middle: another folder, and Forward is gone.
+    let other = year.join("other");
+    land(&other, false, 5, None);
+    look(&other, Some(&other.join("1.jpg")));
+    assert!(app.get_nav_back_on() && !app.get_nav_forward_on(), "Forward dims after a new step from the middle");
+    assert_eq!(app.get_nav_back_label(), "event");
+}
+
+/// A child photo, Show all in photo view on its parent, then the child again. Returning to a combined
+/// list's photo opens it in its own folder. The same photo can therefore stand for three different visits.
+#[test]
+fn back_and_forward_walk_combined_photo_history_in_the_same_child_folder() {
+    use front_nav::{look_at_window, place_now};
+    let app = crate::test_rig::boot_photo(1000., 700.);
+    let memory = FolderMemory::new(&Settings::default(), "", 0);
+    let older = Path::new("older");
+    let parent = Path::new("year");
+    let child = parent.join("event");
+    let shot = child.join("1.jpg");
+    let next = Rc::new(RefCell::new(None));
+    wire_front(&app, &memory, {
+        let next = next.clone();
+        let front = memory.front.clone();
+        Rc::new(move |path, trip| {
+            front.borrow_mut().supersede();
+            *next.borrow_mut() = Some((path, trip.unwrap()));
+        })
+    });
+    let look = |folder: &Path, combined: bool, photo: &Path| {
+        let place = place_now(&app, Some(folder), Some(parent), combined, Some(photo));
+        look_at_window(&app, &memory.front, false, place.clone(), place);
+    };
+    let visit = |combined| look(&child, combined, &shot);
+    look(older, false, &older.join("0.jpg"));
+    visit(false);
+    visit(true);
+    visit(false);
+    assert_eq!(app.get_nav_back_label(), "year");
+
+    let reopen = |id, forward, from: &Path, to: &Path| {
+        let labels = || (app.get_nav_back_label(), app.get_nav_forward_label());
+        let before = labels();
+        if forward { app.invoke_nav_forward(); } else { app.invoke_nav_back(); }
+        let (target, trip) = next.take().unwrap();
+        assert_eq!(target, to);
+        memory.front.borrow_mut().resolved(id, trip);
+        memory.front.borrow_mut().land(0, false); // an unrelated reread
+        // A same-folder reopen leaves the old list visible while the worker reads it.
+        look(&child, false, from);
+        assert_eq!(labels(), before, "a tick before the landing cannot move history");
+        memory.front.borrow_mut().land(id, false);
+        look(&child, false, to);
+    };
+    reopen(1, false, &shot, &shot);
+    assert!(app.get_nav_forward_on(), "Back reached the combined visit");
+    assert_eq!(app.get_nav_back_label(), "event");
+    // Step to another photo in this visit. Both neighbours must still remember the original.
+    let other = child.join("2.jpg");
+    look(&child, false, &other);
+    reopen(2, true, &other, &shot);
+    assert!(!app.get_nav_forward_on(), "Forward reached the newest visit");
+    reopen(3, false, &shot, &other);
+    reopen(4, false, &other, &shot);
+    assert_eq!(app.get_nav_back_label(), "older");
+    app.invoke_nav_back();
+    assert_eq!(next.take().unwrap().0, older.join("0.jpg"));
+}
+
+/// BACK TO THE LIBRARY ON A FOLDER ABOVE THE PHOTO SHOWN STANDS AT THAT PHOTO (the owner's rule of 17 November 2026: a
+/// photo on screen is the person's place). The Library on "2026", then the photo view of "event" (inside it) at a photo;
+/// Back goes through "Show in library view" of "2026" as its title bar menu does it (`row-menu-library`, whose own rows,
+/// `roll_open_above_tests.rs`, prove the Library then stands at the photo shown), and opens nothing. From a front page
+/// (no photo shown) Back to that Library opens "2026" and shows its Library from the top, as a card's "Show all in
+/// library" does (the chain keeps no place inside a Library).
+///
+/// FALSIFIER (folder_opening.rs `wire_nav`): drop the `!same && holds_photo` arm: Back opens "2026" (the Library from
+/// its top).
+#[test]
+fn back_to_the_library_on_a_folder_above_the_photo_shown_stands_at_that_photo() {
+    use front_nav::{look_at_window, photo_side, place_now};
+    let app = crate::test_rig::boot_photo(1000., 700.);
+    let memory = FolderMemory::new(&Settings::default(), "", 0);
+    let year = std::env::temp_dir().join("2026");
+    let event = year.join("event");
+    let opened: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
+    wire_front(&app, &memory, {
+        let o = opened.clone();
+        Rc::new(move |path, _| o.borrow_mut().push(path))
+    });
+    let shown_in_library: Rc<RefCell<Vec<String>>> = Rc::default();
+    app.on_row_menu_library({
+        let s = shown_in_library.clone();
+        move |path| s.borrow_mut().push(path.to_string())
+    });
+    let look = |open: &Path, library: &Path, photo: Option<&Path>| {
+        look_at_window(&app, &memory.front, false, place_now(&app, Some(open), Some(library), false, photo), photo_side(&app, Some(open), Some(library), false, photo));
+    };
+    for front_page in [false, true] {
+        memory.front.borrow_mut().clear();
+        opened.borrow_mut().clear();
+        shown_in_library.borrow_mut().clear();
+        // The Library on "2026" while "event" is the open folder.
+        memory.land(&event, !front_page, front_page, None);
+        publish_landing(&app, &event, front_page);
+        app.set_empty_state(front_page);
+        if !app.get_library_mounted() { app.invoke_toolbar_action("library".into(), 0., 0.); }
+        look(&event, &year, None);
+        // The photo view of "event" (or its front page): a new place.
+        app.invoke_toolbar_action("photo-view".into(), 0., 0.);
+        assert!(!app.get_library_mounted());
+        look(&event, &event, (!front_page).then(|| event.join("3.jpg")).as_deref());
+        assert_eq!(app.get_nav_back_label(), "2026");
+        app.invoke_nav_back();
+        if front_page {
+            assert_eq!(*opened.borrow(), vec![year.clone()], "from a front page: \"2026\" opened, its Library from the top");
+            assert!(shown_in_library.borrow().is_empty());
+        } else {
+            assert!(opened.borrow().is_empty(), "a photo shown: nothing opened ({:?})", opened.borrow());
+            assert_eq!(*shown_in_library.borrow(), vec![year.to_string_lossy().into_owned()], "a photo shown: \"Show in library view\" of \"2026\"");
+        }
+    }
+}
+
+/// BACK RETURNS THE PLACE AS IT WAS, NEVER WHAT LIES UNDER THE LIBRARY (Codex review 138, finding 1). A photo of "event"
+/// ("1.jpg"), the Library on "event", another photo of the same folder opened from the Library ("5.jpg"); Back (the
+/// Library), Back: "1.jpg" is opened (the history's own open, the Library still shown while it is on its way) and the
+/// photo view shown once it has landed; the chain keeps "1.jpg". And a front page under the Library at another scroll
+/// place than the one Back goes to: the switch's Photo half, the page put back at the place's scroll.
+///
+/// FALSIFIER (folder_opening.rs `wire_nav`): the photo side's arm as it was, `View::Front | View::Photo if same &&
+/// mounted` showing the photo view (Back shows "5.jpg", which lies under the Library, and the chain's place takes it;
+/// the front page keeps its scroll).
+#[test]
+fn back_returns_the_photo_first_seen_and_the_front_pages_scroll_not_what_lies_under_the_library() {
+    use front_nav::{look_at_window, photo_side, place_now, Next, Place};
+    let app = crate::test_rig::boot_photo(1000., 700.);
+    let memory = FolderMemory::new(&Settings::default(), "", 0);
+    let year = std::env::temp_dir().join("2026");
+    let event = year.join("event");
+    let shot = |n: &str| event.join(n);
+    let next = Rc::new(RefCell::new(None));
+    wire_front(&app, &memory, {
+        let next = next.clone();
+        Rc::new(move |path, trip| *next.borrow_mut() = Some((path, trip)))
+    });
+    let look = |open: &Path, photo: Option<&Path>| {
+        look_at_window(&app, &memory.front, false, place_now(&app, Some(open), Some(open), false, photo), photo_side(&app, Some(open), Some(open), false, photo))
+    };
+    let land = |dir: &Path, front_page: bool, id: u64, trip: Option<front_nav::Trip>| {
+        memory.front.borrow_mut().resolved(id, trip.unwrap_or_default());
+        memory.front.borrow_mut().land(id, front_page);
+        memory.land(dir, !front_page, front_page, None);
+        publish_landing(&app, dir, front_page);
+        app.set_empty_state(front_page);
+    };
+    land(&event, false, 1, None);
+    look(&event, Some(&shot("1.jpg")));
+    app.invoke_toolbar_action("library".into(), 0., 0.);
+    look(&event, Some(&shot("1.jpg")));
+    // A photo of the same folder opened from the Library: the photo view at "5.jpg", a new place.
+    app.invoke_toolbar_action("photo-view".into(), 0., 0.);
+    look(&event, Some(&shot("5.jpg")));
+    app.invoke_nav_back();
+    assert!(next.borrow().is_none() && app.get_library_mounted(), "Back: the Library");
+    look(&event, Some(&shot("5.jpg")));
+    app.invoke_nav_back();
+    let (target, trip) = next.take().expect("Back opens the photo first seen");
+    assert_eq!(target, shot("1.jpg"), "Back opens the photo first seen, not the one under the Library");
+    assert!(app.get_library_mounted(), "the Library stays shown while the open is on its way");
+    land(&event, false, 2, trip);
+    assert_eq!(look(&event, Some(&shot("5.jpg"))), Some(Next::PhotoView), "landed: the photo view is shown");
+    app.invoke_toolbar_action("photo-view".into(), 0., 0.);
+    look(&event, Some(&shot("1.jpg")));
+    let here = memory.front.borrow().history.here().cloned();
+    assert_eq!(here, Some(Place::photo(&event, Some(&shot("1.jpg")))), "the chain keeps the photo first seen");
+    assert!(!app.get_nav_back_on() && app.get_nav_forward_on());
+    // A front page under the Library at another scroll place than the one Back goes to.
+    memory.front.borrow_mut().clear();
+    land(&year, true, 3, None);
+    app.set_front_scroll_y(-41.75);
+    look(&year, None);
+    app.invoke_toolbar_action("library".into(), 0., 0.);
+    look(&year, None);
+    app.invoke_toolbar_action("photo-view".into(), 0., 0.);
+    look(&year, None);
+    app.set_front_scroll_y(-300.0);
+    look(&year, None);
+    app.invoke_toolbar_action("library".into(), 0., 0.);
+    look(&year, None);
+    app.invoke_nav_back();
+    look(&year, None);
+    app.invoke_nav_back();
+    look(&year, None);
+    let _ = memory.front.borrow_mut().take_restored_scroll();
+    app.invoke_nav_back();
+    assert!(next.borrow().is_none() && !app.get_library_mounted(), "the page under the Library is the place: the switch's Photo half");
+    assert_eq!(memory.front.borrow_mut().take_restored_scroll(), Some(41.75), "the page is put back at the place's scroll");
+}
+
+/// BACK TO A PLACE WHOSE FOLDER IS GONE OPENS IT, AND THE NEXT BACK GOES ON (the owner, 3 December 2026, message 780:
+/// "Back opens that place, shows that the folder is gone, and you press Back again"). Real folders: the front page of
+/// "2026", a card into "Event 03" (a folder of folders: its own front page), then the photos of "Other". "Event 03" is
+/// deleted. Back: "Event 03" is opened all the same (the open worker's own target, `front_nav::open_target`), its
+/// listing fails (the open then shows the empty view "Couldn't read this folder"), and the place stays in the chain
+/// with Back and Forward both lit. Back: the front page of "2026", at its scroll place. Forward: "Event 03" opened
+/// again. A photo gone from a folder still there, and an ordinary open of the gone folder, fail as before.
+///
+/// FALSIFIER (front_nav.rs `open_target`): `resolve_existing_target` alone, without the gone place's fallback (Back
+/// finds no target: the open is dropped and nothing shows).
+#[test]
+fn back_to_a_place_whose_folder_is_gone_opens_it_and_the_next_back_goes_on() {
+    use front_nav::{look_at_window, open_target, photo_side, place_now, Place, Trip};
+    let app = crate::test_rig::boot_photo(1000., 700.);
+    let memory = FolderMemory::new(&Settings::default(), "", 0);
+    let base = std::env::temp_dir().join(format!("falcon-fix140a2-{}", std::process::id()));
+    let year = base.join("2026");
+    let event = year.join("Event 03");
+    let other = year.join("Other");
+    for dir in [&event.join("a"), &other] { std::fs::create_dir_all(dir).unwrap(); }
+    let next = Rc::new(RefCell::new(None));
+    wire_front(&app, &memory, {
+        let next = next.clone();
+        Rc::new(move |path, trip| *next.borrow_mut() = Some((path, trip)))
+    });
+    let look = |open: &Path, photo: Option<&Path>| {
+        look_at_window(&app, &memory.front, false, place_now(&app, Some(open), Some(open), false, photo), photo_side(&app, Some(open), Some(open), false, photo));
+    };
+    let land = |dir: &Path, front_page: bool, id: u64, trip: Option<Trip>| {
+        memory.front.borrow_mut().resolved(id, trip.unwrap_or_default());
+        memory.front.borrow_mut().land(id, front_page);
+        memory.land(dir, !front_page, front_page, None);
+        publish_landing(&app, dir, front_page);
+        app.set_empty_state(true);
+    };
+    // The open's listing, on a thread of its own as the open's scan worker runs it.
+    let listing_fails = |dir: PathBuf| std::thread::spawn(move || falcon_decode::FolderCatalogue::read(&dir, || false).is_err()).join().unwrap();
+    land(&year, true, 1, None);
+    app.set_front_scroll_y(-41.75);
+    look(&year, None);
+    app.invoke_front_enter(event.to_string_lossy().as_ref().into(), 41.75);
+    let (target, trip) = next.take().unwrap();
+    land(&target, true, 2, trip);
+    look(&event, None);
+    land(&other, false, 3, None);
+    look(&other, Some(&other.join("1.jpg")));
+    // "Event 03" is deleted while the person is in "Other".
+    std::fs::remove_dir_all(&event).unwrap();
+    // Back: "Event 03" opened all the same.
+    app.invoke_nav_back();
+    let (target, trip) = next.take().expect("Back opens the gone place");
+    assert_eq!(target, event);
+    let resolved = open_target(&target, trip.as_ref());
+    assert_eq!(resolved.as_ref().ok(), Some(&(std::path::absolute(&event).unwrap(), None)), "Back opens the gone folder all the same: {resolved:?}");
+    assert!(listing_fails(event.clone()), "its listing fails: the open shows the view of a folder that cannot be read");
+    land(&event, false, 4, trip);
+    look(&event, None);
+    assert_eq!(memory.front.borrow().history.here(), Some(&Place::photo(&event, None)), "the place stays in the chain");
+    assert!(app.get_nav_back_on() && app.get_nav_forward_on(), "Back and Forward both lit");
+    assert_eq!(app.get_nav_back_label(), "2026", "the next Back goes on to the place before it");
+    // Back: the front page of "2026", at its scroll place.
+    app.invoke_nav_back();
+    let (target, trip) = next.take().expect("Back opens \"2026\"");
+    assert_eq!(target, year);
+    land(&year, true, 5, trip);
+    assert_eq!(memory.front.borrow_mut().take_restored_scroll(), Some(41.75));
+    look(&year, None);
+    assert!(!app.get_nav_back_on() && app.get_nav_forward_on());
+    // Forward: "Event 03" opened again.
+    app.invoke_nav_forward();
+    let (target, trip) = next.take().expect("Forward opens the gone place");
+    assert_eq!(target, event);
+    assert!(open_target(&target, trip.as_ref()).is_ok(), "Forward opens the gone folder all the same");
+    // A photo gone from a folder still there, and an ordinary open of the gone folder: as before.
+    let kept = Trip { folder: Some(other.clone()), ..Trip::default() };
+    assert!(open_target(&other.join("9.jpg"), Some(&kept)).is_err(), "a photo gone from a folder still there is not opened");
+    assert!(open_target(&event, None).is_err(), "an ordinary open of the gone folder is as before");
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+/// BACK TO A LIBRARY PLACE WHOSE FOLDER IS GONE OPENS IT, AND THE NEXT BACK GOES ON (Codex review 141, finding 3; the
+/// owner's message 780: "Back opens that place, shows that the folder is gone, and you press Back again"). Real
+/// folders: the front page of "2026"; its card's "Show all in library" on "Event 03"; "Show in library view" of "Other"
+/// in the title bar's menu. "Event 03" is deleted. Back: the Library way opens "Event 03" with its place's trip, so
+/// the open worker's own target (`front_nav::open_target`) is that folder all the same; its listing fails (the
+/// Library on it stays empty, as on a drive that is not there), and the chain stands on that place with Back and
+/// Forward both lit. Back again: "2026". Forward: "Event 03" opened again the same way. An ordinary "Show in library
+/// view" afterwards carries no trip (the press's trip never lingers).
+///
+/// FALSIFIER (folder_opening.rs `wire_front`'s `onto`): the open without its trip (`open(target, None)`): Back finds no
+/// target, nothing opens, and every press tries the same place again.
+#[test]
+fn back_to_a_library_place_whose_folder_is_gone_opens_it_and_the_next_back_goes_on() {
+    use front_nav::{look_at_window, open_target, photo_side, place_now, Place, Trip};
+    let app = crate::test_rig::boot_photo(1000., 700.);
+    let memory = FolderMemory::new(&Settings::default(), "", 0);
+    let base = std::env::temp_dir().join(format!("falcon-fix140a3-{}", std::process::id()));
+    let year = base.join("2026");
+    let event = year.join("Event 03");
+    let other = year.join("Other");
+    for dir in [&event, &other] { std::fs::create_dir_all(dir).unwrap(); }
+    let next = Rc::new(RefCell::new(None));
+    wire_front(&app, &memory, {
+        let next = next.clone();
+        Rc::new(move |path, trip| *next.borrow_mut() = Some((path, trip)))
+    });
+    let look = |open: &Path| {
+        look_at_window(&app, &memory.front, false, place_now(&app, Some(open), Some(open), false, None), photo_side(&app, Some(open), Some(open), false, None));
+    };
+    let land = |dir: &Path, front_page: bool, id: u64, trip: Option<Trip>| {
+        memory.front.borrow_mut().resolved(id, trip.unwrap_or_default());
+        memory.front.borrow_mut().land(id, front_page);
+        memory.land(dir, !front_page, front_page, None);
+        publish_landing(&app, dir, front_page);
+        app.set_empty_state(true);
+    };
+    let here = || memory.front.borrow().history.here().cloned();
+    let listing_fails = |dir: PathBuf| std::thread::spawn(move || falcon_decode::FolderCatalogue::read(&dir, || false).is_err()).join().unwrap();
+    land(&year, true, 1, None);
+    look(&year);
+    // A card's "Show all in library": the Library on "Event 03".
+    app.invoke_front_library(event.to_string_lossy().as_ref().into());
+    let (target, trip) = next.take().expect("the card opens \"Event 03\"");
+    assert!(target == event && trip.is_none(), "an ordinary Library open carries no trip");
+    land(&event, false, 2, None);
+    assert!(app.get_library_mounted());
+    look(&event);
+    assert_eq!(here(), Some(Place::library(&event, false, 0)));
+    // "Show in library view" of "Other" in the title bar's menu: the Library on "Other".
+    app.invoke_row_menu_library(other.to_string_lossy().as_ref().into());
+    let (target, _) = next.take().expect("the menu opens \"Other\"");
+    assert_eq!(target, other);
+    land(&other, false, 3, None);
+    look(&other);
+    assert_eq!(here(), Some(Place::library(&other, false, 0)));
+    // "Event 03" is deleted while the person is in "Other".
+    std::fs::remove_dir_all(&event).unwrap();
+    // Back: "Event 03" opened all the same, in the Library.
+    app.invoke_nav_back();
+    let (target, trip) = next.take().expect("Back opens the gone Library place");
+    assert_eq!(target, event);
+    assert!(trip.as_ref().is_some_and(|t| t.folder.as_deref() == Some(event.as_path()) && !t.photo_view),
+        "the Library way carries its place's trip, never the photo view after it");
+    let resolved = open_target(&target, trip.as_ref());
+    assert_eq!(resolved.as_ref().ok(), Some(&(std::path::absolute(&event).unwrap(), None)), "Back opens the gone folder all the same: {resolved:?}");
+    assert!(listing_fails(event.clone()), "its listing fails: the Library on it stays empty");
+    land(&event, false, 4, trip);
+    assert!(app.get_library_mounted(), "the Library stays shown");
+    look(&event);
+    assert_eq!(here(), Some(Place::library(&event, false, 0)), "the chain stands on the gone place");
+    assert!(app.get_nav_back_on() && app.get_nav_forward_on(), "Back and Forward both lit");
+    assert_eq!(app.get_nav_back_label(), "2026", "the next Back goes on to the place before it");
+    // Back again: "2026".
+    app.invoke_nav_back();
+    let (target, trip) = next.take().expect("Back opens \"2026\"");
+    assert_eq!(target, year);
+    land(&year, true, 5, trip);
+    app.invoke_toolbar_action("photo-view".into(), 0., 0.);
+    look(&year);
+    assert_eq!(here().map(|p| p.view), Some(front_nav::View::Front));
+    assert!(!app.get_nav_back_on() && app.get_nav_forward_on());
+    // Forward: "Event 03" opened again the same way.
+    app.invoke_nav_forward();
+    let (target, trip) = next.take().expect("Forward opens the gone Library place");
+    assert_eq!(target, event);
+    assert!(open_target(&target, trip.as_ref()).is_ok(), "Forward opens the gone folder all the same");
+    // The press's trip never lingers: an ordinary "Show in library view" carries none.
+    app.invoke_row_menu_library(other.to_string_lossy().as_ref().into());
+    assert!(next.take().is_some_and(|(_, trip)| trip.is_none()), "an ordinary open after it carries no trip");
+    std::fs::remove_dir_all(&base).unwrap();
 }

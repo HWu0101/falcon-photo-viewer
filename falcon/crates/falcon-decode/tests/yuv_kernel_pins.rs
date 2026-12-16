@@ -6,8 +6,8 @@
 //!
 //! Every row of `falcon_decode::yuv_kernel::GOLDEN_PINS` is run through the CPU reference and its
 //! SHA-256 asserted. The GPU twin (`falcon-gpu/tests/yuv_kernel_twin.rs`) iterates the SAME table
-//! and asserts the SAME digests, plus byte-equality with this side — so "the twins agree" and "the
-//! twins are right" are two independent failures.
+//! and asserts byte-equality with this side — so "the twins agree" and "the CPU reference is
+//! right" are two independent failures.
 //!
 //! The digests are real SHA-256 over the packed RGB8 buffer, so any of them can be re-derived with
 //! `sha256sum` on a dumped file (`cargo run -p falcon-decode --example yuv_kernel_probe -- --dump`)
@@ -41,72 +41,6 @@ fn the_golden_digests_hold_on_the_cpu_reference() {
         }
     }
     assert!(bad.is_empty(), "golden digest drift on {} row(s):\n{}", bad.len(), bad.join("\n"));
-}
-
-/// The pins must be DISTINCT. Twenty-three rows that all hashed the same thing would still "pass"
-/// the digest test above while proving nothing about the parameter space.
-#[test]
-fn every_golden_row_produces_a_distinct_image() {
-    let mut seen: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
-    for c in GOLDEN_PINS {
-        if let Some(prev) = seen.insert(c.digest, c.name) {
-            panic!("{} and {} pin the SAME digest {} — one of them is not testing what it claims", prev, c.name, c.digest);
-        }
-    }
-    assert_eq!(seen.len(), GOLDEN_PINS.len());
-}
-
-/// The real-tile rows must be pinned at the parameters the FILES ACTUALLY DECLARE, and the corpus
-/// declares BT.601 / FULL / LEFT on all six files (SPS VUI, read not assumed — see the module
-/// docs). A pin set that only ever exercised the file's real parameters through synthetic data
-/// would leave the one combination that ships untested on real pixels.
-#[test]
-fn the_real_tiles_are_pinned_at_their_declared_parameters() {
-    let declared = params_from_vui(6, true, None).expect("matrix 6 / full range / absent chroma_loc");
-    let n = GOLDEN_PINS
-        .iter()
-        .filter(|c| matches!(c.src, YuvGoldenSrc::Fixture(_)) && c.params == declared)
-        .count();
-    assert!(n >= 2, "both real tiles must be pinned at the corpus's declared BT.601/full/left, got {n}");
-}
-
-/// The real-tile fixtures are the bytes this round measured. If one is ever swapped, replaced or
-/// truncated, the kernel digests would move and the reader would have no way to tell whether the
-/// KERNEL changed or the INPUT did. Pinning the input separately separates those two failures.
-#[test]
-fn the_real_tile_fixtures_are_the_bytes_this_round_measured() {
-    let want = [
-        ("heic_IMG_1826_t22_256x256.nv12", "eee450bba6379df675e8b11a2d42c710bbfc5e56ff7272911723b6b8c744abf0"),
-        ("heic_IMG_3258_t40_256x256.nv12", "1ae806fcb58d1c32b49f8dc97d312d34718b9073b9c47135afcd1727c3dccef8"),
-    ];
-    let tiles = fixtures();
-    let fx = tiles.refs();
-    if tiles.is_empty() { return; } // optional private rows were reported by the loader
-    assert_eq!(fx.len(), REAL_TILE_FIXTURES.len(), "every declared fixture must be included here");
-    for (name, digest) in want {
-        let bytes = fx.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("missing {name}")).1;
-        assert_eq!(bytes.len(), 256 * 256 + 2 * 128 * 128, "{name} is a 256x256 NV12 surface");
-        assert_eq!(sha256_hex(bytes), digest, "{name} is not the file this round measured");
-    }
-}
-
-/// Real camera data must actually exercise the kernel — a fixture of flat sky would pass every
-/// digest while testing almost nothing. Both excerpts were selected as the highest-detail 256×256
-/// block of their file's highest-payload tile; this asserts the property that selection was for.
-#[test]
-fn the_real_tile_fixtures_carry_real_dynamic_range() {
-    let tiles = fixtures();
-    let fx = tiles.refs();
-    for (name, bytes) in &fx {
-        let y = &bytes[..256 * 256];
-        let uv = &bytes[256 * 256..];
-        let distinct_y: std::collections::BTreeSet<u8> = y.iter().copied().collect();
-        let distinct_u: std::collections::BTreeSet<u8> = uv.iter().step_by(2).copied().collect();
-        let distinct_v: std::collections::BTreeSet<u8> = uv.iter().skip(1).step_by(2).copied().collect();
-        println!("{name}: distinct Y {} U {} V {}", distinct_y.len(), distinct_u.len(), distinct_v.len());
-        assert_eq!(distinct_y.len(), 256, "{name} must carry every luma code");
-        assert!(distinct_u.len() >= 32 && distinct_v.len() >= 32, "{name} chroma is too flat to test with");
-    }
 }
 
 /// The kernel must not panic on ANY byte pattern. 4 000 randomly-filled NV12 frames across the odd

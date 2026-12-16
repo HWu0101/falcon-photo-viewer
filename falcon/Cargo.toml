@@ -32,22 +32,57 @@ exclude = [
     "spikes-native",
     "vendor/winit",
     "vendor/zune-jpeg",
+    "vendor/jpeg-decoder",
     "vendor/femtovg",
+    "vendor/i-slint-renderer-femtovg",
+    "vendor/i-slint-backend-winit",
+    "vendor/wgpu-hal",
 ]
 
-# Locked 0.30.13 with an opt-in Mac hosted-view extension. All other platform
-# sources match upstream; see docs/platforms/macos/winit-hosting.md.
+# Locked 0.30.13 with the opt-in Mac hosted-view extension, a Diagnostic-only
+# Windows raw-wheel observer and a Windows scroll test instrument; see vendor/winit/FALCON-CHANGES.md.
 [patch.crates-io]
+# Decode the shared base and a sharper Library tile from one camera JPEG entropy pass.
+jpeg-decoder = { path = "vendor/jpeg-decoder" }
 winit = { path = "vendor/winit" }
 # Independently written AVX2 transpose; see vendor/zune-jpeg/FALCON-CHANGES.md.
 zune-jpeg = { path = "vendor/zune-jpeg" }
-# Keep scene pipelines across Slint's notifier clear pass (upstream issue #12030).
+# Keep scene pipelines across Slint's notifier clear pass (upstream issue #12030), and the glass
+# trial's mid-frame partial flush; see vendor/femtovg/FALCON-CHANGES.md.
 femtovg = { path = "vendor/femtovg" }
+# The glass trial's backdrop hook (a surface reads what Slint drew beneath it in the same frame);
+# see vendor/i-slint-renderer-femtovg/FALCON-CHANGES.md.
+i-slint-renderer-femtovg = { path = "vendor/i-slint-renderer-femtovg" }
+# Falcon patch: sample redraw demand at its real Slint request sites.
+i-slint-backend-winit = { path = "vendor/i-slint-backend-winit" }
+# Vulkan refusal capture and command-pool census; see vendor/wgpu-hal/FALCON-CHANGES.md.
+wgpu-hal = { path = "vendor/wgpu-hal" }
 
 [workspace.package]
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
+
+# One lint table for every member (`[lints] workspace = true` in each): Rust's own lints and Clippy's
+# default groups at the levels the toolchain gives them, plus the few lints turned off for the whole
+# workspace below, each with its reason. The table never denies: the checks a builder runs add
+# `-D warnings` on the command line (docs/testing/README.md), so a new toolchain's new lint stops a
+# check, never a plain build. Silencing a single site is `#[expect(<lint>, reason = "...")]` on the
+# smallest item, so the silencing itself warns once it is no longer needed.
+[workspace.lints.rust]
+warnings = "warn"
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+# Falcon's steps take their inputs as explicit arguments: the GPU passes and per-frame render steps
+# (the queue, the encoder, the target, the sizes and the parameters of one pass), the decode crops
+# and the tests' sheet builders. Gathering them into a struct only to meet a count would hide which
+# inputs each step reads. About 175 functions take more than seven.
+too_many_arguments = "allow"
 
 [profile.release]
 opt-level = 3

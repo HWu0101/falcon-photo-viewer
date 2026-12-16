@@ -35,6 +35,19 @@ class WindowsPackage(unittest.TestCase):
                 'source_revision': 'a' * 40,
                 'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
             }
+            steps = []
+
+            def shader_step(source, mode, exe):
+                self.assertEqual(source, package.ROOT)
+                self.assertEqual(exe.name, 'Falcon.exe')
+                self.assertEqual(exe.read_bytes(), binary.read_bytes())
+                path = exe.with_name('falcon-dx12.shaders')
+                if mode == 'make':
+                    path.write_bytes(b'shader fixture')
+                else:
+                    self.assertEqual(path.read_bytes(), b'shader fixture')
+                steps.append(mode)
+
             # The public entry point must obtain its input from build(), never a CLI binary.
             with patch.object(
                 package, 'isolated_source', return_value=nullcontext((package.ROOT, 'a' * 40, {}))
@@ -42,10 +55,11 @@ class WindowsPackage(unittest.TestCase):
                 package, 'build', return_value=(binary, receipt)
             ) as build, patch.object(
                 package, 'commit_stamp', return_value=(2026, 10, 29, 3, 4, 6)
-            ) as stamp:
+            ) as stamp, patch.object(package, 'shader_step', side_effect=shader_step):
                 output = package.package(root / 'out')
                 build.assert_called_once_with(package.ROOT, 'a' * 40, {})
                 stamp.assert_called_once_with(package.ROOT, 'a' * 40)
+                self.assertEqual(steps, ['make', 'check'])
             prefix = 'Falcon Photo Viewer/'
             with zipfile.ZipFile(output) as archive:
                 # Falsifier: stamp 1 January 1980 again. Every file carries the source commit's time
@@ -56,6 +70,7 @@ class WindowsPackage(unittest.TestCase):
                     any(n.endswith('/.falcon-generated-materials') for n in archive.namelist())
                 )
                 self.assertEqual(archive.read(prefix + 'Falcon.exe'), binary.read_bytes())
+                self.assertEqual(archive.read(prefix + 'falcon-dx12.shaders'), b'shader fixture')
                 self.assertEqual(archive.read(prefix + 'source-revision.txt'), b'a' * 40 + b'\n')
                 self.assertEqual(
                     json.loads(archive.read(prefix + 'build-receipt.json'))['binary_sha256'],
@@ -81,6 +96,26 @@ class WindowsPackage(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'overwrite'):
                     package.package(root / 'out')
                 build.assert_not_called()
+
+    def test_shader_failure_leaves_no_zip(self):
+        for failure in ('make', 'check'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                binary = Path(directory) / 'fixture.exe'
+                binary.write_bytes(b'staged executable')
+                receipt = {'source_revision': 'a' * 40,
+                           'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest()}
+
+                def run(args, **kwargs):
+                    failed = args[-2] == failure
+                    return package.subprocess.CompletedProcess(args, int(failed), stderr='shader failure')
+
+                with patch.object(package.subprocess, 'run', side_effect=run) as tool:
+                    with self.assertRaisesRegex(ValueError, '^shader failure$'):
+                        package.package_built(binary, Path(directory) / 'out', receipt,
+                                              stamp=(2026, 10, 29, 3, 4, 6))
+                    expected = ['make'] if failure == 'make' else ['make', 'check']
+                    self.assertEqual([call.args[0][-2] for call in tool.call_args_list], expected)
+                self.assertEqual(list((Path(directory) / 'out').iterdir()), [])
 
     def test_source_change_during_build_refuses_package(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -128,11 +128,11 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 	<array>$LOCALIZATIONS
 	</array>
 	<!-- v0.9.16 (Round B assoc): the FULL viewer doc-type set — every Settings association family
-	     (support.rs ASSOC_FAMILIES, minus the deliberately-unsupported avif/tga), system UTIs where
+	     (process_life.rs ASSOC_FAMILIES, minus the deliberately-unsupported avif/tga), system UTIs where
 	     Apple declares one and UTImportedTypeDeclarations below where none exists. Role Viewer +
 	     LSHandlerRank Alternate EVERYWHERE: declaring never claims the OS default — the in-app
 	     "Make default" (LSSetDefaultRoleHandlerForContentType) is the only path that changes it.
-	     The per-ext UTI evidence table lives in support.rs MAC_FAMILY_UTIS (pinned by the
+	     The per-ext UTI evidence table lives in process_life.rs MAC_FAMILY_UTIS (pinned by the
 	     mac_plist_covers_assoc_families test — edit BOTH together). -->
 	<key>CFBundleDocumentTypes</key>
 	<array>

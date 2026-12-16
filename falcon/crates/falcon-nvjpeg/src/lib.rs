@@ -11,8 +11,8 @@
 //! Constraint: `nvjpegDecodeParamsSetScaleFactor` works only with the HARDWARE
 //! backend, which decodes baseline single-scan JPEGs (Canon in-camera JPGs
 //! qualify). Every decode is gated by `nvjpegDecoderJpegSupported`; an unsupported
-//! bitstream (progressive, odd subsampling) yields `None` so the caller uses the
-//! CPU path. Output is interleaved RGB8 (`channel[0]`), tight-packed `w*h*3`.
+//! bitstream or device failure can use the same input on the CPU. Only a shortage
+//! of host memory stops the request for lack of space.
 
 use std::os::raw::{c_int, c_uint, c_void};
 use std::ptr;
@@ -21,6 +21,45 @@ use std::sync::Arc;
 
 use falcon_decode::{DecodeCaps, DecodeError, DecodedPixels, ImageDecoder, Shot};
 use libloading::Library;
+
+mod layout;
+use layout::Layout;
+
+fn nv(status: c_int) -> Result<(), DecodeError> {
+    match status {
+        0 => Ok(()),
+        3 | 10 => Err(DecodeError::Corrupt), // bad or incomplete bitstream
+        _ => Err(DecodeError::Device),
+    }
+}
+
+fn cuda(status: c_int) -> Result<(), DecodeError> {
+    match status {
+        0 => Ok(()),
+        _ => Err(DecodeError::Device),
+    }
+}
+
+#[cfg(any(test, feature = "routing-test-probe"))]
+thread_local! {
+    static REFUSE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+fn host_buffer(len: usize, _site: &'static str) -> Result<Vec<u8>, DecodeError> {
+    #[cfg(any(test, feature = "routing-test-probe"))]
+    let len = if REFUSE.get() == Some(_site) { REFUSE.take(); usize::MAX } else { len };
+    // Like vec![0; len], request demand-zero pages so registration can commit them
+    // directly. Vec::resize would first touch every page on the worker.
+    let layout = std::alloc::Layout::array::<u8>(len).map_err(|_| DecodeError::Oom)?;
+    if len == 0 { return Ok(Vec::new()); }
+    // SAFETY: exact nonzero Vec<u8> layout, allocated and released by the global
+    // allocator. alloc_zeroed initializes every byte. Null never enters Vec.
+    unsafe {
+        let p = std::alloc::alloc_zeroed(layout);
+        if p.is_null() { return Err(DecodeError::Oom); }
+        Ok(Vec::from_raw_parts(p, len, len))
+    }
+}
 
 // nvjpegOutputFormat_t::NVJPEG_OUTPUT_RGBI — interleaved RGB in channel[0].
 const NVJPEG_OUTPUT_RGBI: c_int = 5;
@@ -88,10 +127,15 @@ type FnCudaMalloc = unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int;
 type FnCudaFree = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnCudaMemcpy = unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> c_int;
 type FnCudaStreamSynchronize = unsafe extern "C" fn(CudaStream) -> c_int;
+#[derive(Clone, Copy)]
+struct HostPin {
+    register: unsafe extern "C" fn(*mut c_void, usize, c_uint) -> c_int,
+    unregister: unsafe extern "C" fn(*mut c_void) -> c_int,
+}
 
 /// Resolved entry points from `nvjpeg64_13.dll` + `cudart64_13.dll`. The two
 /// `Library` handles are kept so the modules stay mapped for the table's lifetime.
-#[allow(dead_code)]
+#[expect(dead_code, reason = "`cudart` and `nvjpeg` are held, never read: dropping them would unmap the DLLs the entry points live in")]
 struct Api {
     cudart: Library,
     nvjpeg: Library,
@@ -105,6 +149,9 @@ struct Api {
     state_attach_device: FnStateAttachDevice,
     jpeg_stream_create: FnJpegStreamCreate,
     jpeg_stream_parse: FnJpegStreamParse,
+    header_supported: FnDecoderJpegSupported,
+    parse_header: unsafe extern "C" fn(NvHandle, *const u8, usize, NvStream) -> c_int,
+    cuda_mem_info: unsafe extern "C" fn(*mut usize, *mut usize) -> c_int,
     get_frame_dimensions: FnGetFrameDimensions,
     decode_params_create: FnDecodeParamsCreate,
     set_output_format: FnSetOutputFormat,
@@ -121,8 +168,80 @@ struct Api {
     cuda_free: FnCudaFree,
     cuda_memcpy: FnCudaMemcpy,
     cuda_stream_synchronize: FnCudaStreamSynchronize,
+    host_pin: Option<HostPin>,
 }
 
+/// Keep the toolkit first and preserve PATH order. A drive prefix alone
+/// still depends on a current directory. UNC paths must never trigger a network lookup.
+#[cfg(windows)]
+fn library_candidates(
+    name: &str,
+    cuda: Option<&std::ffi::OsStr>,
+    path: Option<&std::ffi::OsStr>,
+) -> Vec<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, PathBuf, Prefix};
+
+    cuda.map(PathBuf::from)
+        .into_iter()
+        .map(|dir| dir.join(r"bin\x64"))
+        .chain(path.into_iter().flat_map(std::env::split_paths))
+        .filter_map(|dir| {
+            // LoadLibraryEx requires backslashes. Preserve non-Unicode directory names.
+            let wide: Vec<_> = dir.as_os_str().encode_wide()
+                .map(|ch| if ch == b'/' as u16 { b'\\' as u16 } else { ch })
+                .collect();
+            let dir = PathBuf::from(OsString::from_wide(&wide));
+            let Component::Prefix(prefix) = dir.components().next()? else { return None };
+            (dir.is_absolute() && matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+                .then(|| dir.join(name))
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn load_lib(name: &str) -> Option<Library> {
+    use libloading::os::windows::{
+        Library as WinLibrary, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    let cuda = std::env::var_os("CUDA_PATH");
+    let path = std::env::var_os("PATH");
+    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+    library_candidates(name, cuda.as_deref(), path.as_deref())
+        .into_iter()
+        .filter(|file| file.is_file())
+        // Trust the configured CUDA installation. Resolve its imports only beside
+        // the selected DLL and in System32, even outside the Falcon process.
+        .find_map(|file| unsafe { WinLibrary::load_with_flags(file, flags) }.ok().map(Library::from))
+}
+
+#[cfg(all(test, windows))]
+mod candidate_tests {
+    use super::library_candidates;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn toolkit_first_then_drive_paths_in_order() {
+        let root = std::env::temp_dir();
+        let cuda = root.join("cuda");
+        let first = root.join("one");
+        let second = root.join("two");
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        let paths = library_candidates("a.dll", Some(OsStr::new(&cuda.to_string_lossy().replace('\\', "/"))), Some(&path));
+        let expected = [cuda.join(r"bin\x64\a.dll"), first.join("a.dll"), second.join("a.dll")];
+        assert_eq!(paths, expected);
+        assert!(!paths[0].to_string_lossy().contains('/'));
+    }
+
+    #[test]
+    fn ignores_relative_and_network_directories() {
+        let path = OsStr::new(r";.;tools;\rooted;\\host\share;\\?\UNC\host\share;");
+        assert!(library_candidates("a.dll", Some(OsStr::new("cuda")), Some(path)).is_empty());
+    }
+}
+
+#[cfg(not(windows))]
 /// Load a CUDA DLL: try the OS search path (CUDA `bin\x64` on PATH) first, then
 /// the toolkit's `bin\x64` directly via `CUDA_PATH` so it works even when PATH was
 /// never augmented. Returns `None` if absent (no CUDA → CPU fallback).
@@ -196,7 +315,14 @@ impl Api {
         let cuda_stream_synchronize: FnCudaStreamSynchronize =
             *cudart.get(b"cudaStreamSynchronize\0").ok()?;
 
+        let host_pin = cudart.get(b"cudaHostRegister\0").ok()
+            .zip(cudart.get(b"cudaHostUnregister\0").ok())
+            .map(|(register, unregister)| HostPin { register: *register, unregister: *unregister });
         Some(Api {
+            host_pin,
+            header_supported: *nvjpeg.get(b"nvjpegDecodeBatchedSupportedEx\0").ok()?,
+            parse_header: *nvjpeg.get(b"nvjpegJpegStreamParseHeader\0").ok()?,
+            cuda_mem_info: *cudart.get(b"cudaMemGetInfo\0").ok()?,
             cudart,
             nvjpeg,
             create_ex,
@@ -248,6 +374,8 @@ pub struct NvjpegContext {
     /// Persistent device output buffer, grown on demand (avoids malloc/free per call).
     dev_buf: *mut c_void,
     dev_cap: usize,
+    #[cfg(feature = "routing-test-probe")]
+    pub refuse_next: Option<&'static str>,
 }
 
 /// v0.8.152 (R3-L3) — **the teardown, written ONCE and called from both places that owe it.**
@@ -380,245 +508,118 @@ impl NvjpegContext {
                 params,
                 dev_buf: ptr::null_mut(),
                 dev_cap: 0,
+                #[cfg(feature = "routing-test-probe")]
+                refuse_next: None,
             })
         }
     }
 
-    /// Decode `jpeg`, downscaling on the hardware unit so the long side is ≈
-    /// `long_side` px. Returns tight-packed RGB8 + actual `(w, h)`, or `None` if
-    /// the bitstream is unsupported by the hardware backend (caller → CPU path).
-    ///
-    /// The scale factor is chosen from the full frame dimensions (1/2 for a
-    /// ~4096 px Reference of an 8192 px source, 1/4 for ~2048 px Fast), so the
-    /// result needs little or no further CPU resize.
+    /// Compatibility entry points used by the standalone probes. Workers retain the typed result.
     pub fn decode_scaled(&mut self, jpeg: &[u8], long_side: u32) -> Option<(Vec<u8>, u32, u32)> {
-        unsafe {
-            // v0.7.3 GF5: defensively (re)assert OUR output format. decode_full_yuv flips the
-            // SHARED params to planar YUV and restores RGBI via a closure whose
-            // set_output_format return is discarded — if that restore ever failed, this fn
-            // would decode planar YUV into an RGBI-sized buffer (garbage, no error). Its
-            // correctness must not depend on another method's cleanup.
-            if (self.api.set_output_format)(self.params, NVJPEG_OUTPUT_RGBI) != 0 {
-                return None;
-            }
-            // Parse the bitstream + read its full dimensions.
-            if (self.api.jpeg_stream_parse)(
-                self.handle,
-                jpeg.as_ptr(),
-                jpeg.len(),
-                0,
-                0,
-                self.stream,
-            ) != 0
-            {
-                return None;
-            }
-            let (mut fw, mut fh): (c_uint, c_uint) = (0, 0);
-            if (self.api.get_frame_dimensions)(self.stream, &mut fw, &mut fh) != 0
-                || fw == 0
-                || fh == 0
-            {
-                return None;
-            }
+        self.decode(jpeg, long_side, false).ok()?.into_rgb8()
+    }
 
-            // Pick + apply the scale factor, then ask whether the hardware backend
-            // can actually decode this bitstream at these params.
-            let sf = scale_factor(fw.max(fh), long_side);
-            if (self.api.set_scale_factor)(self.params, sf) != 0 {
-                return None;
-            }
-            // `is_supported` is an nvjpegStatus_t: 0 == SUCCESS (supported); any
-            // non-zero is a rejection reason (e.g. 7 = ARCH_MISMATCH, which the
-            // software backends return for scaled decode). Fall back to CPU then.
-            let mut is_supported: c_int = -1;
-            if (self.api.decoder_jpeg_supported)(
-                self.decoder,
-                self.stream,
-                self.params,
-                &mut is_supported,
-            ) != 0
-                || is_supported != 0
-            {
-                return None;
-            }
-
-            // Scaled output dims: ceil(dim / factor) — matches nvJPEG's rounding
-            // (verified against a CPU decode during bring-up; see probe example).
-            let factor = 1u32 << sf;
-            let ow = (fw + factor - 1) / factor;
-            let oh = (fh + factor - 1) / factor;
-            let out_len = ow as usize * oh as usize * 3;
-            // The NVJPG hardware writes into `dev_buf` on an UNCHECKED FFI contract, sized here from our
-            // ceil(dim/factor) assumption. The documented scaled output is exactly ow×oh, but as insurance
-            // against a driver that ever emitted the uncropped MCU-aligned buffer instead (or rounded a few
-            // texels larger), size the DEVICE ALLOCATION from the full frame rounded UP to the 16px MCU grid
-            // before scaling — which is ≥ any plausible real nvJPEG output, in both dims, even when ow/oh
-            // are already 16-aligned. The returned image + host copy stay exactly ow*oh*3 (pitch = ow*3), so
-            // this is pure insurance with no behavior change. (falcon-security-backlog #2.)
-            let fw_mcu = (fw + 15) / 16 * 16;
-            let fh_mcu = (fh + 15) / 16 * 16;
-            let alloc_len =
-                ((fw_mcu + factor - 1) / factor) as usize * ((fh_mcu + factor - 1) / factor) as usize * 3;
-            if !self.ensure_dev(alloc_len.max(out_len)) {
-                return None;
-            }
-
-            let mut img = NvjpegImage {
-                channel: [
-                    self.dev_buf as *mut u8,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                ],
-                pitch: [ow as usize * 3, 0, 0, 0],
-            };
-            if (self.api.decode_jpeg)(
-                self.handle,
-                self.decoder,
-                self.state,
-                self.stream,
-                &mut img,
-                self.params,
-                ptr::null_mut(),
-            ) != 0
-            {
-                return None;
-            }
-            // v0.7.3 GF4: an async HW-decode fault surfaces ONLY at synchronize — dropping
-            // the return meant memcpying the grow-only dev_buf (potentially stale pixels
-            // from a PREVIOUS photo) and returning Some(). Checked like the FFI calls above.
-            if (self.api.cuda_stream_synchronize)(ptr::null_mut()) != 0 {
-                return None;
-            }
-
-            let mut host = vec![0u8; out_len];
-            if (self.api.cuda_memcpy)(
-                host.as_mut_ptr() as *mut c_void,
-                self.dev_buf,
-                out_len,
-                CUDA_MEMCPY_DEVICE_TO_HOST,
-            ) != 0
-            {
-                return None;
-            }
-            Some((host, ow, oh))
+    pub fn decode_full_yuv(&mut self, jpeg: &[u8], max_long: u32) -> Option<YuvFrame> {
+        match self.decode(jpeg, max_long, true).ok()? {
+            DecodedPixels::PlanarYuv { y, cb, cr, w, h, cw, ch } => Some(YuvFrame { y, cb, cr, w, h, cw, ch }),
+            _ => None,
         }
     }
 
-    /// U2 (PLAN §39.3): full-resolution decode to PLANAR YUV — the subsampled layout as stored
-    /// (nvjpegOutputFormat_t NVJPEG_OUTPUT_YUV). Skips the engine's RGB colour-convert kernel and,
-    /// for 4:2:2 Canon files, halves the bytes vs the RGBA the app used to upload; the fused
-    /// YCbCr→RGB(+gamut) conversion runs on the GPU at upload (falcon-gpu::YuvConvert), keeping
-    /// the whole chain in f32 with a SINGLE final quantisation — one fewer than the RGBI path.
-    ///
-    /// `max_long` > 0 rejects sources whose long side exceeds it (the caller needs a DOWNSCALED
-    /// frame then — take the RGBI `decode_scaled` path; scaled YUV output is deliberately out of
-    /// this fn's risk envelope). Restores the RGBI output format before returning so interleaved
-    /// `decode_scaled` calls on the same context keep working.
-    pub fn decode_full_yuv(&mut self, jpeg: &[u8], max_long: u32) -> Option<YuvFrame> {
+    fn inspect(&mut self, bytes: &[u8], target: u32, planar: bool, header: bool) -> Result<Layout, DecodeError> {
         const NVJPEG_OUTPUT_YUV: c_int = 1;
         unsafe {
-            let restore = |s: &Self| {
-                let _ = (s.api.set_output_format)(s.params, NVJPEG_OUTPUT_RGBI);
-            };
-            if (self.api.set_output_format)(self.params, NVJPEG_OUTPUT_YUV) != 0 {
-                return None;
+            // Always set both parameters. The same decoder serves YUV, scaled and native RGB.
+            let format = if planar { NVJPEG_OUTPUT_YUV } else { NVJPEG_OUTPUT_RGBI };
+            nv((self.api.set_output_format)(self.params, format))?;
+            if header {
+                nv((self.api.parse_header)(self.handle, bytes.as_ptr(), bytes.len(), self.stream))?;
+            } else {
+                nv((self.api.jpeg_stream_parse)(self.handle, bytes.as_ptr(), bytes.len(), 0, 0, self.stream))?;
             }
-            if (self.api.jpeg_stream_parse)(self.handle, jpeg.as_ptr(), jpeg.len(), 0, 0, self.stream)
-                != 0
-            {
-                restore(self);
-                return None;
+            let (mut w, mut h) = (0, 0);
+            nv((self.api.get_frame_dimensions)(self.stream, &mut w, &mut h))?;
+            // Chroma subsampling reported by the driver varied between consecutive parses.
+            // Size planes from the actual SOF, with 1x1 Cb and Cr sampling.
+            let sampling = if planar { Some(sof_y_sampling(bytes).ok_or(DecodeError::Unsupported)?) } else { None };
+            let layout = Layout::new(w, h, target, sampling)?;
+            nv((self.api.set_scale_factor)(self.params, layout.scale))?;
+            let mut unsupported = -1;
+            if header {
+                // Only the hardware handle's batched query accepts a header-only stream.
+                nv((self.api.header_supported)(self.handle, self.stream, self.params, &mut unsupported))?;
+            } else {
+                nv((self.api.decoder_jpeg_supported)(self.decoder, self.stream, self.params, &mut unsupported))?;
             }
-            let (mut fw, mut fh): (c_uint, c_uint) = (0, 0);
-            if (self.api.get_frame_dimensions)(self.stream, &mut fw, &mut fh) != 0 || fw == 0 || fh == 0 {
-                restore(self);
-                return None;
-            }
-            if max_long > 0 && fw.max(fh) > max_long {
-                restore(self);
-                return None; // needs a downscale — the caller takes the RGBI scaled path
-            }
-            // Chroma subsampling → per-plane divisors, read from the SOF ourselves.
-            // (nvjpegJpegStreamGetChromaSubsampling proved UNRELIABLE here — it returned 444
-            // then 422 for the SAME 4:2:2 file across consecutive parses, so plane sizing from
-            // it was wrong. The SOF's Y-component sampling factors are the ground truth: for
-            // standard files with 1×1 chroma, (dx,dy) = Y's (h,v) — 422 → (2,1), 420 → (2,2).)
-            let (dx, dy): (usize, usize) = match sof_y_sampling(jpeg) {
-                Some(f) => f,
-                None => {
-                    restore(self);
-                    return None;
+            // This output is a boolean refusal, not the API status.
+            if unsupported != 0 { return Err(DecodeError::Unsupported); }
+            Ok(layout)
+        }
+    }
+
+    fn room(&self, plan: &Layout, remaining: usize) -> Result<(), DecodeError> {
+        let (mut free, mut total) = (0, 0);
+        unsafe { cuda((self.api.cuda_mem_info)(&mut free, &mut total))?; }
+        #[cfg(any(test, feature = "routing-test-probe"))]
+        match REFUSE.get() {
+            Some("host-room") => { REFUSE.take(); return plan.check_room(remaining, Some(0), free, self.dev_cap); }
+            Some("device-room") => { REFUSE.take(); return plan.check_room(remaining, None, 0, 0); }
+            _ => {}
+        }
+        plan.check_room(remaining, falcon_decode::avail_ram_bytes(), free, self.dev_cap)
+    }
+
+    fn decode(&mut self, jpeg: &[u8], target: u32, planar: bool) -> Result<DecodedPixels, DecodeError> {
+        let plan = self.inspect(jpeg, target, planar, false)?;
+        self.room(&plan, 0)?;
+        self.submit(plan)
+    }
+
+    fn submit(&mut self, plan: Layout) -> Result<DecodedPixels, DecodeError> {
+        let Layout { w, h, cw, ch, first, chroma, device, .. } = plan;
+        unsafe {
+            self.ensure_dev(device)?;
+            let base = self.dev_buf.cast::<u8>();
+            let mut img = if chroma == 0 {
+                NvjpegImage {
+                    channel: [base, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()],
+                    pitch: [w as usize * 3, 0, 0, 0],
+                }
+            } else {
+                NvjpegImage {
+                    channel: [base, base.add(first), base.add(first + chroma), ptr::null_mut()],
+                    pitch: [w as usize, cw as usize, cw as usize, 0],
                 }
             };
-            if (self.api.set_scale_factor)(self.params, 0) != 0 {
-                restore(self);
-                return None;
+            let submitted = nv((self.api.decode_jpeg)(
+                self.handle, self.decoder, self.state, self.stream, &mut img, self.params, ptr::null_mut(),
+            ));
+            #[cfg(any(test, feature = "routing-test-probe"))]
+            let submitted = if REFUSE.get() == Some("execution") {
+                REFUSE.take();
+                nv(6)
+            } else { submitted };
+            let sync = || cuda((self.api.cuda_stream_synchronize)(ptr::null_mut()));
+            let copy = |dst: &mut [u8], off: usize| cuda((self.api.cuda_memcpy)(
+                dst.as_mut_ptr().cast(), base.add(off).cast(), dst.len(), CUDA_MEMCPY_DEVICE_TO_HOST,
+            ));
+            // Even an early driver error may have queued work borrowing the input.
+            if let Err(e) = submitted {
+                sync()?;
+                return Err(e);
             }
-            let mut is_supported: c_int = -1;
-            if (self.api.decoder_jpeg_supported)(self.decoder, self.stream, self.params, &mut is_supported)
-                != 0
-                || is_supported != 0
-            {
-                restore(self);
-                return None;
+            if chroma == 0 {
+                sync()?;
+                let mut data = host_buffer(first, "rgb")?;
+                copy(&mut data, 0)?;
+                return Ok(DecodedPixels::Rgb8 { data, w, h });
             }
-            // Tight plane offsets; the ALLOCATION is MCU-padded like decode_scaled's, so a
-            // hypothetical driver overrun stays inside our buffer (same insurance argument).
-            let (w, h) = (fw as usize, fh as usize);
-            let cw = (w + dx - 1) / dx;
-            let ch = (h + dy - 1) / dy;
-            let (y_len, c_len) = (w * h, cw * ch);
-            let total = y_len + 2 * c_len;
-            let (w_mcu, h_mcu) = ((w + 15) / 16 * 16, (h + 15) / 16 * 16);
-            let alloc = w_mcu * h_mcu + 2 * ((w_mcu / dx + 16) * (h_mcu / dy + 16));
-            if !self.ensure_dev(alloc.max(total)) {
-                restore(self);
-                return None;
-            }
-            let base = self.dev_buf as *mut u8;
-            let mut img = NvjpegImage {
-                channel: [base, base.add(y_len), base.add(y_len + c_len), ptr::null_mut()],
-                pitch: [w, cw, cw, 0],
-            };
-            if (self.api.decode_jpeg)(
-                self.handle,
-                self.decoder,
-                self.state,
-                self.stream,
-                &mut img,
-                self.params,
-                ptr::null_mut(),
-            ) != 0
-            {
-                restore(self);
-                return None;
-            }
-            // v0.7.3 GF4: same as decode_scaled — a fault surfacing at synchronize means
-            // dev_buf holds stale planes; restore the shared params' RGBI format on this
-            // early-return too (mirrors the other `return None` sites in this fn).
-            if (self.api.cuda_stream_synchronize)(ptr::null_mut()) != 0 {
-                restore(self);
-                return None;
-            }
-            // Three per-plane device→host copies from the packed buffer offsets.
-            let mut y = vec![0u8; y_len];
-            let mut cb = vec![0u8; c_len];
-            let mut cr = vec![0u8; c_len];
-            let copy = |dst: &mut [u8], off: usize| -> bool {
-                (self.api.cuda_memcpy)(
-                    dst.as_mut_ptr() as *mut c_void,
-                    (self.dev_buf as *const u8).add(off) as *const c_void,
-                    dst.len(),
-                    CUDA_MEMCPY_DEVICE_TO_HOST,
-                ) == 0
-            };
-            let ok = copy(&mut y, 0) && copy(&mut cb, y_len) && copy(&mut cr, y_len + c_len);
-            restore(self);
-            if !ok {
-                return None;
-            }
-            Some(YuvFrame { y, cb, cr, w: fw, h: fh, cw: cw as u32, ch: ch as u32 })
+            let [y, cb, cr] = receive_yuv_planes(
+                self.api.host_pin,
+                || Ok([host_buffer(first, "y")?, host_buffer(chroma, "cb")?, host_buffer(chroma, "cr")?]),
+                sync, copy,
+            )?;
+            Ok(DecodedPixels::PlanarYuv { y, cb, cr, w, h, cw, ch })
         }
     }
 
@@ -630,22 +631,21 @@ impl NvjpegContext {
     }
 
     /// Ensure the device output buffer holds at least `need` bytes (grow-only).
-    unsafe fn ensure_dev(&mut self, need: usize) -> bool {
-        if need <= self.dev_cap && !self.dev_buf.is_null() {
-            return true;
-        }
+    unsafe fn ensure_dev(&mut self, need: usize) -> Result<(), DecodeError> {
+        #[cfg(any(test, feature = "routing-test-probe"))]
+        if REFUSE.get() == Some("device") { REFUSE.take(); return cuda(2); }
+        if need <= self.dev_cap && !self.dev_buf.is_null() { return Ok(()); }
         if !self.dev_buf.is_null() {
-            (self.api.cuda_free)(self.dev_buf);
-            self.dev_buf = ptr::null_mut();
+            let old = std::mem::replace(&mut self.dev_buf, ptr::null_mut());
             self.dev_cap = 0;
+            cuda((self.api.cuda_free)(old))?;
         }
-        let mut p: *mut c_void = ptr::null_mut();
-        if (self.api.cuda_malloc)(&mut p, need) != 0 {
-            return false;
-        }
+        let mut p = ptr::null_mut();
+        cuda((self.api.cuda_malloc)(&mut p, need))?;
+        if p.is_null() { return Err(DecodeError::Device); }
         self.dev_buf = p;
         self.dev_cap = need;
-        true
+        Ok(())
     }
 }
 
@@ -685,6 +685,88 @@ pub struct YuvFrame {
     pub ch: u32,
 }
 
+// Never return registered heap storage to Rust's allocator. If a failed driver cannot
+// release a registration even on retry, keep only those in-flight pages alive until
+// process exit and stop registering new ones. A refused registration uses pageable memory.
+static PINNING_FAILED: AtomicBool = AtomicBool::new(false);
+
+struct HostPlane {
+    bytes: Vec<u8>,
+    registration: Option<HostPin>,
+}
+
+impl HostPlane {
+    fn prepare(&mut self, pin: Option<HostPin>) -> bool {
+        // Avoid registration overhead on small planes. Registration commits the pages too.
+        if let Some(pin) = pin.filter(|_| self.bytes.len() >= 1 << 20) {
+            let status = unsafe { (pin.register)(self.bytes.as_mut_ptr().cast(), self.bytes.len(), 0) };
+            match status {
+                0 => {
+                    self.registration = Some(pin);
+                    return true;
+                }
+                // Invalid/overlapping range, allocation refused, already registered, or
+                // registration not permitted/supported. The pageable copy still works.
+                1 | 2 | 712 | 800 | 801 => {}
+                _ => return false, // may be an asynchronous device fault: the processor decodes
+            }
+        }
+        // A zeroed allocation can still be backed by demand-zero pages. Touch each one
+        // while the GPU decodes, including the last page of an unaligned allocation.
+        for byte in self.bytes.iter_mut().step_by(4096) {
+            unsafe { ptr::write_volatile(byte, 0) };
+        }
+        if let Some(last) = self.bytes.last_mut() {
+            unsafe { ptr::write_volatile(last, 0) };
+        }
+        true
+    }
+
+    fn release(&mut self) -> Result<(), DecodeError> {
+        let Some(pin) = self.registration.take() else { return Ok(()) };
+        let release = || unsafe { (pin.unregister)(self.bytes.as_ptr() as *mut c_void) };
+        // A runtime call can report an earlier asynchronous error. Retry before giving up;
+        // cudaErrorHostMemoryNotRegistered also confirms there is no registration left.
+        let status = release();
+        if status == 0 { return Ok(()); }
+        if status != 713 && !matches!(release(), 0 | 713) {
+            PINNING_FAILED.store(true, Ordering::Release);
+            std::mem::forget(std::mem::take(&mut self.bytes));
+        }
+        // Cleanup may have succeeded on retry, but a late driver fault invalidates this frame.
+        cuda(status)
+    }
+}
+
+impl Drop for HostPlane {
+    fn drop(&mut self) { let _ = self.release(); }
+}
+
+/// Finish an already submitted planar decode and copy its tightly packed device output.
+fn receive_yuv_planes(
+    pin: Option<HostPin>,
+    prepare: impl FnOnce() -> Result<[Vec<u8>; 3], DecodeError>,
+    synchronize: impl FnOnce() -> Result<(), DecodeError>,
+    mut copy: impl FnMut(&mut [u8], usize) -> Result<(), DecodeError>,
+) -> Result<[Vec<u8>; 3], DecodeError> {
+    // Preparation overlaps GPU work. Always drain the stream before returning,
+    // including when allocation of the second or third plane fails.
+    let mut planes = prepare().map(|buffers| buffers.map(|bytes| HostPlane { bytes, registration: None }));
+    let pin = pin.filter(|_| !PINNING_FAILED.load(Ordering::Acquire));
+    let prepared = planes.as_mut().is_ok_and(|p| p.iter_mut().all(|plane| plane.prepare(pin)));
+    let done = synchronize();
+    let mut planes = planes?;
+    done?;
+    if !prepared { return Err(DecodeError::Device); }
+    let mut offset = 0;
+    for plane in &mut planes {
+        copy(&mut plane.bytes, offset)?;
+        offset += plane.bytes.len();
+    }
+    for plane in &mut planes { plane.release()?; }
+    Ok(planes.map(|mut plane| std::mem::take(&mut plane.bytes)))
+}
+
 /// v0.9.1 (P5, PLAN §65): the nvJPEG implementor of `falcon_decode::ImageDecoder`. Bridges the CUDA
 /// hardware JPEG unit into the portable decode seam so the render workers call one trait for both the
 /// GPU and CPU paths (and a future macOS `ImageIODecoder` slots in the same way). Per-worker
@@ -703,9 +785,8 @@ pub struct YuvFrame {
 ///   * [`decode_full`](ImageDecoder::decode_full) — native RGBI **only** (never YUV): the ROI RGB
 ///     source buffer that `crop_region_norm` Lanczos-downscales per tile.
 ///
-/// Any inability to produce pixels (non-JPEG source, unreadable bytes, or the hardware unit rejecting
-/// the bitstream) is reported as [`DecodeError::Unsupported`] so the caller `.or_else`s onto the CPU
-/// decoder — fallback by return value, never `#[cfg]`.
+/// Only an unsupported layout tries another layout. Device failures go straight
+/// to the processor. A host memory refusal is terminal for this request.
 pub struct NvJpegDecoder {
     ctx: NvjpegContext,
     /// The app's runtime YUV latch (shared `Arc`); flips off if the fused GPU upload pipeline ever
@@ -713,10 +794,18 @@ pub struct NvJpegDecoder {
     yuv_enabled: Arc<AtomicBool>,
 }
 
+pub enum Request {
+    Detail { target: u32, yuv: bool },
+    Planes,
+    Rgb,
+}
+
 impl NvJpegDecoder {
     /// Wrap an already-initialised context (the app creates the context before wgpu, then hands it
     /// here) with the shared `yuv_enabled` latch.
     pub fn new(ctx: NvjpegContext, yuv_enabled: Arc<AtomicBool>) -> Self {
+        #[cfg(feature = "routing-test-probe")]
+        REFUSE.set(ctx.refuse_next);
         Self { ctx, yuv_enabled }
     }
 
@@ -725,28 +814,122 @@ impl NvJpegDecoder {
         NvjpegContext::new().map(|ctx| Self::new(ctx, yuv_enabled))
     }
 
-    /// v0.9.66 — [`ImageDecoder::decode_scaled`] WITHOUT the planar-YUV attempt.
-    ///
-    /// The session latch (`yuv_enabled`) lives in this decoder because it is a property of the
-    /// GPU pipeline. The other half of the same answer is PER FILE and cannot: `support::yuv_refused`
-    /// is the UPLOAD's memory that the fused convert already refused THIS shot's planes once (dims
-    /// past the device's limit, or a short plane), so offering them again would refuse again and
-    /// loop (v0.8.167, L43 — a per-frame refusal must not de-arm the session). A decoder cannot know
-    /// that; the caller can, and this is the door it opens. Byte-identical to the RGBI half of
-    /// `decode_scaled` — same context call, same cap, same `Unsupported` on rejection.
-    pub fn decode_scaled_rgbi(
-        &mut self,
-        shot: &Shot,
-        target_long: u32,
+    /// Leave the same verified source with the worker on a recoverable miss.
+    /// A bad stream needs the CPU reader's normal truncation/corruption decision.
+    pub fn request<'a>(
+        &mut self, input: &mut Option<falcon_decode::CardJpeg<'a>>, shot: &'a Shot, storage: Vec<u8>,
+        mode: Request, cancelled: impl Fn() -> bool, after_read: impl FnOnce(),
+    ) -> Result<Option<DecodedPixels>, DecodeError> {
+        if cancelled() { return Err(DecodeError::Cancelled); }
+        if input.is_none() {
+            match falcon_decode::CardJpeg::open(shot, storage) {
+                Ok(source) => *input = Some(source),
+                Err(DecodeError::Unsupported) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        let source = input.as_mut().ok_or(DecodeError::Unsupported)?;
+        let result = match mode {
+            Request::Detail { target, yuv } => self.detail(source, target, yuv, &cancelled),
+            Request::Planes => self.attempt(source, 0, true, &cancelled, after_read),
+            Request::Rgb => self.attempt(source, 0, false, &cancelled, after_read),
+        };
+        match result {
+            Ok(pixels) => Ok(Some(pixels)),
+            Err(reason @ (DecodeError::Unsupported | DecodeError::Device)) => {
+                if cancelled() { return Err(DecodeError::Cancelled); }
+                source.verify()?;
+                if reason == DecodeError::Device { return Err(reason); }
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Try exactly one layout. The caller owns this input across YUV, RGB and
+    /// CPU fallback, and drops it as soon as the last decoder returns.
+    fn attempt(
+        &mut self, source: &mut falcon_decode::CardJpeg<'_>, target: u32, planar: bool,
+        cancelled: impl Fn() -> bool, after_read: impl FnOnce(),
     ) -> Result<DecodedPixels, DecodeError> {
-        if !shot.is_jpeg_source() {
+        if cancelled() { return Err(DecodeError::Cancelled); }
+        if planar && !self.yuv_enabled.load(Ordering::Relaxed) { return Err(DecodeError::Unsupported); }
+        layout::header(source, &cancelled)?;
+        let remaining = source.remaining();
+        let plan = self.ctx.inspect(source.buffered(), target, planar, remaining != 0)?;
+        // Native zoom keeps only the RGB source here. Detail also needs
+        // room to finish its RGB output after releasing large input storage.
+        let finish = if !planar && target > 0 {
+            falcon_decode::crop_work_bytes(plan.w, plan.h, (0., 0., 1., 1.), target)
+                .ok_or(DecodeError::Oom)?
+        } else { 0 };
+        self.ctx.room(&plan, source.additional().max(finish))?;
+        if cancelled() { return Err(DecodeError::Cancelled); }
+        let bytes = source.complete(&cancelled)?;
+        after_read();
+        if cancelled() { return Err(DecodeError::Cancelled); }
+        #[cfg(test)]
+        if REFUSE.get() == Some("unsupported") {
+            REFUSE.take();
             return Err(DecodeError::Unsupported);
         }
-        let bytes = falcon_decode::jpeg_bytes(shot).map_err(|_| DecodeError::Unsupported)?;
-        match self.ctx.decode_scaled(&bytes, target_long) {
-            Some((data, w, h)) => Ok(DecodedPixels::Rgb8 { data, w, h }),
-            None => Err(DecodeError::Unsupported),
+        let plan = if remaining != 0 {
+            // The full stream remains authoritative for support and FFI dimensions.
+            self.ctx.inspect(bytes, target, planar, false)?
+        } else { plan };
+        let result = self.ctx.submit(plan);
+        source.verify()?;
+        if cancelled() { return Err(DecodeError::Cancelled); }
+        result
+    }
+
+    fn detail(
+        &mut self, source: &mut falcon_decode::CardJpeg<'_>, target: u32,
+        yuv: bool, cancelled: impl Fn() -> bool,
+    ) -> Result<DecodedPixels, DecodeError> {
+        if yuv {
+            match self.attempt(source, target, true, &cancelled, || {}) {
+                Err(DecodeError::Unsupported) => {}
+                other => return other,
+            }
         }
+        self.attempt(source, target, false, cancelled, || {})
+    }
+
+    pub fn decode_scaled_reusing(
+        &mut self, shot: &Shot, target: u32, input: &mut Vec<u8>,
+    ) -> Result<DecodedPixels, DecodeError> {
+        let mut source = falcon_decode::CardJpeg::open(shot, std::mem::take(input))?;
+        let result = self.detail(&mut source, target, true, || false);
+        *input = reusable_input_storage(source.into_storage());
+        result
+    }
+
+    pub fn decode_scaled_rgbi(&mut self, shot: &Shot, target: u32) -> Result<DecodedPixels, DecodeError> {
+        let mut source = falcon_decode::CardJpeg::open(shot, Vec::new())?;
+        self.attempt(&mut source, target, false, || false, || {})
+    }
+
+    pub fn decode_full_observed(&mut self, shot: &Shot, after_read: impl FnOnce()) -> Result<DecodedPixels, DecodeError> {
+        let mut source = falcon_decode::CardJpeg::open(shot, Vec::new())?;
+        self.attempt(&mut source, 0, false, || false, after_read)
+    }
+
+    pub fn decode_yuv_observed(&mut self, shot: &Shot, after_read: impl FnOnce()) -> Result<DecodedPixels, DecodeError> {
+        let mut source = falcon_decode::CardJpeg::open(shot, Vec::new())?;
+        self.attempt(&mut source, 0, true, || false, after_read)
+    }
+}
+
+pub fn reusable_input_storage(mut bytes: Vec<u8>) -> Vec<u8> {
+    // A short file in a burst still needs the larger buffer for its next neighbour.
+    // Larger inputs decode at their normal size but only occupy RAM for their own job.
+    const MAX_SPARE_BYTES: usize = 32 << 20;
+    if bytes.capacity() <= MAX_SPARE_BYTES {
+        bytes.clear();
+        bytes
+    } else {
+        Vec::new()
     }
 }
 
@@ -756,65 +939,20 @@ impl ImageDecoder for NvJpegDecoder {
     }
 
     fn probe_dims(&mut self, shot: &Shot) -> Option<(u32, u32)> {
-        // nvJPEG has no header-only probe of its own; dims are format-derived, so delegate to the
-        // shared free function (identical to the CPU decoder's probe).
+        // The shared probe also handles non-JPEG pictures and name mismatches.
         falcon_decode::source_dimensions(shot)
     }
 
     fn decode_scaled(&mut self, shot: &Shot, target_long: u32) -> Result<DecodedPixels, DecodeError> {
-        if !shot.is_jpeg_source() {
-            return Err(DecodeError::Unsupported); // PNG/TIFF/HEIC/… → CPU
-        }
-        let bytes = falcon_decode::jpeg_bytes(shot).map_err(|_| DecodeError::Unsupported)?;
-        // Planar-YUV first: `target_long` is the max-long cap (0 = native, no cap). None ⇒ oversized
-        // source or exotic SOF → the RGBI path below.
-        if self.yuv_enabled.load(Ordering::Relaxed) {
-            if let Some(f) = self.ctx.decode_full_yuv(&bytes, target_long) {
-                return Ok(DecodedPixels::PlanarYuv {
-                    y: f.y, cb: f.cb, cr: f.cr, w: f.w, h: f.h, cw: f.cw, ch: f.ch,
-                });
-            }
-        }
-        // RGBI, on-device-scaled to ≈ `target_long` (0 = native). None ⇒ hardware rejected the
-        // bitstream (e.g. progressive / arch-mismatch) → caller falls to CPU.
-        match self.ctx.decode_scaled(&bytes, target_long) {
-            Some((data, w, h)) => Ok(DecodedPixels::Rgb8 { data, w, h }),
-            None => Err(DecodeError::Unsupported),
-        }
+        self.decode_scaled_reusing(shot, target_long, &mut Vec::new())
     }
 
     fn decode_full(&mut self, shot: &Shot) -> Result<DecodedPixels, DecodeError> {
-        if !shot.is_jpeg_source() {
-            return Err(DecodeError::Unsupported);
-        }
-        let bytes = falcon_decode::jpeg_bytes(shot).map_err(|_| DecodeError::Unsupported)?;
-        // Native RGBI (no YUV) — the ROI RGB source buffer.
-
-        match self.ctx.decode_scaled(&bytes, 0) {
-            Some((data, w, h)) => Ok(DecodedPixels::Rgb8 { data, w, h }),
-            None => Err(DecodeError::Unsupported),
-        }
+        self.decode_full_observed(shot, || {})
     }
 
     fn decode_yuv(&mut self, shot: &Shot) -> Result<DecodedPixels, DecodeError> {
-        if !shot.is_jpeg_source() {
-            return Err(DecodeError::Unsupported); // PNG/TIFF/HEIC/… → RGB source route
-        }
-        let bytes = falcon_decode::jpeg_bytes(shot).map_err(|_| DecodeError::Unsupported)?;
-        // "Planar YUV or nothing" (the ROI YUV tile route's real contract): call ONLY
-        // decode_full_yuv, honouring the same `yuv_enabled` latch decode_scaled uses. There is NO
-        // RGBI fallthrough — a YUV miss (gray / single-component / exotic-SOF JPEG, or the latch off)
-        // returns Unsupported, restoring the old cheap `decode_full_yuv(&bytes, 0)?` bail: decode_full_yuv
-        // rejects at the SOF parse (sof_y_sampling) BEFORE any pixel decode, so no wasted full-res
-        // RGBI decode + no w*h*3 transient. `0` = native, no cap (the ROI source is always full-res).
-        if self.yuv_enabled.load(Ordering::Relaxed) {
-            if let Some(f) = self.ctx.decode_full_yuv(&bytes, 0) {
-                return Ok(DecodedPixels::PlanarYuv {
-                    y: f.y, cb: f.cb, cr: f.cr, w: f.w, h: f.h, cw: f.cw, ch: f.ch,
-                });
-            }
-        }
-        Err(DecodeError::Unsupported)
+        self.decode_yuv_observed(shot, || {})
     }
 }
 
@@ -822,37 +960,7 @@ impl ImageDecoder for NvJpegDecoder {
 /// the chroma-plane divisors for standard files whose chroma components are 1×1
 /// (422 → (2,1), 420 → (2,2), 444 → (1,1)). None for gray / nonstandard chroma.
 pub fn sof_y_sampling(jpeg: &[u8]) -> Option<(usize, usize)> {
-    let mut i = 2usize;
-    while i + 4 <= jpeg.len() {
-        if jpeg[i] != 0xFF {
-            i += 1;
-            continue;
-        }
-        let m = jpeg[i + 1];
-        if m == 0xD8 || (0xD0..=0xD7).contains(&m) {
-            i += 2;
-            continue;
-        }
-        let seg = ((jpeg[i + 2] as usize) << 8) | jpeg[i + 3] as usize;
-        if matches!(m, 0xC0 | 0xC1 | 0xC2) {
-            let n = *jpeg.get(i + 9)? as usize;
-            if n < 3 {
-                return None; // grayscale — no chroma planes to size
-            }
-            // components: [id, h<<4|v, quant] × n, starting at i+10
-            let y = *jpeg.get(i + 11)?;
-            let (h, v) = ((y >> 4) as usize, (y & 15) as usize);
-            // require standard 1×1 chroma so the divisor model holds
-            for c in 1..n {
-                if *jpeg.get(i + 11 + c * 3)? != 0x11 {
-                    return None;
-                }
-            }
-            return (h >= 1 && v >= 1).then_some((h, v));
-        }
-        i += 2 + seg;
-    }
-    None
+    layout::sampling(jpeg)
 }
 
 /// Choose an nvJPEG scale factor (0=1/1, 1=1/2, 2=1/4, 3=1/8) so the scaled long
@@ -867,7 +975,115 @@ fn scale_factor(full_long: u32, target: u32) -> c_int {
 
 #[cfg(test)]
 mod tests {
-    use super::{scale_factor, sof_y_sampling};
+    use super::{scale_factor, sof_y_sampling, DecodeError};
+    fn transfer(ok: bool) -> Result<(), DecodeError> {
+        ok.then_some(()).ok_or(DecodeError::Device)
+    }
+
+    #[test]
+    fn a_shorter_input_keeps_the_browse_buffer_but_an_oversized_input_releases_it() {
+        let mut bytes = Vec::with_capacity(8192);
+        bytes.resize(1024, 0);
+        let address = bytes.as_ptr();
+        let empty = super::reusable_input_storage(bytes);
+        assert!(empty.is_empty());
+        assert_eq!(empty.as_ptr(), address, "a shorter JPEG must not restart the allocation cycle");
+        assert_eq!(super::reusable_input_storage(vec![0; (32 << 20) + 1]).capacity(), 0);
+    }
+
+    #[test]
+    fn prepare_yuv_destinations_during_decode_and_copy_only_a_completed_picture() {
+        use std::cell::Cell;
+        let waiting = Cell::new(true);
+        let source: Vec<u8> = (0..10_003).map(|i| (i % 251) as u8).collect();
+        for success in [false, true] {
+            waiting.set(true);
+            let planes = super::receive_yuv_planes(
+                None,
+                || {
+                    assert!(waiting.get(), "host preparation must overlap the pending decode");
+                    Ok([vec![255; 9_001], vec![255; 501], vec![255; 501]])
+                },
+                || { waiting.set(false); transfer(success) },
+                |plane, offset| {
+                    assert!(success && !waiting.get(), "never copy unfinished device output");
+                    assert!(plane.iter().step_by(4096).all(|&b| b == 0));
+                    assert_eq!(plane.last(), Some(&0));
+                    plane.copy_from_slice(&source[offset..offset + plane.len()]);
+                    Ok(())
+                },
+            );
+            if success {
+                let [y, cb, cr] = planes.unwrap();
+                assert_eq!(y, source[..9_001]);
+                assert_eq!(cb, source[9_001..9_502]);
+                assert_eq!(cr, source[9_502..]);
+            } else {
+                assert!(planes.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn direct_download_releases_only_its_own_registrations_on_every_exit() {
+        use std::cell::{Cell, RefCell};
+        use super::{c_uint, c_void, HostPin};
+        thread_local! {
+            static ACTIVE: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+            static ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+            static RELEASES: Cell<usize> = const { Cell::new(0) };
+            static PIN_ERROR: Cell<i32> = const { Cell::new(0) };
+            static RELEASE_ERROR: Cell<bool> = const { Cell::new(false) };
+        }
+        unsafe extern "C" fn register(p: *mut c_void, _: usize, _: c_uint) -> i32 {
+            let n = ATTEMPTS.get();
+            ATTEMPTS.set(n + 1);
+            // The second plane: 2 = CUDA cannot lock it (pageable copy), 999 = a device fault.
+            if n == 1 && PIN_ERROR.get() != 0 { return PIN_ERROR.get(); }
+            ACTIVE.with_borrow_mut(|v| v.push(p as usize));
+            0
+        }
+        unsafe extern "C" fn unregister(p: *mut c_void) -> i32 {
+            RELEASES.set(RELEASES.get() + 1);
+            if RELEASE_ERROR.replace(false) { return 999; }
+            ACTIVE.with_borrow_mut(|v| {
+                if let Some(i) = v.iter().position(|&v| v == p as usize) {
+                    v.remove(i);
+                    0
+                } else { 713 }
+            })
+        }
+        for (ready, copies, late_error, pin_error) in [
+            (false, 0, false, 0), (true, 0, false, 999), (true, 2, false, 0), (true, 3, false, 0),
+            (true, 3, true, 0), (true, 3, false, 2),
+        ] {
+            // A fault stops at the second plane; a refusal leaves that plane pageable.
+            let registered = match pin_error { 999 => 1, 2 => 2, _ => 3 };
+            PIN_ERROR.set(pin_error);
+            ATTEMPTS.set(0);
+            RELEASES.set(0);
+            RELEASE_ERROR.set(late_error);
+            let mut n = 0;
+            let result = super::receive_yuv_planes(
+                Some(HostPin { register, unregister }),
+                || Ok(std::array::from_fn(|_| vec![0; 1 << 20])),
+                || {
+                    assert_eq!(ACTIVE.with_borrow(Vec::len), registered, "register before waiting");
+                    transfer(ready)
+                },
+                |plane, _| {
+                    assert!(ready);
+                    assert_eq!(ACTIVE.with_borrow(|v| v.contains(&(plane.as_ptr() as usize))), pin_error == 0 || n != 1);
+                    n += 1;
+                    transfer(copies == 3 || n < copies)
+                },
+            );
+            assert_eq!(n, copies);
+            assert_eq!(result.err(), (copies != 3 || late_error).then_some(super::DecodeError::Device));
+            assert!(ACTIVE.with_borrow(Vec::is_empty));
+            assert_eq!(RELEASES.get(), registered + usize::from(late_error));
+        }
+    }
 
     #[test]
     fn scale_factor_picks_nearest_power_of_two() {
@@ -919,3 +1135,6 @@ mod tests {
         assert_eq!(sof_y_sampling(&color420), Some((2, 2)), "standard 4:2:0 SOF sizes to (2, 2)");
     }
 }
+
+#[cfg(test)]
+mod routing_tests;

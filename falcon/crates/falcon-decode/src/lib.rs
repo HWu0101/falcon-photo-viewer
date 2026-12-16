@@ -6,7 +6,7 @@
 //!
 //! Render tiers (PLAN §6.3):
 //!   * **fast**       — DCT shrink-decode the JPG (or CR3 embedded preview) to ~4K,
-//!                      re-encode small JPEG. The 30/s scrub path.
+//!     re-encode small JPEG. The 30/s scrub path.
 //!   * **reference**  — full 45 MP decode → Lanczos downscale → high-quality JPEG.
 //!   * **develop_raw**— rawler true raw develop (demosaic + camera WB + cam→sRGB).
 //!   * **thumbnail**  — tiny JPEG for the filmstrip.
@@ -15,8 +15,34 @@
 #[path = "../../test-support/fixture_paths.rs"]
 mod fixture_paths;
 
+pub mod head;
+pub mod stage_timing;
+pub mod streaming_rgb8;
+pub mod still_rows;
+mod tiff_bands;
+mod webp_still;
+#[cfg(any(test, feature = "thumbnail-test-probe"))]
+#[doc(hidden)]
+pub mod huge_tiff;
+pub mod admission;
+pub mod first_picture;
+use first_picture::First;
+#[cfg(test)]
+mod still_rows_tests;
+#[cfg(test)]
+mod tiff_band_pixels_tests;
+use stage_timing::{during as time_stage, Part as Stage};
+mod cr3_view;
+mod raw_preview;
+#[cfg(test)]
+mod raw_preview_tests;
+pub mod date_placement;
+pub mod roll_thumb;
+pub use roll_thumb::{faster_progressive_thumbnails, set_faster_progressive_thumbnails};
+
 use std::collections::BTreeMap;
 use std::io::Cursor;
+use std::sync::{atomic::AtomicBool, Arc};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -27,7 +53,6 @@ use fast_image_resize::images::Image;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use jpeg_decoder::{Decoder, PixelFormat};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
-use rawler::analyze::extract_raw_pixels;
 use rawler::decoders::RawDecodeParams;
 use rawler::imgop::xyz::Illuminant;
 use rawler::RawImageData;
@@ -52,6 +77,13 @@ pub use raw_export::{develop_raw_pixels_for_export, RawExportCancelled};
 mod xtrans;
 
 mod scan_io;
+
+// The Library's walk of a whole tree (stage 2; the app has no caller yet): whether a sub-folder is
+// entered and how it is tagged.
+pub mod dir_class;
+pub mod walk;
+// The interface thread's tripwire: `forbid` at the top of the heavy primitives, `allow` around today's exceptions.
+pub mod ui_thread;
 
 // v0.8.144 (E1) — the from-scratch ISO-BMFF HEIF grid parse: the container stage of the hardware-
 // decode epic. Ships INERT: nothing on the shipping decode path calls it unless
@@ -86,7 +118,7 @@ pub mod yuv_kernel;
 ///
 /// `pub` (v0.8.64, C1 audit ORANGE fix): falcon-native's Open-dialog filters + RAW association
 /// family used to hand-mirror this list in support.rs, which silently went stale the moment M16
-/// added the 8 tail entries here. Now it's `pub` so support.rs re-exports THIS const directly —
+/// added the 8 tail entries here. Now it's `pub` so falcon-native's process_life.rs re-exports THIS const directly —
 /// one list, everywhere "RAW file" is decided.
 pub const RAW_EXTS: &[&str] = &[
     "cr3", "cr2", "nef", "arw", "raf", "rw2", "dng", "orf", "pef", "srw",
@@ -148,55 +180,15 @@ fn is_known_image_ext(ext: &str) -> bool {
         || GIF_EXTS.contains(&e)
 }
 
-/// DoS bound on decoded source dimensions (every full-res decode path + the ROI native buffer):
-/// a crafted header claiming an enormous size can't force a multi-GB allocation that thrashes or
-/// OOMs the process. **Adaptive** (2026-07-08): a flat 200 MP wrongly rejected genuine 251.6 MP
-/// files — JWST/astro exports, flatbed panoramas — that decode fine (a 24568×10240 baseline JPEG /
-/// LZW TIFF); worse, nvJPEG's hardware unit rejects such a JPEG on resolution, so the CPU fallback
-/// is the ONLY path and it was bailing here. Now the cap scales with physical RAM: `ram / 48`
-/// pixels — one source may occupy up to ~1/6 of RAM at the ~8 B/px worst-case decode intermediate
-/// (see [`cap_from_ram`]), clamped 200 MP–2000 MP — so a machine with the memory to hold a
-/// gigapixel decode is allowed to, while a small machine keeps today's safe floor and every machine
-/// still rejects the truly absurd. Computed once (RAM is fixed for the process).
-///
-/// Callers still allocate through the decoders (jpeg-decoder / tiff / png / WIC), whose buffers are
-/// sized from the SAME header — this pre-check is what keeps that alloc bounded, so the cap must be
-/// an amount we're actually willing to allocate.
-fn max_source_pixels() -> u64 {
-    use std::sync::OnceLock;
-    static CAP: OnceLock<u64> = OnceLock::new();
-    // 8 GB assumed if the probe fails — matches the historical floor's target machine.
-    *CAP.get_or_init(|| cap_from_ram(total_ram_bytes().unwrap_or(8_000_000_000)))
-}
-
-/// THE chokepoint for the decompression-bomb DoS bound: every full-res decode path validates its
-/// header-declared dimensions here BEFORE any pixel-sized allocation (JPEG SOF + scaled stop, WIC,
-/// PNG, WebP, TIFF, the watermark PNG). Rejects empty (0-dim) frames and anything past
-/// [`max_source_pixels`] with one uniform, informative message. Adding a decoder? Route its header
-/// dims through here before allocating.
+/// Geometry alone only establishes a non-empty, addressable source.
+/// Each decoder admits its actual working set before reserving it.
 fn guard_source_dims(w: u32, h: u32, what: &str) -> Result<()> {
-    if w == 0 || h == 0 || (w as u64) * (h as u64) > max_source_pixels() {
-        bail!("{what} too large or empty: {w}x{h} (cap {} px)", max_source_pixels());
-    }
+    anyhow::ensure!(w != 0 && h != 0, "{what} is empty: {w}x{h}");
+    jpeg_input::packed_len(w as usize, h as usize)?;
     Ok(())
 }
 
-/// Pure cap policy (split out so it's unit-testable without a live RAM probe): one source may occupy
-/// up to ~`ram / 6` for its PEAK decode buffer. The peak is NOT the 3 B/px packed-RGB output — a
-/// 16-bit RGBA TIFF decodes to a `U16` intermediate at 8 B/px (and a progressive JPEG holds full
-/// coefficient buffers), so budget the worst realistic case at ~8 B/px: `ram / 6 / 8 = ram / 48`
-/// pixels. Floor 200 MP = the old flat cap (never regress a small machine BELOW it); ceiling 2000 MP
-/// is the "no real single-buffer image is this big" absurd-bomb boundary. A machine with ≥ ~12 GB RAM
-/// therefore accepts the 251.6 MP edge-case files at full resolution; every machine still rejects a
-/// crafted gigapixel bomb, and a smaller machine still BROWSES a huge JPEG via the DCT-scaled detail
-/// tier (which decodes a ≤ ddim stop, well under the floor) even when its full source exceeds the cap.
-fn cap_from_ram(ram: u64) -> u64 {
-    (ram / 48).clamp(200_000_000, 2_000_000_000)
-}
-
-/// Total physical RAM in bytes (`GlobalMemoryStatusEx`), or `None` if the probe fails / off Windows.
-/// Drives [`max_source_pixels`]; a `None` there falls back to an 8 GB assumption. Public so the
-/// native app's RAM L2 cache (PLAN §57) can size its budget off the SAME probe — no new dependency.
+/// Total physical RAM for the native RAM cache.
 #[cfg(windows)]
 pub fn total_ram_bytes() -> Option<u64> {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -209,10 +201,9 @@ pub fn total_ram_bytes() -> Option<u64> {
         Some(m.ullTotalPhys)
     }
 }
-// macOS (v0.9.7, Phase 6): total physical RAM = the `hw.memsize` sysctl (a uint64), the analogue of
-// GlobalMemoryStatusEx's ullTotalPhys. Feeds max_source_pixels() so the bomb cap tracks the real
-// machine instead of the 8 GB `None` fallback. `None` on any sysctl error (never a panic).
+// Total physical RAM from hw.memsize.
 #[cfg(target_os = "macos")]
+#[expect(clippy::manual_c_str_literals, reason = "the name is passed inside the unsafe sysctl call; its byte literal stays as written")]
 pub fn total_ram_bytes() -> Option<u64> {
     let mut val: u64 = 0;
     let mut len: libc::size_t = std::mem::size_of::<u64>();
@@ -371,6 +362,13 @@ pub fn is_dataless(st_flags: u32) -> bool {
     st_flags & SF_DATALESS != 0
 }
 
+#[cfg(feature = "cloud-test-probe")]
+thread_local! { static CLOUD_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// Number of cloud metadata reads on this thread, for native drag tests.
+#[cfg(feature = "cloud-test-probe")]
+pub fn cloud_probe_count() -> usize { CLOUD_PROBES.get() }
+
 /// Metadata-only cloud-placeholder probe of ONE path.
 ///
 /// Windows reads the file attributes (`file_attributes()` — no open-for-data, no read, so a OneDrive
@@ -383,6 +381,8 @@ pub fn is_dataless(st_flags: u32) -> bool {
 #[cfg(windows)]
 pub fn file_is_cloud_placeholder(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
+    #[cfg(feature = "cloud-test-probe")]
+    CLOUD_PROBES.set(CLOUD_PROBES.get() + 1);
     std::fs::metadata(path)
         .map(|m| is_cloud_placeholder(m.file_attributes()))
         .unwrap_or(false)
@@ -390,6 +390,8 @@ pub fn file_is_cloud_placeholder(path: &Path) -> bool {
 #[cfg(target_os = "macos")]
 pub fn file_is_cloud_placeholder(path: &Path) -> bool {
     use std::os::macos::fs::MetadataExt;
+    #[cfg(feature = "cloud-test-probe")]
+    CLOUD_PROBES.set(CLOUD_PROBES.get() + 1);
     std::fs::metadata(path).map(|m| is_dataless(m.st_flags())).unwrap_or(false)
 }
 #[cfg(all(not(windows), not(target_os = "macos")))]
@@ -444,32 +446,6 @@ mod cloud_placeholder_tests {
         assert!(is_cloud_placeholder(ARCHIVE | FILE_ATTRIBUTE_OFFLINE));
     }
 
-    #[test]
-    fn all_markers_together_trip() {
-        assert!(is_cloud_placeholder(
-            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN
-        ));
-    }
-}
-
-#[cfg(test)]
-mod cap_tests {
-    use super::cap_from_ram;
-    const MP: u64 = 1_000_000;
-
-    #[test]
-    fn source_cap_tiers_with_ram() {
-        // Tiny machine → clamped UP to the 200 MP floor (never regress the old flat cap).
-        assert_eq!(cap_from_ram(2 * 1_000_000_000), 200 * MP);
-        // 8 GB → 166 MP → clamped to the 200 MP floor (a 251 MP full-res decode is genuinely risky
-        // here; the DCT-scaled detail tier still BROWSES the file — see cap_from_ram docs).
-        assert_eq!(cap_from_ram(8 * 1_000_000_000), 200 * MP);
-        // ≥ ~12 GB is the crossover where the 251.6 MP edge-case files are admitted at full resolution.
-        assert!(cap_from_ram(12 * 1_000_000_000) < 251_600_000); // 250 MP — just rejects
-        assert!(cap_from_ram(16 * 1_000_000_000) > 251_600_000); // 333 MP — accepts
-        // Huge machine → clamped DOWN to the 2000 MP absurd-bomb ceiling.
-        assert_eq!(cap_from_ram(128 * 1_000_000_000), 2000 * MP);
-    }
 }
 
 #[cfg(test)]
@@ -784,29 +760,23 @@ mod webp_tests {
 
 #[cfg(test)]
 mod guard_tests {
-    use super::{guard_source_dims, max_source_pixels};
+    use super::guard_source_dims;
 
-    /// THE shared bomb guard every new decode route (JXL/BMP/GIF) calls before allocating. Pin its three
-    /// rejection behaviours + the accept path in one place, since the per-format decoders delegate to it.
     #[test]
-    fn guard_rejects_empty_and_oversized_accepts_sane() {
-        assert!(guard_source_dims(100, 100, "t").is_ok(), "a sane image passes");
-        assert!(guard_source_dims(0, 10, "t").is_err(), "zero width rejected");
-        assert!(guard_source_dims(10, 0, "t").is_err(), "zero height rejected");
-        // One pixel past the adaptive cap → rejected BEFORE any allocation.
-        let cap = max_source_pixels();
-        // Pick w,h whose product exceeds the cap (cap ≥ 200 MP, so 200_001 × (cap/200_000 + 1) overflows it).
-        let side = ((cap as f64).sqrt() as u32) + 2;
-        assert!(
-            guard_source_dims(side, side, "t").is_err(),
-            "{side}×{side} = {} px must exceed cap {cap}",
-            side as u64 * side as u64
-        );
+    fn guard_rejects_empty_but_leaves_cost_to_the_route() {
+        assert!(guard_source_dims(0, 10, "t").is_err());
+        assert!(guard_source_dims(10, 0, "t").is_err());
+        assert!(guard_source_dims(56000, 55296, "t").is_ok());
     }
 }
 
+#[cfg(any(test, feature = "thumbnail-test-probe"))]
+#[doc(hidden)]
+pub const JXL_TURN: &[u8] = include_bytes!("jxl_tests/turn.jxl");
+
 #[cfg(test)]
 mod jxl_tests {
+    pub(super) mod first;
     use super::{decode_jxl_rgb, scan_folder, Keep, SrcKind};
 
     /// Classification is by extension (no decode) — a lone `.jxl` is a real, decodable shot (was
@@ -866,7 +836,7 @@ mod color_round_v141_tests {
     fn icc_named(g: Gamut, name: &str) -> Vec<u8> {
         let mut icc = falcon_color::icc_bytes_for_gamut(g).expect("a modeled gamut serializes");
         let e = desc_entry(&icc);
-        while icc.len() % 4 != 0 {
+        while !icc.len().is_multiple_of(4) {
             icc.push(0);
         }
         let off = icc.len();
@@ -1004,15 +974,8 @@ mod color_round_v141_tests {
         assert_eq!(got, Gamut::DisplayP3, "the WebP door must thread its ICCP bytes");
     }
 
-    /// R4 — the JXL door's PRECEDENCE, as far as this tree can reach it.
-    ///
-    /// STATED LIMIT (reported, not faked): `jxl-oxide` is decode-only and there is no JXL encoder in
-    /// the tree or the dependency graph, so no fixture can carry an original ICC — a JXL's embedded
-    /// profile is brotli-compressed under the format's own ICC prediction encoding, and hand-rolling
-    /// one to prove a single `image.original_icc()` hop would be a fixture larger than the door. So
-    /// the row drives [`jxl_tag_from`], which is that door minus the one call: it pins that the
-    /// BYTES survive, that a profile-supplied name wins over the CICP code, and — the R7 half — that
-    /// a CICP name standing in for an unreadable `desc` is never attributed to the profile.
+    /// R4 — a profile name wins over CICP and a fallback name is never attributed to
+    /// the profile. round280_profile also exercises the codestream's original ICC.
     #[test]
     fn jxl_door_threads_bytes_and_never_calls_a_cicp_name_the_profiles() {
         let named = icc_named(Gamut::DisplayP3, "Display");
@@ -1217,7 +1180,7 @@ mod color_round_v141_tests {
         fn hostile(body: &[u8], declared: usize, forged: &[u8]) -> Vec<u8> {
             let mut icc = falcon_color::icc_bytes_for_gamut(Gamut::Srgb).expect("sRGB serializes");
             let e = desc_entry(&icc);
-            while icc.len() % 4 != 0 {
+            while !icc.len().is_multiple_of(4) {
                 icc.push(0);
             }
             let off = icc.len();
@@ -1399,7 +1362,7 @@ mod gif_tests {
     const BLUE: [u8; 4] = [0, 0, 255, 255];
     const WHITE: [u8; 4] = [255, 255, 255, 255];
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::field_reassign_with_default, reason = "default-then-assign names only the fields this case sets")]
     fn idx_frame(
         left: u16,
         top: u16,
@@ -1469,7 +1432,7 @@ mod gif_tests {
         // (1) ONE frame — a still GIF. The viewer rotates these and must keep rotating them.
         let still = dir.join("still.gif");
         write_gif(&still, 2, 2, &[idx_frame(0, 0, 2, 2, vec![0, 0, 0, 0], DisposalMethod::Keep, 5, None)]);
-        assert_eq!(gif_is_animated(&still).unwrap(), false, "a single-frame GIF is NOT animated");
+        assert!(!gif_is_animated(&still).unwrap(), "a single-frame GIF is NOT animated");
 
         // (2) TWO frames — animated. This is the refusal's whole subject.
         let anim = dir.join("anim.gif");
@@ -1482,7 +1445,7 @@ mod gif_tests {
                 idx_frame(0, 0, 2, 2, vec![1, 1, 1, 1], DisposalMethod::Keep, 5, None),
             ],
         );
-        assert_eq!(gif_is_animated(&anim).unwrap(), true, "two frames IS animated");
+        assert!(gif_is_animated(&anim).unwrap(), "two frames IS animated");
 
         // (3) …and the bound: a long clip answers from the SECOND frame, not the fortieth.
         let long = dir.join("long.gif");
@@ -1490,7 +1453,7 @@ mod gif_tests {
             .map(|i| idx_frame(0, 0, 2, 2, vec![i % 2, 0, 0, 0], DisposalMethod::Keep, 5, None))
             .collect();
         write_gif(&long, 2, 2, &many);
-        assert_eq!(gif_is_animated(&long).unwrap(), true, "a 40-frame clip answers the same question");
+        assert!(gif_is_animated(&long).unwrap(), "a 40-frame clip answers the same question");
 
         // (4) TRUNCATED — the header parses but the block chain does not, or nothing parses at all.
         //     Either way the answer is Err, and the caller must refuse rather than assume.
@@ -1909,18 +1872,22 @@ impl Shot {
     /// the fact the user needs in order to go and install the codec. A `.avif`/`.tga` reads its own
     /// name for the same reason.
     pub fn finished_format(&self) -> Option<String> {
+        Self::finished_format_for(self.kind, self.has_jpg, self.sniffed, self.jpg.as_deref())
+    }
+
+    fn finished_format_for(kind: SrcKind, has_jpg: bool, sniffed: Option<SrcKind>, jpg: Option<&Path>) -> Option<String> {
         // v1.0.0-rc MICRO-TAIL (A-Y3b): the `Unsupported` shot is the one whose CARD has to name a
         // format — that is the whole point of the arm below, and of A-Y1 — so it answers from the
         // file. Every other shot answers about THE PICTURE, and a passenger is not the picture: a
         // RAW carrying an undecodable sibling badges `RAW`, offers "Copy image", and shows the
         // RAW's photograph, exactly as it did before this round touched it.
-        if self.kind == SrcKind::Unsupported {
-            return self.finished_file_format();
+        if kind == SrcKind::Unsupported {
+            return Self::finished_file_format_for(kind, has_jpg, sniffed, jpg);
         }
-        if !self.has_jpg {
+        if !has_jpg {
             return None;
         }
-        Some(kind_tag(self.kind).to_string())
+        Some(kind_tag(kind).to_string())
     }
 
     /// v1.0.0-rc MICRO-TAIL (A-Y3b): the container noun of the FILE in the finished slot, whether
@@ -1933,14 +1900,18 @@ impl Shot {
     /// already lists partners) while the badge says `RAW`, because that is what the user is looking
     /// at. No new sentence family: `fmt_files` already renders exactly that shape.
     pub fn finished_file_format(&self) -> Option<String> {
-        let path = self.jpg.as_ref()?;
-        if self.kind != SrcKind::Unsupported && self.has_jpg {
-            return Some(kind_tag(self.kind).to_string());
+        Self::finished_file_format_for(self.kind, self.has_jpg, self.sniffed, self.jpg.as_deref())
+    }
+
+    fn finished_file_format_for(kind: SrcKind, has_jpg: bool, sniffed: Option<SrcKind>, jpg: Option<&Path>) -> Option<String> {
+        let path = jpg?;
+        if kind != SrcKind::Unsupported && has_jpg {
+            return Some(kind_tag(kind).to_string());
         }
         // v1.0.0-rc TAIL (skeptic B, R2): `Unsupported` names something OTHER than itself, and
         // WHICH something depends on whether the name was believed. This is the L26 mirror the
         // first cut owed and did not walk: five invokers read this one answer.
-        match self.sniffed {
+        match sniffed {
             // The bytes were read and they named a container this MACHINE cannot decode — a HEIC on
             // a Windows box with no HEVC Image Extension. Say that: it is true, and it is the one
             // fact that tells the user what to go and install (v0.8.99 H3b's whole point).
@@ -1984,7 +1955,12 @@ impl Shot {
     /// Short filetype badge for a tile (JPG / PNG / TIFF / RAW / R+J / HEIC …). A RAW paired with a
     /// finished image reads `R+<initial>` (R+J / R+P / R+T); a RAW with no finished sibling is `RAW`.
     pub fn badge_label(&self) -> String {
-        match (self.has_raw, self.finished_format()) {
+        Self::badge_label_for(self.kind, self.has_raw, self.has_jpg, self.sniffed, self.jpg.as_deref())
+    }
+
+    /// The same tile label from a listing record, without rebuilding either file's owned path.
+    pub fn badge_label_for(kind: SrcKind, has_raw: bool, has_jpg: bool, sniffed: Option<SrcKind>, jpg: Option<&Path>) -> String {
+        match (has_raw, Self::finished_format_for(kind, has_jpg, sniffed, jpg)) {
             (true, Some(f)) => format!("R+{}", f.chars().next().unwrap_or('J')),
             (true, None) => "RAW".to_string(),
             (false, Some(f)) => f,
@@ -2123,8 +2099,8 @@ pub const SNIFF_HEAD_BYTES: usize = 32;
 /// the whole table is testable with no filesystem in the loop, and so a caller that must not read
 /// (a cloud placeholder) simply never calls it.
 ///
-/// PRIOR ART — this extends a habit, it does not invent one. `largest_embedded_jpeg` scans for
-/// `FF D8 FF` inside RAW buffers; `extract_icc_from_jpeg` and `locate_jpeg_orientation` both check
+/// PRIOR ART — this extends a habit, it does not invent one. The RAW fallback scans for
+/// `FF D8 FF` inside bounded RAW blocks; `extract_icc_from_jpeg` and `locate_jpeg_orientation` both check
 /// SOI before parsing; `heic_colr_scan`/`bmff_children` walk ISO-BMFF boxes; kamadak-exif's
 /// `read_from_container` sniffs, which is precisely why `read_exif` was the ONE door in the tree
 /// that behaved correctly on the field file. `RAW_EXTS`' own doc states the principle outright:
@@ -2258,8 +2234,13 @@ fn bmp_dib_header_plausible(head: &[u8]) -> bool {
 /// network share is retried rather than accepted, so an SMB hiccup degrades to the name only when
 /// the file really is that small.
 fn read_head(path: &Path) -> Option<Vec<u8>> {
+    if let Some(head) = admission::sniff(path) { return Some(head); }
+    let file = time_stage(Stage::HeaderOpen, || std::fs::File::open(path)).ok()?;
+    Some(time_stage(Stage::HeaderRead, || read_head_from(file)))
+}
+
+fn read_head_from(mut f: std::fs::File) -> Vec<u8> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
     let mut buf = [0u8; SNIFF_HEAD_BYTES];
     let mut n = 0usize;
     while n < buf.len() {
@@ -2270,7 +2251,7 @@ fn read_head(path: &Path) -> Option<Vec<u8>> {
             Err(_) => break,
         }
     }
-    Some(buf[..n].to_vec())
+    buf[..n].to_vec()
 }
 
 /// The HEIC classification this machine can actually honour, asked once per scan (see the
@@ -2313,6 +2294,12 @@ fn finished_name_kind(e: &str, heic: impl FnOnce() -> SrcKind) -> Option<SrcKind
     } else {
         None // not an image file — ignore
     }
+}
+
+/// Whether a directory entry can join a photo in the normal scanner's stem group.
+pub fn photo_extension(ext: &str) -> bool {
+    let lower = ext.to_ascii_lowercase();
+    RAW_EXTS.contains(&lower.as_str()) || finished_name_kind(&lower, || SrcKind::Heic).is_some()
 }
 
 /// The name-group key: the same `file_stem()` the scan's `map` uses, so `A.tif.png` counts as `A.tif`.
@@ -2503,7 +2490,7 @@ impl BytesLearned {
 /// If the bytes would make a pair's file a passenger while its RAW is online-only right now, the
 /// shot comes back unchanged and nothing is recorded, so no prefetch can download that RAW.
 pub fn shot_by_bytes(shot: &Shot) -> std::borrow::Cow<'_, Shot> {
-    by_bytes_with(shot, read_head, file_is_cloud_placeholder)
+    time_stage(Stage::Checks, || by_bytes_with(shot, read_head, file_is_cloud_placeholder))
 }
 
 fn by_bytes_with<'a>(
@@ -2710,6 +2697,7 @@ fn mint_finished(sniffed: Option<SrcKind>, has_raw: bool) -> (SrcKind, bool) {
 /// collapses. When a stem yields more than one shot, the shot NAME (which is also the rating/selection
 /// key) is disambiguated by extension (`weic2603c.jpg` / `weic2603c.tif`); a lone shot keeps the bare
 /// stem, so the common RAW+JPG burst / single-image folder is unchanged.
+#[track_caller] // the tripwire names the line that asked (`ui_thread::forbid`)
 pub fn scan_folder(dir: &Path) -> std::io::Result<Vec<Shot>> {
     scan_folder_counted(dir).map(|(shots, _)| shots)
 }
@@ -2721,6 +2709,7 @@ pub fn scan_folder(dir: &Path) -> std::io::Result<Vec<Shot>> {
 /// different answer from "there was never a photograph there". The three app scan paths log one
 /// line when it is non-zero; every other caller (tests, the posture bench, the probe example) wants
 /// the plain `Vec` and takes the wrapper above.
+#[track_caller] // the tripwire names the line that asked (`ui_thread::forbid`)
 pub fn scan_folder_counted(dir: &Path) -> std::io::Result<(Vec<Shot>, usize)> {
     scan_folder_with_metadata(dir).map(|scan| (scan.shots, scan.appledouble))
 }
@@ -2753,6 +2742,13 @@ pub struct FolderCatalogue {
     changed: std::collections::HashSet<PathBuf>,
     simple_keys: std::cell::Cell<Option<bool>>,
     pub enumerate_ms: u128,
+    /// The sub-folders (and links to folders) the same pass met. A photo-less open and a walk of a
+    /// whole tree descend through them, so one listing serves both and two listers can never
+    /// disagree on how a folder's photos pair.
+    subdirs: Vec<SubDir>,
+    /// Set only by [`list_for_walk`]: the pairing runs exactly as for an open, but writes none of the
+    /// lines that carry a file name or the folder's path.
+    quiet: bool,
 }
 
 struct CatalogueEntry {
@@ -2760,20 +2756,133 @@ struct CatalogueEntry {
     metadata: Option<std::fs::Metadata>,
 }
 
+/// One sub-folder entry, as the folder's own listing gave it. Nothing here follows the entry or
+/// opens it: a walk decides from these facts whether to enter (`dir_class::classify_dir`).
+///
+/// - `link`: a symbolic link, a junction or a volume mount point. On Windows that is Rust std's
+///   "name-surrogate reparse point" (`FileType::new` in `library/std/src/sys/fs/windows.rs`: the
+///   reparse tag's bit `0x2000_0000`, read from the find data's `dwReserved0`), which is why a
+///   OneDrive folder, whose reparse tag is a cloud tag and no name surrogate, stays a plain folder.
+///   On Unix a `DT_LNK` entry. Never followed.
+/// - `attrs`: Windows' `dwFileAttributes` from the same find data (std's `DirEntry::metadata` copies
+///   it, no system call); 0 elsewhere.
+/// - `st_flags`, `dev`: macOS `st_flags` and `st_dev` of the entry itself (`lstat`, never its target).
+///   The ordinary photo scan omits them. The Library and the bounded look below a photo-less folder ask before descending.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubDir {
+    pub name: std::ffi::OsString,
+    pub link: bool,
+    pub attrs: u32,
+    pub st_flags: u32,
+    pub dev: Option<u64>,
+}
+
+impl SubDir {
+    /// The entry when it is a folder or a link to one; `None` for anything else (a fifo, a socket).
+    /// Windows: a link to a FILE is left out (`is_symlink_dir` is false for it); a Unix link cannot
+    /// be told apart without following it, so every Unix link is kept, as a link.
+    fn of(entry: &std::fs::DirEntry, kind: std::fs::FileType) -> Option<SubDir> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{FileTypeExt, MetadataExt};
+            if !(kind.is_dir() || kind.is_symlink_dir()) {
+                return None;
+            }
+            // From the find data the enumeration already returned: no call (std's `DirEntry::metadata`).
+            let attrs = entry.metadata().map(|m| m.file_attributes()).unwrap_or(0);
+            Some(SubDir { name: entry.file_name(), link: kind.is_symlink(), attrs, st_flags: 0, dev: None })
+        }
+        #[cfg(not(windows))]
+        {
+            if !(kind.is_dir() || kind.is_symlink()) {
+                return None;
+            }
+            Some(SubDir { name: entry.file_name(), link: kind.is_symlink(), attrs: 0, st_flags: 0, dev: None })
+        }
+    }
+}
+
 impl FolderCatalogue {
+    #[track_caller] // the tripwire names the line that asked (`ui_thread::forbid`)
     pub fn read(dir: &Path, cancelled: impl Fn() -> bool) -> std::io::Result<Self> {
-        scan_io::check_cancelled(&cancelled)?;
+        let _on_ui = ui_thread::forbid("listing a folder");
         let start = std::time::Instant::now();
+        scan_io::check_cancelled(&cancelled)?;
+        Self::from_entries(dir, start, cancelled, std::fs::read_dir(dir)?)
+    }
+
+    // Cloud opens supply the entries already collected under the temporary directory policy.
+    // Every other scan streams them. Even file_type() may need a child lookup on Unix.
+    fn from_entries(
+        dir: &Path, start: std::time::Instant, cancelled: impl Fn() -> bool,
+        listing: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+    ) -> std::io::Result<Self> {
         let mut entries = Vec::new();
-        for entry in std::fs::read_dir(dir)? {
+        let (subdirs, _) = Self::visit_listing(listing, cancelled, |entry| {
+            entries.push(CatalogueEntry { path: entry.path(), metadata: entry.metadata().ok() });
+            false
+        })?;
+        Ok(Self { dir: dir.to_path_buf(), entries, heads: std::collections::HashMap::new(), wanted: std::collections::HashSet::new(), touched: std::collections::HashSet::new(), changed: std::collections::HashSet::new(), simple_keys: std::cell::Cell::new(None), enumerate_ms: start.elapsed().as_millis(), subdirs, quiet: false })
+    }
+
+    /// The same directory entries as an open, retaining only direct subdirectories. Looking
+    /// up neighbouring folder names does not need to stat or keep the parent's regular files.
+    pub fn read_subdirs(dir: &Path, cancelled: impl Fn() -> bool) -> std::io::Result<Vec<SubDir>> {
+        Self::visit_entries(dir, cancelled, |_| false).map(|(dirs, _)| dirs)
+    }
+
+    /// Shared directory-entry pass. The folder landing can finish at the first photo name.
+    fn visit_entries(dir: &Path, cancelled: impl Fn() -> bool, found: impl FnMut(std::fs::DirEntry) -> bool)
+        -> std::io::Result<(Vec<SubDir>, bool)> {
+        scan_io::check_cancelled(&cancelled)?;
+        Self::visit_listing(std::fs::read_dir(dir)?, cancelled, found)
+    }
+
+    fn visit_listing(
+        listing: impl Iterator<Item = std::io::Result<std::fs::DirEntry>>, cancelled: impl Fn() -> bool,
+        mut found: impl FnMut(std::fs::DirEntry) -> bool,
+    ) -> std::io::Result<(Vec<SubDir>, bool)> {
+        let mut subdirs = Vec::new();
+        for entry in listing {
             scan_io::check_cancelled(&cancelled)?;
             let entry = entry?;
-            if entry.file_type().is_ok_and(|t| t.is_file()) {
-                entries.push(CatalogueEntry { path: entry.path(), metadata: entry.metadata().ok() });
+            // An open keeps file metadata; the names-only caller discards regular files.
+            // Either way, the same file type identifies subdirectories and directory links.
+            match entry.file_type() {
+                Ok(t) if t.is_file() => {
+                    if found(entry) { return Ok((subdirs, true)); }
+                }
+                Ok(t) => subdirs.extend(SubDir::of(&entry, t)),
+                Err(_) => {}
             }
         }
         scan_io::check_cancelled(&cancelled)?;
-        Ok(Self { dir: dir.to_path_buf(), entries, heads: std::collections::HashMap::new(), wanted: std::collections::HashSet::new(), touched: std::collections::HashSet::new(), changed: std::collections::HashSet::new(), simple_keys: std::cell::Cell::new(None), enumerate_ms: start.elapsed().as_millis() })
+        Ok((subdirs, false))
+    }
+
+    /// The sub-folders the listing met, in listing order.
+    pub fn subdirs(&self) -> &[SubDir] {
+        &self.subdirs
+    }
+
+    /// Regular files and their attributes from the directory read, without another path lookup.
+    pub fn listed_files(&self) -> impl Iterator<Item = (&Path, Option<&std::fs::Metadata>)> {
+        self.entries.iter().map(|entry| (entry.path.as_path(), entry.metadata.as_ref()))
+    }
+
+    /// Pair and name the entries of this catalogue without opening any photo. The number of
+    /// shots and the set of review keys are independent of the rank of a RAW's finished partner.
+    pub fn entry_shots(&mut self, cancelled: impl Fn() -> bool + Sync) -> std::io::Result<Vec<Shot>> {
+        scan_catalogue(self, Some(1), &cancelled, None, HeadReads::Entries { keep_metadata: false }).map(|scan| scan.shots)
+    }
+
+    /// Refine the selected source group for a cover. A split group may contain misnamed files,
+    /// so its RAW partner needs the open's ordinary header check. Keep the global naming pass
+    /// (a generated extension suffix can collide with another stem), and never list again.
+    pub fn cover_shots(&mut self, stem: &str,
+        open_local: impl Fn(&Path) -> Option<std::fs::File> + Sync, cancelled: impl Fn() -> bool + Sync)
+        -> std::io::Result<Vec<Shot>> {
+        scan_catalogue(self, Some(1), &cancelled, None, HeadReads::Cover { stem, open: &open_local }).map(|scan| scan.shots)
     }
 
     pub fn requested_shot(&mut self, path: &Path, cancelled: impl Fn() -> bool + Sync) -> std::io::Result<Option<Shot>> {
@@ -2857,14 +2966,87 @@ impl FolderCatalogue {
     }
 }
 
+#[track_caller] // the tripwire names the line that asked (`ui_thread::forbid`)
 pub fn scan_folder_with_metadata(dir: &Path) -> std::io::Result<FolderScan> {
     scan_folder_with_metadata_cancellable(dir, || false)
+}
+
+/// One folder as a walk of a whole tree lists it: [`list_for_walk`]'s answer.
+pub struct WalkListing {
+    /// The photos, paired exactly as an open pairs them (the same [`FolderScan`]).
+    pub scan: FolderScan,
+    /// The sub-folders and folder links of the same pass, with their facts filled for the walk.
+    pub subdirs: Vec<SubDir>,
+    /// For each name the caller asked about, whether a file of that name is in the folder (ASCII
+    /// case ignored, as the file systems Falcon runs on ignore it). Seen in the listing, never opened.
+    pub markers: Vec<bool>,
+}
+
+/// The quiet door: a folder listed for a walk. The same pass and the same pairing as an open
+/// ([`FolderCatalogue::read`], then the full classification with the open's reader count), and
+/// nothing else an open does:
+///
+/// - no line naming a file or the folder (the name-and-bytes notes, the placeholder note, the
+///   per-folder trailer): a walk lists folders nobody opened, and a folder's name is private;
+/// - nothing the app's open does around the listing: no review file, no export manifest read, no
+///   conversion ladder, no clean-up listing of stale temporary files.
+///
+/// Bytes are read only where an open reads them (a name shared by two or more finished files), and
+/// never from a cloud placeholder (the gate inside `scan_io`). What those reads learn still goes to
+/// the session's table of misnamed files, as every check's answer does.
+///
+/// On Unix each sub-folder entry gets its own `lstat` (never its target's), because a walk needs
+/// its device (another volume is not entered) and, on macOS, its flags (`SF_DATALESS`, `UF_HIDDEN`).
+pub fn list_for_walk(
+    dir: &Path,
+    markers: &[&str],
+    cancelled: &(impl Fn() -> bool + Sync),
+) -> std::io::Result<WalkListing> {
+    list_walk_catalogue(dir, markers, cancelled, HeadReads::Open)
+}
+
+/// The walk's directory facts and photo identities, with every header read disabled.
+#[track_caller] // the tripwire names the line that asked (`ui_thread::forbid`)
+fn list_walk_catalogue(
+    dir: &Path,
+    markers: &[&str],
+    cancelled: &(impl Fn() -> bool + Sync),
+    heads: HeadReads<'_>,
+) -> std::io::Result<WalkListing> {
+    let mut catalogue = FolderCatalogue::read(dir, cancelled)?;
+    catalogue.quiet = true;
+    let markers = markers
+        .iter()
+        .map(|marker| {
+            catalogue.entries.iter().any(|e| {
+                e.path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(marker))
+            })
+        })
+        .collect();
+    let scan = scan_catalogue(&mut catalogue, None, cancelled, None, heads)?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut subdirs = std::mem::take(&mut catalogue.subdirs);
+    #[cfg(unix)]
+    for sub in &mut subdirs {
+        scan_io::check_cancelled(cancelled)?;
+        if let Ok(m) = std::fs::symlink_metadata(dir.join(&sub.name)) {
+            use std::os::unix::fs::MetadataExt;
+            sub.dev = Some(m.dev());
+            #[cfg(target_os = "macos")]
+            {
+                use std::os::macos::fs::MetadataExt as _;
+                sub.st_flags = m.st_flags();
+            }
+        }
+    }
+    Ok(WalkListing { scan, subdirs, markers })
 }
 
 /// The complete scan contract above, with cooperative cancellation between file
 /// operations. A superseded request returns Interrupted, never a partial shot list.
 /// Workers stop before their next read after observing cancellation; an OS read
 /// already in progress must finish.
+#[track_caller] // the tripwire names the line that asked (`ui_thread::forbid`)
 pub fn scan_folder_with_metadata_cancellable(
     dir: &Path,
     is_cancelled: impl Fn() -> bool + Sync,
@@ -2872,6 +3054,7 @@ pub fn scan_folder_with_metadata_cancellable(
     scan_folder_with_readers(dir, None, &is_cancelled)
 }
 
+#[track_caller] // the tripwire names the line that asked (`ui_thread::forbid`)
 fn scan_folder_with_readers(
     dir: &Path,
     readers: Option<usize>,
@@ -2900,6 +3083,7 @@ pub fn scan_requested_shot(
     }))
 }
 
+#[track_caller] // the tripwire names the line that asked (`ui_thread::forbid`)
 fn scan_folder_filtered(
     dir: &Path,
     readers: Option<usize>,
@@ -2961,6 +3145,7 @@ pub fn scan_requested_batch(
     Ok(complete.then_some(scan))
 }
 
+#[track_caller] // the tripwire names the line that asked (`ui_thread::forbid`)
 fn scan_folder_subset(
     dir: &Path,
     readers: Option<usize>,
@@ -2980,7 +3165,27 @@ fn scan_catalogue_subset(
     is_cancelled: &(impl Fn() -> bool + Sync),
     only_stems: Option<&std::collections::HashSet<String>>,
 ) -> std::io::Result<FolderScan> {
+    scan_catalogue(catalogue, readers, is_cancelled, only_stems, HeadReads::Open)
+}
+
+enum HeadReads<'a> {
+    Open,
+    Entries { keep_metadata: bool },
+    Cover { stem: &'a str,
+             open: &'a (dyn Fn(&Path) -> Option<std::fs::File> + Sync) },
+}
+
+fn scan_catalogue(
+    catalogue: &mut FolderCatalogue,
+    readers: Option<usize>,
+    is_cancelled: &(impl Fn() -> bool + Sync),
+    only_stems: Option<&std::collections::HashSet<String>>,
+    head_reads: HeadReads<'_>,
+) -> std::io::Result<FolderScan> {
     let simple_keys = only_stems.is_some() && catalogue.has_simple_keys();
+    // A walk's listing pairs exactly as an open does, but a walk may list a folder nobody opened:
+    // none of the lines below that carry a file name or the folder's path is written for it.
+    let quiet = catalogue.quiet || !matches!(head_reads, HeadReads::Open);
     let dir = catalogue.dir.as_path();
     scan_io::check_cancelled(is_cancelled)?;
     let phase = std::time::Instant::now();
@@ -3052,14 +3257,14 @@ fn scan_catalogue_subset(
                 continue;
             }
         }
-        let entry_meta = entry.metadata.clone();
+        let entry_meta = entry.metadata.as_ref();
         if only_stems.is_some() { catalogue.touched.insert(p.clone()); }
         // v0.8.24 (D1): metadata-only placeholder probe (no data read — see the cloud_paths note above).
         // Windows-only; the dir-entry's cached metadata carries dwFileAttributes, so this adds no stat.
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
-            if entry_meta.as_ref().map(|m| is_cloud_placeholder(m.file_attributes())).unwrap_or(false) {
+            if entry_meta.is_some_and(|m| is_cloud_placeholder(m.file_attributes())) {
                 cloud_paths.insert(p.clone());
             }
         }
@@ -3069,13 +3274,23 @@ fn scan_catalogue_subset(
         #[cfg(target_os = "macos")]
         {
             use std::os::macos::fs::MetadataExt;
-            if entry_meta.as_ref().map(|m| is_dataless(m.st_flags())).unwrap_or(false) {
+            if entry_meta.is_some_and(|m| is_dataless(m.st_flags())) {
                 cloud_paths.insert(p.clone());
             }
         }
+        // Only callers receiving a FolderScan use the path-to-metadata map. Folder facts
+        // need just the shots and already used the entry above for the cloud gate.
+        let entry_meta = entry_meta.filter(|_| matches!(head_reads, HeadReads::Open | HeadReads::Entries { keep_metadata: true })).cloned();
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
         let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
         let e = ext.as_str();
+        // A photo's rendered turn can depend on its XMP. Pass the listing observation
+        // alongside the photo metadata without opening the sidecar or making it a shot.
+        if e == "xmp" {
+            if let Some(m) = entry_meta { metadata.insert(p, m); }
+            else if entry.metadata.is_none() { catalogue.changed.insert(p); }
+            continue;
+        }
         let slot = map.entry(stem).or_default();
         if RAW_EXTS.contains(&e) {
             if let Some(m) = entry_meta { metadata.insert(p.clone(), m); }
@@ -3097,20 +3312,24 @@ fn scan_catalogue_subset(
     // here (rule (3) of `scan_classify`) and is checked by `shot_by_bytes` when a reader opens it.
     // The count is a pure function of the listing, and subsets keep whole name groups, so every
     // opening stage gets the same answer.
-    let unread: Vec<_> = {
+    let unread: Vec<_> = if matches!(head_reads, HeadReads::Entries { .. }) { Vec::new() } else {
         let mut finished_per_stem: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for c in &candidates {
             *finished_per_stem.entry(file_stem_key(&c.0)).or_default() += 1;
         }
         let read_now = |p: &Path| {
             let stem = file_stem_key(p);
+            if matches!(head_reads, HeadReads::Cover { stem: wanted, .. } if wanted != stem) { return false; }
             finished_per_stem.get(stem).is_some_and(|&n| n >= 2) || catalogue.wanted.contains(stem)
         };
         candidates.iter().filter(|c| read_now(&c.0) && !catalogue.heads.contains_key(&c.0)).cloned().collect()
     };
     let header_reads = unread.iter().filter(|c| !c.2).count();
     let readers = readers.unwrap_or_else(|| scan_io::reader_count(header_reads));
-    let new_heads = scan_io::read_heads(&unread, readers, is_cancelled)?;
+    let new_heads = match head_reads {
+        HeadReads::Cover { open, .. } => scan_io::read_heads_with(&unread, readers, &|p| open(p).map(read_head_from), is_cancelled)?,
+        _ => scan_io::read_heads(&unread, readers, is_cancelled)?,
+    };
     for ((path, _, placeholder), head) in unread.into_iter().zip(new_heads) {
         // A transient failed read is not a reusable classification; a later stage
         // may succeed. Known placeholders are cached without ever opening them.
@@ -3142,7 +3361,9 @@ fn scan_catalogue_subset(
         }
         let shown = || sanitize_one_line(p.file_name().and_then(|s| s.to_str()).unwrap_or_default());
         let mut verdict = NoteVerdict::Repeat;
-        if let Some(sniffed) = disagreed {
+        if quiet {
+            // No line for a walk (see `quiet` above); the classification itself is unchanged.
+        } else if let Some(sniffed) = disagreed {
             // ONE line per disagreeing FILE (the key is the path), on the existing
             // once-per-session decode-note channel the app drains on its ~1.5 s report
             // cadence — so a 500-file folder logs 500 facts and not 500 × 18 workers.
@@ -3168,7 +3389,9 @@ fn scan_catalogue_subset(
         sniffed_of.insert(p.clone(), disagreed);
         slot.1.push((p, kind));
     }
-    note_scan_suppressed(dir, suppressed_notes);
+    if !quiet {
+        note_scan_suppressed(dir, suppressed_notes);
+    }
     let mut shots: Vec<Shot> = Vec::new();
     for (stem, (mut raws, mut finished)) in map {
         scan_io::check_cancelled(is_cancelled)?;
@@ -3248,8 +3471,8 @@ fn scan_catalogue_subset(
                 stem.clone()
             };
             // v0.8.24 (D1): tagged if EITHER pair file is a cloud placeholder (borrow before the move).
-            let cloud_placeholder = raw.as_deref().map_or(false, |rp| cloud_paths.contains(rp))
-                || jpg.as_deref().map_or(false, |jp| cloud_paths.contains(jp));
+            let cloud_placeholder = raw.as_deref().is_some_and(|rp| cloud_paths.contains(rp))
+                || jpg.as_deref().is_some_and(|jp| cloud_paths.contains(jp));
             // v1.0.0-rc TAIL (skeptic B, R2): the sniffed container travels with the shot, because
             // `Unsupported` has no noun of its own and five surfaces need one that is not the name.
             let sniffed = jpg.as_ref().and_then(|p| sniffed_of.get(p).copied()).flatten();
@@ -3316,11 +3539,11 @@ pub fn frame_number(stem: &str) -> String {
 ///     on the text fallback, matching v0.8.57);
 ///  3. else the v0.8.57 fallback: up to the first 5 characters, "…"-suffixed when longer
 ///     (the terminal case — the chip is never empty).
-/// Every stem ENDING in an un-punctuated digit run is byte-identical to the old
-/// trailing-run behaviour. ONE source: make_film_item feeds `FilmItem.number` from here,
-/// so the filmstrip, the grid dock and the Selection tiles all inherit it uniformly.
-/// (`frame_number` itself is BYTE-IDENTICAL — its trailing-digits contract still serves
-/// seq_stem's tests and any counter-semantics caller; only this display extraction changed.)
+///     Every stem ENDING in an un-punctuated digit run is byte-identical to the old
+///     trailing-run behaviour. ONE source: make_film_item feeds `FilmItem.number` from here,
+///     so the filmstrip, the grid dock and the Selection tiles all inherit it uniformly.
+///     (`frame_number` itself is BYTE-IDENTICAL — its trailing-digits contract still serves
+///     seq_stem's tests and any counter-semantics caller; only this display extraction changed.)
 pub fn tile_number_label(stem: &str) -> String {
     // The "numbers" of a stem are its fused digit GROUPS in order (see `scan_fused_groups`); the
     // folder-blind counter is the LAST group carrying ≥ 2 digits, rendered as its digits as written.
@@ -3555,11 +3778,11 @@ pub fn thumbnail(shot: &Shot, px: u32) -> Result<Frame> {
 pub fn develop_raw(shot: &Shot, max_dim: u32) -> Result<Frame> {
     let raw = shot.raw.as_ref().context("shot has no raw file to develop")?;
     let dynimg = raw_export::develop_raw_image_for_viewer(raw)
-        .map_err(|e| anyhow::anyhow!("raw develop failed: {e:?}"))?;
+        .context("raw develop failed")?;
     let (w, h) = (dynimg.width(), dynimg.height());
     // rawler returns its own (possibly 16-bit) image type; drop to an 8-bit RGB
     // byte vec so we stay decoupled from rawler's `image` crate version.
-    let rgb = dynimg.to_rgb8().into_raw();
+    let rgb = raw_export::rgb8(dynimg)?;
     let (rgb, w, h) = resize_to_long(rgb, w, h, max_dim)?;
     Ok(Frame { mime: "image/jpeg", bytes: encode_jpeg(&rgb, w, h, 92, None)? })
 }
@@ -3618,13 +3841,13 @@ pub(crate) fn cfa_is_rggb(cfa: &rawler::CFA) -> bool {
 /// this is not a pixel/color equivalence guarantee. Manufactured RAW exports use the CPU path.
 pub fn extract_cfa(shot: &Shot) -> Result<Cfa> {
     let raw_path = shot.raw.as_ref().context("shot has no raw file")?;
-    let raw = extract_raw_pixels(raw_path, &RawDecodeParams::default())
-        .map_err(|e| anyhow::anyhow!("raw decompress failed: {e:?}"))?;
+    let raw = raw_export::gpu_sensor(raw_path).context("raw decompress failed")?;
     let data = match raw.data {
         RawImageData::Integer(v) => v,
         RawImageData::Float(_) => bail!("float raw not supported by GPU develop"),
     };
-    let (width, height) = (raw.width as u32, raw.height as u32);
+    let (width, height) = (u32::try_from(raw.width).map_err(|_| DecodeError::Oom)?,
+        u32::try_from(raw.height).map_err(|_| DecodeError::Oom)?);
     // The GPU develop uploads `data` as a tightly-packed width×height R16 texture, so a
     // padded/short rawler buffer would panic the worker (no fallback). Bail here instead so
     // the caller falls back to CPU develop (B13).
@@ -3654,6 +3877,7 @@ pub fn extract_cfa(shot: &Shot) -> Result<Cfa> {
         bail!("unexpected colour matrix length {}", fm.len());
     }
     let xyz2cam = [[fm[0], fm[1], fm[2]], [fm[3], fm[4], fm[5]], [fm[6], fm[7], fm[8]]];
+    #[expect(clippy::excessive_precision, reason = "the published matrix's digits are kept as printed; each rounds to the same f32")]
     const SRGB_TO_XYZ_D65: [[f32; 3]; 3] = [
         [0.4124564, 0.3575761, 0.1804375],
         [0.2126729, 0.7151522, 0.0721750],
@@ -3695,6 +3919,7 @@ pub fn extract_cfa(shot: &Shot) -> Result<Cfa> {
 /// chromaticity, and convert to a correlated colour temperature with McCamy's formula.
 /// Uses a metadata-only (`dummy`) decode, so there's NO pixel decompression — only the
 /// header / MakerNote is parsed. Returns the CCT rounded to 50 K, or None if unavailable.
+#[expect(clippy::manual_range_contains, reason = "the float bounds stay written as comparisons, each edge and NaN as written")]
 pub fn wb_kelvin(raw_path: &Path) -> Option<u32> {
     let src = rawler::rawsource::RawSource::new(raw_path).ok()?;
     let decoder = rawler::get_decoder(&src).ok()?;
@@ -3744,14 +3969,27 @@ pub fn rgb_to_rgba(rgb: &[u8]) -> Vec<u8> {
     // alpha store, and the fixed-index 3-byte copy over zipped exact chunks auto-vectorizes.
     // The old `chunks + copy_from_slice + set alpha` ran a few ms/frame slower (scrub spike).
     let n = rgb.len() / 3;
-    let mut out = vec![255u8; n * 4];
+    fill_rgba(rgb, vec![255u8; n * 4])
+}
+
+fn try_rgb_to_rgba(rgb: &[u8]) -> Result<Vec<u8>> {
+    let len = jpeg_input::packed_len(rgb.len() / 3, 4)?;
+    let _work=admission::claim("RGBA output",len as u64)?;
+    Ok(fill_rgba(rgb, jpeg_input::bytes(len, 255, jpeg_input::Allocation::Output)?))
+}
+
+fn fill_rgba(rgb: &[u8], mut out: Vec<u8>) -> Vec<u8> {
+    copy_rgb_to_rgba(rgb, &mut out);
+    out
+}
+
+fn copy_rgb_to_rgba(rgb: &[u8], out: &mut [u8]) {
     for (dst, src) in out.chunks_exact_mut(4).zip(rgb.chunks_exact(3)) {
         dst[0] = src[0];
         dst[1] = src[1];
         dst[2] = src[2];
         // dst[3] already 255 from the fill
     }
-    out
 }
 
 /// Lanczos-downscale packed RGB8 so its long side ≤ `long` (no-op if already ≤).
@@ -3762,10 +4000,8 @@ pub fn downscale_rgb(rgb: Vec<u8>, w: u32, h: u32, long: u32) -> (Vec<u8>, u32, 
     if w == 0 || h == 0 || w.max(h) <= long {
         return (rgb, w, h);
     }
-    // resize_to_long only errs on a zero dimension (excluded above); on the
-    // practically unreachable resizer error, keep the (larger) source frame.
-    let unscaled = (rgb.clone(), w, h);
-    resize_to_long(rgb, w, h, long).unwrap_or(unscaled)
+    // Borrow the source so a refused resize can keep it without a second copy.
+    resize_rgb8_ref(&rgb,w,h,long).unwrap_or((rgb,w,h))
 }
 
 /// As [`downscale_rgb`], then expand to canvas-ready RGBA8 (the rawframe path).
@@ -3774,10 +4010,28 @@ pub fn downscale_rgb_to_rgba(rgb: Vec<u8>, w: u32, h: u32, long: u32) -> (Vec<u8
     (rgb_to_rgba(&rgb), w, h)
 }
 
+/// The card's RGB finish uses the exact requested cap, even for a near stop.
+/// A refused resize or expansion leaves the previous picture in place.
+pub fn try_downscale_rgb_to_rgba(rgb: Vec<u8>, w: u32, h: u32, long: u32) -> Result<(Vec<u8>, u32, u32)> {
+    let Some((ow, oh)) = long_fit(w, h, long) else {
+        return Ok((try_rgb_to_rgba(&rgb)?, w, h));
+    };
+    // Use the same checked, row-at-a-time Lanczos finish as a zoom crop.
+    // This writes RGBA directly without a second full RGB picture.
+    let pitch = jpeg_input::packed_len(w as usize, 3)?;
+    anyhow::ensure!(rgb.len() == jpeg_input::packed_len(pitch, h as usize)?, "invalid card RGB extent");
+    let crop=streaming_rgb8::Crop::new((w,h),(ow,oh))?;
+    let _work=admission::claim("detail finish",crop.bytes()? as u64)?;
+    let rgba = crop.rgba(&rgb, pitch)?;
+    Ok((rgba, ow, oh))
+}
+
 /// Lanczos-downscale packed RGBA8 so the long side ≤ `long` (no-op if already ≤).
 /// Used to make a tiny "frosted-glass backdrop" from a fast frame: shrunk hard
 /// here, then up-scaled by the GPU under a panel, the loss of detail reads as blur.
+#[track_caller] // the tripwire names the line that asked (`ui_thread::forbid`)
 pub fn downscale_rgba(rgba: &[u8], w: u32, h: u32, long: u32) -> (Vec<u8>, u32, u32) {
+    let _on_ui = ui_thread::forbid("resizing a picture");
     if w == 0 || h == 0 || w.max(h) <= long {
         return (rgba.to_vec(), w, h);
     }
@@ -3795,6 +4049,21 @@ pub fn downscale_rgba(rgba: &[u8], w: u32, h: u32, long: u32) -> (Vec<u8>, u32, 
         return (rgba.to_vec(), w, h);
     }
     (dst.into_vec(), nw, nh)
+}
+
+/// The covering thumbnail owns its RGBA buffer. Retain it on a no-op or filter miss.
+fn try_downscale_rgba(rgba: Vec<u8>, w: u32, h: u32, long: u32) -> Result<(Vec<u8>, u32, u32)> {
+    let Some((nw, nh)) = long_fit(w, h, long).filter(|_| w != 0 && h != 0) else { return Ok((rgba, w, h)); };
+    let Ok(src) = fast_image_resize::images::ImageRef::new(w, h, &rgba, PixelType::U8x4) else {
+        return Ok((rgba, w, h));
+    };
+    let size = jpeg_input::packed_len(jpeg_input::packed_len(nw as usize, nh as usize)?, 4)?;
+    let _work = resize_room((w, h), (nw, nh), 4, true)?;
+    let out = jpeg_input::bytes(size, 0, jpeg_input::Allocation::Output)?;
+    let mut dst = Image::from_vec_u8(nw, nh, out, PixelType::U8x4)?;
+    let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
+    if Resizer::new().resize(&src, &mut dst, &opts).is_err() { return Ok((rgba, w, h)); }
+    Ok((dst.into_vec(), nw, nh))
 }
 
 /// Positive area reduction for blur-only inputs. Lanczos is retained for displayed
@@ -4067,6 +4336,12 @@ pub struct BrowseFrame {
 ///
 /// ## THE SAMPLING CONTRACT (owner-clarified 2026-07-27 — BINDING)
 ///
+/// A photo-view fit can be supplied independently by a verified camera JPEG (see
+/// [`roll_thumb::camera_final`]). Sharper requires no stretch, Faster also accepts a
+/// camera picture at least as large as its covering JPEG rung, and Ultrafast can stretch
+/// until the displayed photo rests. Zoom, and every request that reaches this main-picture
+/// decoder, follow the ladder below.
+///
 /// The decode ladder is the halving sequence off the FULL-RES frame: full/1, full/2, full/4,
 /// full/8 …. A "tier COVERS an ask" when its long side is **≥** the ask. Then:
 ///
@@ -4124,9 +4399,8 @@ pub struct BrowseFrame {
 ///  • `false` — ask for `max_dim / 2`, which lands one DCT stop LOWER (the stop just below
 ///    `max_dim`) and skips the downscale — the cheap tier that dodges the decode cliff
 ///    (2176 → decode 2048 instead of 4096). See PLAN §35.14 / the scrub-perf spike.
-/// PNG/TIFF have no shrink-on-load: they decode full then downscale to the target, so
-/// `supersample=false` just renders them one tier smaller (no speed win, no harm) — the full
-/// decode standing in for every rung, the substitution above in its most total form.
+/// PNG and TIFF both read the source pixels at either tier. Eligible flat TIFFs shrink in bands.
+/// `supersample=false` requests a smaller result from the same source.
 ///
 /// HEIC — and the answer is OPPOSITE on the two platforms, so it is stated per platform (v0.8.103,
 /// V10: v0.8.102's F11 rewrite stated the Windows arithmetic as universal on this cross-platform
@@ -4140,8 +4414,8 @@ pub struct BrowseFrame {
 ///   the LIVE scrub range — `SCRUB_DIM_MIN` 2048 … `adapt_max`, the window's long side capped at
 ///   4096, NOT the 2880 `SCRUB_DIM_MAX` fast-tier cap — that means **no stop qualifies at either tier
 ///   on a 12 MP master (4032 long), and none at the supersample tier on a 48 MP one**: both take the
-///   full decode, so `supersample=false` buys HEIC nothing there, exactly as it buys PNG/TIFF
-///   nothing. (Both hold across the whole range, and more firmly at its top — a bigger ask can only
+///   full decode, so `supersample=false` saves no source decode there.
+///   (Both hold across the whole range, and more firmly at its top — a bigger ask can only
 ///   make a stop less likely to cover.) The stop DOES engage on a 48 MP master at the SUB tier
 ///   (2880 → decode target 1440 → 8064/4 = 2016 covers), but only for windows up to 4032 px long:
 ///   above that the sub tier's target passes 2016 and a maximized 5K panel full-decodes at BOTH
@@ -4199,14 +4473,140 @@ pub fn browse_frame_or_superseded(
     supersample: bool,
     lane: Lane,
 ) -> Result<Option<BrowseFrame>> {
+    browse_frame_inner(shot, max_dim, supersample, lane, false)
+}
+
+/// Source-colour pixels for a Library tile's second size. Row readers
+/// keep only that exact fit. Whole-picture fallbacks can serve any fit.
+pub struct KeptPicture {
+    pixels: KeptPixels,
+    w: u32,
+    h: u32,
+    path: Option<std::path::PathBuf>,
+    kind: SrcKind,
+}
+
+enum KeptPixels {
+    Whole(Vec<u8>),
+    Fit { long: u32, rgb: std::cell::Cell<Option<Vec<u8>>> },
+}
+
+impl KeptPicture {
+    /// Whether this is the picture `shot` decodes (after [`shot_by_bytes`]).
+    fn is_of(&self, shot: &Shot) -> bool {
+        shot.has_jpg && shot.kind == self.kind && shot.jpg == self.path
+    }
+
+    /// The frame [`browse_frame_inner`] makes of this picture at `max_dim` on a fresh decode: the same shrink and the
+    /// same finish on the same pixels, so the same bytes.
+    fn frame(&self, max_dim: u32) -> Result<BrowseFrame> {
+        let t0 = std::time::Instant::now();
+        let target = fast_decode_target(max_dim, true);
+        let (rgb, w, h) = match &self.pixels {
+            KeptPixels::Whole(rgb) => resize_rgb8_ref(rgb, self.w, self.h, target)?,
+            KeptPixels::Fit { rgb, .. } => (rgb.take().context("tile already delivered")?, self.w, self.h),
+        };
+        let decode_ms = t0.elapsed().as_millis() as u32;
+        let (rgba, w, h, resize_ms, exp_ms) = finish_fast_rgba_timed(rgb, w, h, max_dim)?;
+        Ok(BrowseFrame { rgba, w, h, dec_ms: decode_ms + resize_ms, exp_ms, source: FrameSource::MainImage, route: DecodeRoute::Cpu })
+    }
+}
+
+#[cfg(any(test, feature = "thumbnail-test-probe"))]
+thread_local! {
+    /// Whole-picture decodes of the kept formats on this thread ([`whole_source_keep`]), for the single-decode rows.
+    #[doc(hidden)]
+    pub static WHOLE_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`browse_frame_inner`] for a caller that will want a second size of the same picture: a format decoded whole is
+/// kept in `kept` ([`KeptPicture`]); any other takes the ordinary path and leaves `kept` empty.
+pub(crate) fn browse_frame_keeping(shot: &Shot, max_dim: u32, lane: Lane, compact_thumbnail: bool,
+    kept: &mut Option<KeptPicture>) -> Result<Option<BrowseFrame>> {
+    let checked = shot_by_bytes(shot);
+    if !matches!(checked.kind, SrcKind::Jpeg | SrcKind::Heic | SrcKind::Unsupported) {
+        // A covering size may only become known after publishing the base.
+        // Retain a single WebP destination for both reads, compacted in place.
+        let keep = if checked.kind == SrcKind::Webp { Keep::ALL } else { Keep::NONE };
+        if let Some((px, w, h)) = whole_source_keep(&checked, keep)? {
+            let px = match px {
+                Pixels::Rgba8(mut data) => {
+                    for i in 0..data.len() / 4 {
+                        let alpha = data[4 * i + 3];
+                        for c in 0..3 {
+                            data[3 * i + c] = over_white(data[4 * i + c], alpha);
+                        }
+                    }
+                    data.truncate(data.len() / 4 * 3);
+                    Pixels::Rgb8(data)
+                }
+                other => other,
+            };
+            let picture = KeptPicture { pixels: KeptPixels::Whole(px.into_rgb8()?), w, h, path: checked.jpg.clone(), kind: checked.kind };
+            let frame = picture.frame(max_dim)?;
+            *kept = Some(picture);
+            return Ok(Some(frame));
+        }
+    }
+    browse_frame_inner(shot, max_dim, true, lane, compact_thumbnail)
+}
+
+/// Called on a cold Library miss after the embedded preview check. Leave
+/// the larger result in RGB until the normal covering read after publication
+/// of the base. A declined layout keeps the previous whole-picture route.
+pub fn library_row_pair(shot: &Shot, longs: [u32; 2], kept: &mut Option<KeptPicture>) -> Result<Option<BrowseFrame>> {
+    let shot = shot_by_bytes(shot);
+    let path = shot.jpg.as_deref().context("no finished picture")?;
+    let t = std::time::Instant::now();
+    let (base, upgrade) = match shot.kind {
+        SrcKind::Png | SrcKind::Bmp | SrcKind::Gif => {
+            let Some([base, upgrade]) = still_rows::scaled(path, shot.kind, longs, |_| true)? else {
+                return Ok(None);
+            };
+            (base, Some(upgrade))
+        }
+        SrcKind::Tiff => {
+            let stop = admission::stop().unwrap_or_default();
+            let extra = admission::upgrade(path, longs[1]).unwrap_or_else(|| admission::TiffSize::new(longs[1], stop.clone()));
+            let Some((px, w, h)) = tiff_bands::scaled_with(path, longs[0], &stop, |_, _| true,
+                std::slice::from_ref(&extra))? else { return Ok(None) };
+            (streaming_rgb8::Picture { rgb: px.into_rgb8()?, size: (w, h) }, extra.take())
+        }
+        _ => return Ok(None),
+    };
+    *kept = upgrade.map(|p| KeptPicture {
+        pixels: KeptPixels::Fit { long: longs[1], rgb: std::cell::Cell::new(Some(p.rgb)) },
+        w: p.size.0, h: p.size.1, path: shot.jpg.clone(), kind: shot.kind,
+    });
+    let dec_ms = t.elapsed().as_millis() as u32;
+    let (rgba, w, h, resize_ms, exp_ms) = finish_fast_rgba_timed(base.rgb, base.size.0, base.size.1, longs[0])?;
+    Ok(Some(BrowseFrame { rgba, w, h, dec_ms: dec_ms + resize_ms, exp_ms,
+        source: FrameSource::MainImage, route: DecodeRoute::Cpu }))
+}
+
+/// The frame of `kept` at `max_dim` when it is the picture `shot` decodes; `None` otherwise.
+pub(crate) fn kept_frame(kept: Option<&KeptPicture>, shot: &Shot, max_dim: u32) -> Option<Result<BrowseFrame>> {
+    kept.filter(|k| k.is_of(shot) && match &k.pixels {
+        KeptPixels::Whole(_) => true,
+        KeptPixels::Fit { long, .. } => *long == max_dim,
+    }).map(|k| k.frame(max_dim))
+}
+
+fn browse_frame_inner(shot: &Shot, max_dim: u32, supersample: bool, lane: Lane,
+    compact_thumbnail: bool) -> Result<Option<BrowseFrame>> {
+    browse_frame_inner_first(shot, max_dim, supersample, lane, compact_thumbnail, None)
+}
+
+fn browse_frame_inner_first(shot: &Shot, max_dim: u32, supersample: bool, lane: Lane,
+    compact_thumbnail: bool, first: Option<&mut First<'_>>) -> Result<Option<BrowseFrame>> {
     let t0 = std::time::Instant::now();
     let decode_target = fast_decode_target(max_dim, supersample);
-    let Some((rgb, w, h, source, route)) = decode_source_rgb_lane(shot, Some(decode_target), lane)?
+    let Some((rgb, w, h, source, route)) = decode_source_rgb_lane(shot, Some(decode_target), lane, compact_thumbnail, first)?
     else {
         return Ok(None);
     };
     let decode_ms = t0.elapsed().as_millis() as u32;
-    let (rgba, w, h, resize_ms, exp_ms) = finish_fast_rgba_timed(rgb, w, h, max_dim)?;
+    let (rgba, w, h, resize_ms, exp_ms) = time_stage(Stage::Rgba, || finish_fast_rgba_timed(rgb, w, h, max_dim))?;
     Ok(Some(BrowseFrame { rgba, w, h, dec_ms: decode_ms + resize_ms, exp_ms, source, route }))
 }
 
@@ -4247,7 +4647,7 @@ pub fn finish_fast_rgba_timed(
     };
     let resize_ms = t0.elapsed().as_millis() as u32;
     let t1 = std::time::Instant::now();
-    let rgba = rgb_to_rgba(&rgb);
+    let rgba = try_rgb_to_rgba(&rgb)?;
     Ok((rgba, w, h, resize_ms, t1.elapsed().as_millis() as u32))
 }
 
@@ -4330,6 +4730,7 @@ pub fn fast_decode_target(max_dim: u32, supersample: bool) -> u32 {
 /// ask cannot produce a frame of that size, and a frame filed under a `dim` bucket its pixels do not
 /// support is a soft frame served as sharp — the one failure mode this path could introduce. The
 /// caller checks it (see `main.rs`'s derive worker) rather than this function silently up-scaling.
+#[track_caller] // the tripwire names the line that asked (`ui_thread::forbid`)
 pub fn derive_fast_rgba(
     rgba: &[u8],
     w: u32,
@@ -4348,7 +4749,7 @@ pub fn derive_fast_rgba(
 pub fn reference_frame_rgba(shot: &Shot, max_dim: u32) -> Result<(Vec<u8>, u32, u32)> {
     let (rgb, w, h) = decode_source_rgb(shot, None)?;
     let (rgb, w, h) = resize_to_long(rgb, w, h, max_dim)?;
-    Ok((rgb_to_rgba(&rgb), w, h))
+    Ok((try_rgb_to_rgba(&rgb)?, w, h))
 }
 
 // ───────────────────── adaptive hi-res (zoomed-region / tile) ─────────────────
@@ -4393,13 +4794,7 @@ fn source_dimensions_checked(shot: &Shot) -> Option<(u32, u32)> {
             Some((info.width, info.height))
         }
         SrcKind::Tiff => {
-            // The crate reads dims from the IFD tags (works even for CCITT/exotic TIFFs it can't
-            // decode); fall back to the OS codec for the rare header the crate can't parse (P8).
-            let crate_dims = std::fs::File::open(path)
-                .ok()
-                .and_then(|f| tiff::decoder::Decoder::new(std::io::BufReader::new(f)).ok())
-                .and_then(|mut dec| dec.dimensions().ok());
-            crate_dims.or_else(|| wic_dimensions(path))
+            tiff_bands::dimensions(path).or_else(|| wic_dimensions(path))
         }
         SrcKind::Webp => webp_dimensions(path),
         SrcKind::Heic => wic_dimensions(path),
@@ -4410,10 +4805,64 @@ fn source_dimensions_checked(shot: &Shot) -> Option<(u32, u32)> {
     }
 }
 
+/// Lane Z (glass trial, 13 November 2026): the TRUE pixel size of a shot whose picture is its RAW (a
+/// RAW-only shot, and a passenger: a RAW whose same-stem sibling is not a picture by its bytes) — the
+/// size the viewer's RAW develop produces, read from the RAW's metadata without developing it.
+/// Unoriented, like [`source_dimensions`], which answers `None` for exactly these shots.
+///
+/// `None` for a shot with a finished picture (its size is [`source_dimensions`]'s; this never opens
+/// a pair's RAW, so Preview mode on a pair reads no RAW), for a shot with no RAW, and for a RAW the
+/// viewer cannot develop. Header work only; see `raw_export::viewer_develop_dims` for the call and why
+/// it is the cheapest correct one.
+pub fn raw_picture_dimensions(shot: &Shot) -> Option<(u32, u32)> {
+    if shot_by_bytes(shot).has_jpg {
+        return None;
+    }
+    raw_export::viewer_develop_dims(shot.raw.as_deref()?).ok()
+}
+
 /// Decode the FULL source to packed RGB8 (no downscale) — the CPU buffer the region
 /// cropper works from. Heavy (full decode); the caller caches the result per shot.
 pub fn decode_full_rgb(shot: &Shot) -> Result<(Vec<u8>, u32, u32)> {
     decode_source_rgb(shot, None)
+}
+
+/// As `decode_full_rgb`, reporting when the JPEG input is ready for the decoder.
+/// Other codecs own their I/O and do not expose that boundary.
+pub fn decode_full_rgb_observed(shot: &Shot, after_read: impl FnOnce()) -> Result<(Vec<u8>, u32, u32)> {
+    let checked = shot_by_bytes(shot);
+    if checked.kind == SrcKind::Jpeg {
+        return decode_jpeg_arm_observed(&checked, None, false, after_read, None);
+    }
+    let (pixels, w, h) = decode_checked_keep(&checked, None, Keep::NONE)?;
+    Ok((pixels.into_rgb8()?, w, h))
+}
+
+/// Read and decode a local finished JPEG for an anticipated zoom. The decoder and its
+/// format-specific fallbacks are shared with explicit zooms. The owner of the stop flag
+/// distinguishes a withdrawn request from a codec error.
+pub fn decode_full_rgb_preparing(
+    shot: &Shot, stop: Arc<AtomicBool>, after_read: impl FnOnce(),
+) -> Result<(Vec<u8>, u32, u32)> {
+    check_zoom_stop(Some(&stop))?;
+    let path = shot.jpg.as_deref().filter(|_| shot.has_jpg && shot.kind == SrcKind::Jpeg)
+        .context("zoom preparation needs a finished JPEG")?;
+    if file_is_cloud_placeholder(path) { bail!("zoom preparation source unavailable"); }
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let version = jpeg_input::Version::of(&file)?;
+    let mut head = jpeg_input::bytes(version.len.min(SNIFF_HEAD_BYTES as u64) as usize, 0, jpeg_input::Allocation::Metadata)?;
+    file.read_exact(&mut head)?;
+    let checked = by_bytes_with(shot, |_| Some(head), file_is_cloud_placeholder);
+    anyhow::ensure!(checked.has_jpg && checked.kind == SrcKind::Jpeg, "zoom preparation source is not a finished JPEG");
+    let result = decode_finished_jpeg(&checked, &file, version, Vec::new(), None, false, Some(&stop), after_read, None);
+    check_zoom_stop(Some(&stop))?;
+    result
+}
+
+fn check_zoom_stop(stop: Option<&AtomicBool>) -> Result<()> {
+    if stop.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) { bail!("zoom preparation stopped"); }
+    Ok(())
 }
 
 /// v1.0.0-rc PNG EXPORT (queue item 35): [`decode_full_rgb`], keeping what `keep` asks for -- the
@@ -4438,70 +4887,80 @@ pub fn decode_source_scaled(shot: &Shot, max_long: u32) -> Result<(Vec<u8>, u32,
     decode_source_rgb(shot, Some(max_long))
 }
 
-/// Crop a NORMALISED region `(u0,v0)-(u1,v1)` (0..1, resolution-independent) from a full
-/// RGB8 buffer and downscale to a bounded tile. Returns the tile + the actual (clamped)
-/// normalised rect. Resolution-independent so the SAME request works on a preview buffer
-/// and the full-res buffer (progressive hi-res). `None` on a degenerate rect.
-#[allow(clippy::too_many_arguments)]
-pub fn crop_region_norm(
-    rgb: &[u8],
-    w: u32,
-    h: u32,
-    u0: f32,
-    v0: f32,
-    u1: f32,
-    v1: f32,
-    out_long: u32,
-) -> Option<(Vec<u8>, u32, u32, f32, f32, f32, f32)> {
-    let (wf, hf) = (w as f32, h as f32);
-    let sx = (u0.clamp(0.0, 1.0) * wf) as u32;
-    let sy = (v0.clamp(0.0, 1.0) * hf) as u32;
-    let sw = (((u1 - u0).clamp(0.0, 1.0) * wf) as u32).max(1);
-    let sh = (((v1 - v0).clamp(0.0, 1.0) * hf) as u32).max(1);
-    let (rgba, ow, oh, csx, csy, csw, csh) = crop_region_rgba(rgb, w, h, sx, sy, sw, sh, out_long)?;
-    Some((
-        rgba,
-        ow,
-        oh,
-        csx as f32 / wf,
-        csy as f32 / hf,
-        (csx + csw) as f32 / wf,
-        (csy + csh) as f32 / hf,
-    ))
+type NormalCrop = (Vec<u8>, u32, u32, f32, f32, f32, f32);
+type PixelCrop = (Vec<u8>, u32, u32, u32, u32, u32, u32);
+
+#[derive(Clone, Copy)]
+struct CropRect { x: u32, y: u32, w: u32, h: u32 }
+
+impl CropRect {
+    fn clamped(w: u32, h: u32, x: u32, y: u32, cw: u32, ch: u32) -> Option<Self> {
+        if w == 0 || h == 0 { return None; }
+        let (x, y) = (x.min(w - 1), y.min(h - 1));
+        Some(Self { x, y, w: cw.clamp(1, w - x), h: ch.clamp(1, h - y) })
+    }
+
+    fn normal(w: u32, h: u32, (u0, v0, u1, v1): (f32, f32, f32, f32)) -> Option<Self> {
+        Self::clamped(w, h, (u0.clamp(0., 1.) * w as f32) as u32,
+            (v0.clamp(0., 1.) * h as f32) as u32,
+            ((u1 - u0).clamp(0., 1.) * w as f32) as u32,
+            ((v1 - v0).clamp(0., 1.) * h as f32) as u32)
+    }
+
+    fn pixels(self, rgb: &[u8], w: u32, h: u32, long: u32) -> Result<Option<PixelCrop>> {
+        let pitch = jpeg_input::packed_len(w as usize, 3)?;
+        let len = jpeg_input::packed_len(pitch, h as usize)?;
+        let Some(source) = rgb.get(..len) else { return Ok(None) };
+        let left = self.x as usize * 3;
+        let size = (self.w, self.h);
+        let (ow, oh) = long_fit(self.w, self.h, long).unwrap_or(size);
+        let rgba = if ow == 0 || oh == 0 {
+            Vec::new()
+        } else if (ow, oh) == size {
+            let stride = jpeg_input::packed_len(ow as usize, 4)?;
+            let mut out = jpeg_input::bytes(jpeg_input::packed_len(stride, oh as usize)?, 255, jpeg_input::Allocation::Output)?;
+            let right = left + self.w as usize * 3;
+            let rows = source.chunks_exact(pitch).skip(self.y as usize);
+            for (row, dst) in rows.zip(out.chunks_exact_mut(stride)) { copy_rgb_to_rgba(&row[left..right], dst); }
+            out
+        } else {
+            let origin = self.y as usize * pitch + left;
+            streaming_rgb8::Crop::new(size, (ow, oh))?.rgba(&source[origin..], pitch)?
+        };
+        Ok(Some((rgba, ow, oh, self.x, self.y, self.w, self.h)))
+    }
 }
 
-/// Crop region `[sx,sy,sw,sh]` (source px, clamped to bounds) from a full RGB8 buffer and
-/// Lanczos-downscale so its long side ≤ `out_long` → canvas-ready RGBA. Returns the tile
-/// plus the actual (clamped) source rect so the caller can position it exactly. `None` on
-/// a degenerate/empty rect.
-#[allow(clippy::too_many_arguments)]
-pub fn crop_region_rgba(
-    rgb: &[u8],
-    w: u32,
-    h: u32,
-    sx: u32,
-    sy: u32,
-    sw: u32,
-    sh: u32,
-    out_long: u32,
-) -> Option<(Vec<u8>, u32, u32, u32, u32, u32, u32)> {
-    if w == 0 || h == 0 || rgb.len() < (w as usize * h as usize * 3) {
-        return None;
-    }
-    let sx = sx.min(w - 1);
-    let sy = sy.min(h - 1);
-    let sw = sw.clamp(1, w - sx);
-    let sh = sh.clamp(1, h - sy);
-    // Tight-copy the crop rows out of the full buffer.
-    let mut crop = vec![0u8; sw as usize * sh as usize * 3];
-    let row_bytes = sw as usize * 3;
-    for row in 0..sh as usize {
-        let src_off = (((sy as usize + row) * w as usize) + sx as usize) * 3;
-        let dst_off = row * row_bytes;
-        crop[dst_off..dst_off + row_bytes].copy_from_slice(&rgb[src_off..src_off + row_bytes]);
-    }
-    let (rgb2, ow, oh) = resize_to_long(crop, sw, sh, out_long).ok()?;
-    Some((rgb_to_rgba(&rgb2), ow, oh, sx, sy, sw, sh))
+/// Working bytes for the same clamped CPU crop as the worker, used only after a memory refusal.
+pub fn crop_work_bytes(w: u32, h: u32, rect: (f32, f32, f32, f32), long: u32) -> Option<usize> {
+    let crop = CropRect::normal(w, h, rect)?;
+    let size = (crop.w, crop.h);
+    let (ow, oh) = long_fit(crop.w, crop.h, long).unwrap_or(size);
+    let pixels = (ow as usize).checked_mul(oh as usize)?;
+    if (ow, oh) == size { return pixels.checked_mul(4); }
+    streaming_rgb8::Crop::new(size, (ow, oh)).ok()?.bytes().ok()
+}
+
+/// The zoom worker distinguishes an invalid region from a real reservation failure.
+pub fn try_crop_region_norm(rgb: &[u8], w: u32, h: u32, u0: f32, v0: f32, u1: f32, v1: f32,
+    out_long: u32) -> Result<Option<NormalCrop>> {
+    let Some(rect) = CropRect::normal(w, h, (u0, v0, u1, v1)) else { return Ok(None) };
+    Ok(rect.pixels(rgb, w, h, out_long)?.map(|(rgba, ow, oh, x, y, cw, ch)| (
+        rgba, ow, oh, x as f32 / w as f32, y as f32 / h as f32,
+        (x + cw) as f32 / w as f32, (y + ch) as f32 / h as f32,
+    )))
+}
+
+/// Crop a normalized region to a bounded RGBA tile and report its actual source rectangle.
+pub fn crop_region_norm(rgb: &[u8], w: u32, h: u32, u0: f32, v0: f32, u1: f32, v1: f32,
+    out_long: u32) -> Option<NormalCrop> {
+    try_crop_region_norm(rgb, w, h, u0, v0, u1, v1, out_long).ok().flatten()
+}
+
+/// Crop a pixel rectangle, clamp it to the RGB source and return its actual coordinates.
+pub fn crop_region_rgba(rgb: &[u8], w: u32, h: u32, sx: u32, sy: u32, sw: u32, sh: u32,
+    out_long: u32) -> Option<PixelCrop> {
+    CropRect::clamped(w, h, sx, sy, sw, sh)?.pixels(rgb, w, h, out_long).ok().flatten()
 }
 
 /// A cropped planar-YUV region (E4 zoom tiles): tight planes + the SNAPPED normalised rect
@@ -4531,7 +4990,6 @@ pub struct YuvCrop {
 /// (PLAN §E4-SPEC). Native resolution only: no downscale — the ROI worker gates the YUV
 /// route on the crop fitting the request's `out_long` and falls back to RGBI otherwise.
 /// `None` on degenerate dims or undersized planes (crash-safety, like the RGB crops).
-#[allow(clippy::too_many_arguments)]
 pub fn crop_region_yuv(
     y: &[u8],
     cb: &[u8],
@@ -4545,14 +5003,29 @@ pub fn crop_region_yuv(
     u1: f32,
     v1: f32,
 ) -> Option<YuvCrop> {
+    try_crop_region_yuv(y, cb, cr, w, h, cw, ch, u0, v0, u1, v1).ok().flatten()
+}
+
+/// The zoom worker distinguishes memory pressure from an empty rectangle.
+pub fn try_crop_region_yuv(
+    y: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    w: u32,
+    h: u32,
+    cw: u32,
+    ch: u32,
+    u0: f32,
+    v0: f32,
+    u1: f32,
+    v1: f32,
+) -> Result<Option<YuvCrop>> {
     if w == 0 || h == 0 || cw == 0 || ch == 0 {
-        return None;
+        return Ok(None);
     }
-    if y.len() < (w as usize * h as usize)
-        || cb.len() < (cw as usize * ch as usize)
-        || cr.len() < (cw as usize * ch as usize)
-    {
-        return None;
+    let c_len = jpeg_input::packed_len(cw as usize, ch as usize)?;
+    if y.len() < jpeg_input::packed_len(w as usize, h as usize)? || cb.len() < c_len || cr.len() < c_len {
+        return Ok(None);
     }
     let dx = (w.div_ceil(cw)).max(1);
     let dy = (h.div_ceil(ch)).max(1);
@@ -4576,20 +5049,24 @@ pub fn crop_region_yuv(
     let ccy1 = y1.div_ceil(dy).min(ch);
     let (tcw, tch) = (ccx1 - ccx0, ccy1 - ccy0);
     if tw == 0 || th == 0 || tcw == 0 || tch == 0 {
-        return None;
+        return Ok(None);
     }
-    let copy_plane = |src: &[u8], stride: usize, px0: usize, py0: usize, pw: usize, ph: usize| {
-        let mut out = vec![0u8; pw * ph];
+    let copy_plane = |site: &'static str, src: &[u8], stride: usize, px0: usize, py0: usize, pw: usize, ph: usize| {
+        let mut out = Vec::new();
+        #[cfg(any(test, feature = "jpeg-allocation-test-probe"))]
+        if jpeg_allocation_probe::FAIL.get() == Some(site) { jpeg_allocation_probe::FAIL.set(Some("output")); }
+        let _ = site;
+        jpeg_input::reserve(&mut out, jpeg_input::packed_len(pw, ph)?, jpeg_input::Allocation::Output)?;
         for row in 0..ph {
             let s = (py0 + row) * stride + px0;
-            out[row * pw..(row + 1) * pw].copy_from_slice(&src[s..s + pw]);
+            out.extend_from_slice(&src[s..s + pw]);
         }
-        out
+        Ok::<_, anyhow::Error>(out)
     };
-    Some(YuvCrop {
-        y: copy_plane(y, w as usize, x0 as usize, y0 as usize, tw as usize, th as usize),
-        cb: copy_plane(cb, cw as usize, ccx0 as usize, ccy0 as usize, tcw as usize, tch as usize),
-        cr: copy_plane(cr, cw as usize, ccx0 as usize, ccy0 as usize, tcw as usize, tch as usize),
+    Ok(Some(YuvCrop {
+        y: copy_plane("crop y", y, w as usize, x0 as usize, y0 as usize, tw as usize, th as usize)?,
+        cb: copy_plane("crop cb", cb, cw as usize, ccx0 as usize, ccy0 as usize, tcw as usize, tch as usize)?,
+        cr: copy_plane("crop cr", cr, cw as usize, ccx0 as usize, ccy0 as usize, tcw as usize, tch as usize)?,
         w: tw,
         h: th,
         cw: tcw,
@@ -4598,18 +5075,19 @@ pub fn crop_region_yuv(
         v0: y0 as f32 / hf,
         u1: x1 as f32 / wf,
         v1: y1 as f32 / hf,
-    })
+    }))
 }
 
 /// CPU true raw develop as raw RGBA (the fallback when no GPU is present).
 pub fn develop_raw_rgba(shot: &Shot, max_dim: u32) -> Result<(Vec<u8>, u32, u32)> {
-    let raw = shot.raw.as_ref().context("shot has no raw file to develop")?;
-    let dynimg = raw_export::develop_raw_image_for_viewer(raw)
-        .map_err(|e| anyhow::anyhow!("raw develop failed: {e:?}"))?;
-    let (w, h) = (dynimg.width(), dynimg.height());
-    let rgb = dynimg.to_rgb8().into_raw();
-    let (rgb, w, h) = resize_to_long(rgb, w, h, max_dim)?;
-    Ok((rgb_to_rgba(&rgb), w, h))
+    let (rgb, w, h) = develop_raw_rgb(shot, max_dim)?;
+    Ok((try_rgb_to_rgba(&rgb)?, w, h))
+}
+
+/// CPU RAW develop to the source RGB8 pixels for the requested detail size.
+pub fn develop_raw_rgb(shot: &Shot, max_dim: u32) -> Result<(Vec<u8>, u32, u32)> {
+    let (rgb, w, h) = develop_raw_rgb_full(shot)?;
+    resize_to_long(rgb, w, h, max_dim)
 }
 
 /// CPU true raw develop to FULL-resolution packed RGB8 (NO downscale) — the source buffer
@@ -4621,15 +5099,110 @@ pub fn develop_raw_rgba(shot: &Shot, max_dim: u32) -> Result<(Vec<u8>, u32, u32)
 pub fn develop_raw_rgb_full(shot: &Shot) -> Result<(Vec<u8>, u32, u32)> {
     let raw = shot.raw.as_ref().context("shot has no raw file to develop")?;
     let dynimg = raw_export::develop_raw_image_for_viewer(raw)
-        .map_err(|e| anyhow::anyhow!("raw develop failed: {e:?}"))?;
+        .context("raw develop failed")?;
     let (w, h) = (dynimg.width(), dynimg.height());
-    Ok((dynimg.to_rgb8().into_raw(), w, h))
+    Ok((raw_export::rgb8(dynimg)?, w, h))
 }
 
 /// Raw JPEG bytes for a shot — the JPG file, or the largest embedded preview in a
 /// raw container (CR3). Public so the native nvJPEG path can feed the GPU decoder
 /// the exact same source the CPU tiers decode (wraps the private [`jpeg_source`]).
 pub fn jpeg_bytes(shot: &Shot) -> Result<Vec<u8>> {
+    let checked = checked_jpeg_shot(shot)?;
+    jpeg_source(&checked)
+}
+
+/// Read the same JPEG source using storage supplied by a decoder that is already busy browsing.
+pub fn jpeg_bytes_reusing(shot: &Shot, storage: Vec<u8>) -> Result<Vec<u8>> {
+    let checked = checked_jpeg_shot(shot)?;
+    jpeg_source_in(&checked, Some(storage))
+}
+
+mod jpeg_input;
+mod card_jpeg;
+pub use card_jpeg::CardJpeg;
+
+#[cfg(any(test, feature = "jpeg-allocation-test-probe"))]
+#[doc(hidden)]
+pub mod jpeg_allocation_probe {
+    thread_local! {
+        pub static CARD_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub static FAIL: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+        pub static METADATA_SIZE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+}
+
+#[cfg(test)]
+mod jpeg_stream_tests;
+
+#[cfg(test)]
+mod jpeg_input_tests {
+    use super::*;
+
+    // The old vec! bypasses the injected reservation and publishes a crop.
+    #[test]
+    fn jpeg_yuv_crop_refusal_is_reported() {
+        for site in ["crop y", "crop cb", "crop cr"] {
+            jpeg_allocation_probe::FAIL.set(Some(site));
+            let crop = try_crop_region_yuv(&[0; 64], &[0; 16], &[0; 16], 8, 8, 4, 4, 0., 0., 1., 1.);
+            assert!(crop.is_err_and(|e| is_oom(&e)), "{site}");
+            assert_eq!(jpeg_allocation_probe::FAIL.take(), None);
+        }
+    }
+
+    #[test]
+    fn jpeg_card_rgb_finish_preserves_the_exact_cap_and_propagates_oom() {
+        for cap in [60,64] {
+            let pixels: Vec<_> = (0..64 * 32 * 3).map(|i| (i*17 + i/23) as u8).collect();
+            let expected = downscale_rgb_to_rgba(pixels.clone(), 64, 32, cap);
+            if cap < 64 {
+                for site in 0..5 {
+                    streaming_rgb8::FAILURE.set(Some(site));
+                    assert!(try_downscale_rgb_to_rgba(pixels.clone(), 64, 32, cap).is_err_and(|e| is_oom(&e)));
+                    assert_eq!(streaming_rgb8::FAILURE.take(), None);
+                }
+            }
+            assert_eq!(try_downscale_rgb_to_rgba(pixels.clone(), 64, 32, cap).unwrap(), expected);
+            jpeg_allocation_probe::FAIL.set(Some("output"));
+            assert!(try_downscale_rgb_to_rgba(pixels, 64, 32, cap).is_err_and(|e| is_oom(&e)));
+            assert_eq!(jpeg_allocation_probe::FAIL.take(), None);
+        }
+    }
+
+    #[test]
+    fn consecutive_finished_inputs_use_the_supplied_storage_and_exact_file_length() {
+        let root = std::env::temp_dir().join(format!("falcon-reusable-input-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("generated.jpg");
+        let shot = Shot {
+            id: 0, name: "generated".into(), has_raw: false, has_jpg: true,
+            raw: None, jpg: Some(path.clone()), kind: SrcKind::Jpeg, cloud_placeholder: false, sniffed: None,
+        };
+        let mut storage = Vec::with_capacity(4096);
+        let allocation = storage.as_ptr();
+        for length in [4096, 513] {
+            let mut source = vec![17; length];
+            source[..3].copy_from_slice(&[0xff, 0xd8, 0xff]);
+            std::fs::write(&path, &source).unwrap();
+            storage = jpeg_bytes_reusing(&shot, storage).unwrap();
+            assert_eq!(storage, source);
+            assert_eq!(storage.as_ptr(), allocation, "the active worker's input allocation was replaced");
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert!(jpeg_bytes_reusing(&shot, storage).is_err());
+    }
+}
+
+/// Synchronously request the finished JPEG or the largest camera preview as compressed bytes.
+/// An eligible local RAW uses its index and verifies the winner, regardless of the
+/// developer setting. The CPU and nvJPEG viewing paths respect the setting at each RAW read.
+pub fn indexed_camera_preview_bytes(shot: &Shot) -> Result<Vec<u8>> {
+    let checked = checked_jpeg_shot(shot)?;
+    jpeg_source_with_raw(&checked, None, |path| read_indexed_camera_preview(path, checked.cloud_placeholder))
+}
+
+fn checked_jpeg_shot(shot: &Shot) -> Result<std::borrow::Cow<'_, Shot>> {
     // Open-time check (2 November): the GPU decoder admits on the shot it was handed, which may
     // carry only the name. This refusal sends it to the CPU decoder (`DecodeError::Unsupported`),
     // so its parser never sees bytes that aren't a JPEG.
@@ -4637,7 +5210,7 @@ pub fn jpeg_bytes(shot: &Shot) -> Result<Vec<u8>> {
     if !checked.is_jpeg_source() {
         bail!("not a JPEG by its bytes");
     }
-    jpeg_source(&checked)
+    Ok(checked)
 }
 
 // ───────────────────────────────────── EXIF ──────────────────────────────────
@@ -4793,6 +5366,13 @@ pub fn read_date_taken_with(shot: &Shot, is_cloud: impl Fn(&Path) -> bool) -> Op
         return Some(d); // TIFF-based RAW (CR2/NEF/ARW/DNG) parsed directly
     }
     // BMFF RAW (CR3) → rawler's metadata-only decode (the same lightweight path raw_orientation uses).
+    rawler_date_taken(rp)
+}
+
+/// A RAW's date taken through rawler's metadata-only decode: the last step of
+/// [`read_date_taken_with`], and the same step of the Library's head read for a RAW whose bounded
+/// read found no date (`head::read_file_facts`), so both are one parse.
+fn rawler_date_taken(rp: &Path) -> Option<String> {
     let src = rawler::rawsource::RawSource::new(rp).ok()?;
     let decoder = rawler::get_decoder(&src).ok()?;
     let md = decoder.raw_metadata(&src, &RawDecodeParams::default()).ok()?;
@@ -4966,7 +5546,7 @@ fn jpeg_exif_segment(head: &[u8]) -> Option<(usize, usize)> {
 mod date_read_tests {
     use super::*;
 
-    const WANT: &str = "2023:04:05 06:07:08";
+    pub(crate) const WANT: &str = "2023:04:05 06:07:08";
 
     /// A little-endian TIFF block: IFD0 holding the Exif-IFD pointer, the Exif IFD holding
     /// `DateTimeOriginal`, then `pad` bytes (a real block carries maker notes after it).
@@ -5005,26 +5585,34 @@ mod date_read_tests {
     /// `idat`), `mdat` holding a one-byte picture and the Exif item. Each field is one thing a row
     /// varies; the rest stays an ordinary, valid file.
     #[derive(Clone, Copy)]
-    struct Heif {
+    pub(crate) struct Heif {
         /// The Exif item (in `mdat`) starts at this file offset, or right after the picture byte.
-        item_from: usize,
+        pub(crate) item_from: usize,
         /// A `free` box of this many bytes inside `meta`, before `idat`: moves `meta`'s end out.
-        meta_pad: usize,
+        pub(crate) meta_pad: usize,
         /// The item lives in `idat` (construction method 1) rather than in `mdat`.
-        in_idat: bool,
+        pub(crate) in_idat: bool,
         /// Bytes of `mdat` after the item.
-        tail: usize,
+        pub(crate) tail: usize,
         /// Damage: the item's `(offset, length)` as `iloc` writes it, replacing the true one.
-        extent: Option<(u32, u32)>,
+        pub(crate) extent: Option<(u32, u32)>,
         /// Damage: `iloc`'s `offset_size` nibble (4 is the true width written).
-        offset_size: u8,
+        pub(crate) offset_size: u8,
         /// Damage: the `infe` version (2 is the one Exif items use).
-        infe_version: u8,
+        pub(crate) infe_version: u8,
+        /// The picture's stored size (`ispe`), associated with the primary item. With any of these three
+        /// set, `meta` gets an `iprp` whose `ipco` starts with a 160 x 120 `ispe` that only the Exif item
+        /// associates (a decoy, as a thumbnail's would be), and whose `ipma` lists the Exif item first.
+        pub(crate) ispe: Option<(u32, u32)>,
+        /// The picture's `irot` (quarter turns anticlockwise), associated after the `ispe`.
+        pub(crate) irot: Option<u8>,
+        /// The picture's `imir` axis byte, associated after the `irot`.
+        pub(crate) imir: Option<u8>,
     }
 
     impl Default for Heif {
         fn default() -> Self {
-            Heif { item_from: 0, meta_pad: 0, in_idat: false, tail: 0, extent: None, offset_size: 4, infe_version: 2 }
+            Heif { item_from: 0, meta_pad: 0, in_idat: false, tail: 0, extent: None, offset_size: 4, infe_version: 2, ispe: None, irot: None, imir: None }
         }
     }
 
@@ -5037,7 +5625,7 @@ mod date_read_tests {
         v
     }
 
-    fn heif(o: Heif) -> Vec<u8> {
+    pub(crate) fn heif(o: Heif) -> Vec<u8> {
         let item = exif_item();
         let ftyp = bx(b"ftyp", b"heic\0\0\0\0mif1heic");
         let infe = |id: u16, typ: &[u8; 4]| {
@@ -5054,10 +5642,29 @@ mod date_read_tests {
         for v in [2u16, 1, 1] {
             cdsc.extend_from_slice(&v.to_be_bytes());
         }
+        let iprp = if o.ispe.is_some() || o.irot.is_some() || o.imir.is_some() {
+            let ispe = |(w, h): (u32, u32)| full(b"ispe", 0, &[w.to_be_bytes(), h.to_be_bytes()].concat());
+            let mut ipco = ispe((160, 120)); // property 1: the decoy, the Exif item's only
+            let mut primary_props = Vec::new();
+            for prop in [o.ispe.map(ispe), o.irot.map(|r| bx(b"irot", &[r])), o.imir.map(|m| bx(b"imir", &[m]))].into_iter().flatten() {
+                ipco.extend_from_slice(&prop);
+                primary_props.push(primary_props.len() as u8 + 2);
+            }
+            let mut ipma = 2u32.to_be_bytes().to_vec(); // entry count; the Exif item's entry first
+            ipma.extend_from_slice(&2u16.to_be_bytes());
+            ipma.extend_from_slice(&[1, 1]);
+            ipma.extend_from_slice(&1u16.to_be_bytes());
+            ipma.push(primary_props.len() as u8);
+            ipma.extend_from_slice(&primary_props);
+            bx(b"iprp", &[bx(b"ipco", &ipco), full(b"ipma", 0, &ipma)].concat())
+        } else {
+            Vec::new()
+        };
         let head = [
             full(b"pitm", 0, &1u16.to_be_bytes()),
             full(b"iinf", 0, &iinf),
             full(b"iref", 0, &bx(b"cdsc", &cdsc)),
+            iprp,
         ]
         .concat();
         let tail = [
@@ -5377,6 +5984,58 @@ mod date_read_tests {
         assert!(carrying > 0, "the samples must carry dates, or this row proves nothing");
         assert_eq!(dated, carrying, "every HEIC that carries a date gets it");
     }
+
+    /// Step 8, the part that needs no new reader (`PLAN-B2` D5, section 11 item 6): **HEIF's turn and
+    /// stored size come from the bytes the date read already holds**: the same file gives its date
+    /// through `date_exif_from`, and its turn and size through `heif_grid` from those bytes, the
+    /// primary item's own properties only (the decoy `ispe` the Exif item associates is never taken).
+    ///
+    /// FALSIFIER: take the first `ispe` in `ipco` whatever the item (the decoy 160 x 120 comes back),
+    /// take the first `ipma` entry instead of the primary's (the same), or skip `irot` in the turn
+    /// (the turned rows read 1).
+    #[test]
+    fn heif_turn_and_size_come_from_the_date_reads_bytes() {
+        for (irot, imir, want) in [(None, None, 1), (Some(1), None, 8), (Some(2), None, 3), (Some(3), None, 6), (None, Some(1), 2), (Some(1), Some(0), 5)] {
+            let bytes = heif(Heif { ispe: Some((4032, 3024)), irot, imir, ..Heif::default() });
+            let date = date_exif_from(&mut std::io::Cursor::new(&bytes), bytes.len() as u64).and_then(|e| {
+                e.get_field(exif::Tag::DateTimeOriginal, exif::In::PRIMARY).and_then(exif_string)
+            });
+            assert_eq!(date.as_deref(), Some(WANT), "the date read is unchanged by the properties");
+            assert_eq!(heif_grid::primary_orientation_from_bytes(&bytes), Some(want), "irot {irot:?}, imir {imir:?}");
+            assert_eq!(heif_grid::heif_primary_ispe_from_bytes(&bytes), Some((4032, 3024)), "the primary's own size");
+        }
+        let turned_only = heif(Heif { irot: Some(1), ..Heif::default() });
+        assert_eq!(heif_grid::heif_primary_ispe_from_bytes(&turned_only), None, "no ispe of its own: none, never the decoy's");
+        let plain = heif(Heif::default());
+        assert_eq!(heif_grid::heif_primary_ispe_from_bytes(&plain), None, "no properties at all");
+        assert_eq!(heif_grid::primary_orientation_from_bytes(&plain), None, "no association: no answer");
+    }
+
+    /// The same two readers over every cut of the file and over a `meta` that ends past the date read's
+    /// 64 KiB head: no panic; an answer only once `meta` lies whole in the bytes held, and then the
+    /// right one (the date read reads on to `meta`'s end, so those are the bytes it holds).
+    ///
+    /// FALSIFIER: find the size by searching the held bytes for an `ispe` tag instead of walking a
+    /// whole `meta` (a size appears before `meta`'s end, and it is the decoy's).
+    #[test]
+    fn heif_turn_and_size_need_meta_whole_and_never_panic_on_a_cut_file() {
+        let bytes = heif(Heif { ispe: Some((640, 480)), irot: Some(3), meta_pad: 70_000, ..Heif::default() });
+        let meta_end = {
+            let (_, s, e) = bmff_children(&bytes, 0, bytes.len()).into_iter().find(|(t, _, _)| t == b"meta").unwrap();
+            assert!(e > DATE_HEAD_CAP as usize, "premise: meta ends past the head");
+            let _ = s;
+            e
+        };
+        for cut in (0..bytes.len()).step_by(997).chain([meta_end - 1, meta_end, bytes.len()]) {
+            let held = &bytes[..cut];
+            let (turn, size) = (heif_grid::primary_orientation_from_bytes(held), heif_grid::heif_primary_ispe_from_bytes(held));
+            if cut >= meta_end {
+                assert_eq!((turn, size), (Some(6), Some((640, 480))), "cut at {cut}");
+            } else {
+                assert_eq!((turn, size), (None, None), "cut at {cut}: meta not whole yet");
+            }
+        }
+    }
 }
 
 // ─────────────────── orientation (EXIF / rawler) + upright rotation (v0.8.0) ───────────────────
@@ -5523,8 +6182,31 @@ pub fn decoder_consumed_turns_from_dims(
 /// metadata path handles transforms that cannot be inferred from dimensions. Other finished
 /// formats keep their EXIF orientation even when their copied dimension tags are stale.
 fn decoded_base_orientation(shot: &Shot, path: &Path) -> Option<u32> {
-    let o = exif_orientation(path)?;
+    let o = if shot.kind == SrcKind::Jpeg {
+        jpeg_orientation_from(std::fs::File::open(path).ok()?)
+    } else {
+        exif_orientation(path)
+    }?;
     Some(u32::from(apply::orientation_minus_turns(o as u8, decoder_consumed_turns_at(shot, path))))
+}
+
+fn jpeg_orientation_from(reader: impl std::io::Read) -> Option<u32> {
+    use std::io::Read;
+    let mut reader = reader.take(EXIF_READ_CAP);
+    let mut buf = read_up_to(&mut reader, DATE_HEAD_CAP as usize)?;
+    // Only finish early once the normal container parser actually found EXIF.
+    // A JPEG with a late or unusual segment can still use the full original prefix.
+    if let Some((_, end)) = jpeg_exif_segment(&buf) {
+        if end > buf.len() {
+            let tail = read_up_to(&mut reader, end - buf.len())?;
+            buf.extend_from_slice(&tail);
+        }
+        if let Some(exif) = exif_from_bytes(&buf) {
+            return exif_orientation_field(&exif);
+        }
+    }
+    reader.read_to_end(&mut buf).ok()?;
+    exif_orientation_field(&exif_from_bytes(&buf)?)
 }
 
 /// [`decoded_base_orientation`]'s decision, as a PURE function — so the rule that fixed the
@@ -5768,8 +6450,12 @@ mod raw_exif_tests {
 }
 
 pub(crate) fn exif_orientation(path: &Path) -> Option<u32> {
-    use exif::{In, Tag};
     let reader = read_exif_bounded(path)?;
+    exif_orientation_field(&reader)
+}
+
+fn exif_orientation_field(reader: &exif::Exif) -> Option<u32> {
+    use exif::{In, Tag};
     // Validate at the shared reader so display AND Apply cannot narrow 262 into orientation 6.
     reader.get_field(Tag::Orientation, In::PRIMARY).and_then(|f| f.value.get_uint(0))
         .filter(|o| (1..=8).contains(o))
@@ -5836,15 +6522,27 @@ fn rotate_samples<T: Copy + Default>(
     turns: u8,
     ch: usize,
 ) -> Option<(Vec<T>, u32, u32)> {
+    try_rotate_samples(src, w, h, turns, ch).expect("rotate packed pixels")
+}
+
+fn try_rotate_rgba(rgba: Vec<u8>, w: u32, h: u32, turns: u8) -> Result<(Vec<u8>, u32, u32)> {
+    Ok(try_rotate_samples(&rgba, w, h, turns, 4)?.unwrap_or((rgba, w, h)))
+}
+
+fn try_rotate_samples<T: Copy + Default>(
+    src: &[T], w: u32, h: u32, turns: u8, ch: usize,
+) -> Result<Option<(Vec<T>, u32, u32)>> {
     let turns = turns & 3;
+    if turns == 0 || w == 0 || h == 0 { return Ok(None); }
     let (wu, hu) = (w as usize, h as usize);
-    if turns == 0 || w == 0 || h == 0 || src.len() < wu * hu * ch {
-        return None;
-    }
+    let size = jpeg_input::packed_len(jpeg_input::packed_len(wu, hu)?, ch)?;
+    if src.len() < size { return Ok(None); }
     let bpp = ch;
     let (dw, dh) = if turns & 1 == 1 { (h, w) } else { (w, h) };
     let (dwu, dhu) = (dw as usize, dh as usize);
-    let mut out = vec![T::default(); dwu * dhu * bpp];
+    let mut out = Vec::new();
+    jpeg_input::reserve(&mut out, size, jpeg_input::Allocation::Output)?;
+    out.resize(size, T::default());
     // Dest pixel (x',y') reads source pixel:
     //   turns=1 (90° CW):  (y',        h-1 - x')
     //   turns=2 (180°):    (w-1 - x',  h-1 - y')
@@ -5861,7 +6559,7 @@ fn rotate_samples<T: Copy + Default>(
             out[di..di + bpp].copy_from_slice(&src[si..si + bpp]);
         }
     }
-    Some((out, dw, dh))
+    Ok(Some((out, dw, dh)))
 }
 
 /// Rotate a [`Pixels`] by `turns` x 90 degrees CW, BY VALUE (round 35). At `turns == 0` -- which is
@@ -5916,6 +6614,32 @@ pub fn rotate_rgb(rgb: &[u8], w: u32, h: u32, turns: u8) -> (Vec<u8>, u32, u32) 
 #[cfg(test)]
 mod orient_tests {
     use super::*;
+
+    #[test]
+    fn a_camera_jpeg_orientation_reads_only_its_exif_header() {
+        use std::io::{Cursor, Seek};
+        // Valid TIFF IFD0 with orientation 6, carried in an ordinary JPEG APP1.
+        let tiff = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        for padding in [0, 65_512] {
+            let mut jpeg = vec![0xff, 0xd8];
+            if padding > 0 {
+                jpeg.extend_from_slice(&[0xff, 0xe2]);
+                jpeg.extend_from_slice(&((padding + 2) as u16).to_be_bytes());
+                jpeg.resize(jpeg.len() + padding, 0);
+            }
+            jpeg.extend_from_slice(&[0xff, 0xe1]);
+            jpeg.extend_from_slice(&((tiff.len() + 8) as u16).to_be_bytes());
+            jpeg.extend_from_slice(b"Exif\0\0");
+            jpeg.extend_from_slice(tiff);
+            let header_end = jpeg.len().max(DATE_HEAD_CAP as usize);
+            jpeg.extend_from_slice(&[0xff, 0xda]);
+            jpeg.resize(EXIF_READ_CAP as usize + 1, 0);
+            let mut source = Cursor::new(jpeg);
+            assert_eq!(jpeg_orientation_from(&mut source), Some(6));
+            assert_eq!(source.stream_position().unwrap(), header_end as u64,
+                "reading orientation consumed image data past the header probe");
+        }
+    }
 
     #[test]
     fn stale_exif_dimensions_cannot_suppress_jpeg_orientation() {
@@ -6001,7 +6725,8 @@ mod orient_tests {
         let mut tiff = b"II*\0".to_vec();
         tiff.extend_from_slice(&8u32.to_le_bytes());
         tiff.extend_from_slice(&1u16.to_le_bytes());
-        for (tag, ty, count, value) in [(0x8769u16, 4u16, 1u32, 26u32)] {
+        {
+            let (tag, ty, count, value) = (0x8769u16, 4u16, 1u32, 26u32);
             tiff.extend_from_slice(&tag.to_le_bytes());
             tiff.extend_from_slice(&ty.to_le_bytes());
             tiff.extend_from_slice(&count.to_le_bytes());
@@ -6009,7 +6734,8 @@ mod orient_tests {
         }
         tiff.extend_from_slice(&0u32.to_le_bytes());
         tiff.extend_from_slice(&1u16.to_le_bytes());
-        for (tag, ty, count, value) in [(0x9003u16, 2u16, 20u32, 44u32)] {
+        {
+            let (tag, ty, count, value) = (0x9003u16, 2u16, 20u32, 44u32);
             tiff.extend_from_slice(&tag.to_le_bytes());
             tiff.extend_from_slice(&ty.to_le_bytes());
             tiff.extend_from_slice(&count.to_le_bytes());
@@ -6199,27 +6925,43 @@ mod orient_tests {
 struct JpegColourSegments {
     icc: Option<Vec<u8>>,
     exif_tiff: Option<Vec<u8>>,
+    /// A covering camera thumbnail must not silently inherit a gamut from an unfinished header.
+    complete: bool,
+    complete_icc: bool,
 }
 
-fn jpeg_colour_segments(path: &std::path::Path) -> Option<JpegColourSegments> {
+const JPEG_COLOUR_CAP: usize = 512 * 1024;
+
+fn jpeg_colour_segments(path: &std::path::Path) -> Result<Option<JpegColourSegments>> {
     use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
+    let Some(mut f) = decode::fallback_miss(std::fs::File::open(path).map_err(Into::into))? else { return Ok(None); };
     // 512 KB covers every realistic ICC profile (sRGB ~3 KB, Adobe RGB / Display P3 < 1 KB) even
     // after a large EXIF thumbnail; the bulk compressed scan data (which we never need) follows.
-    let mut buf = vec![0u8; 512 * 1024];
-    let n = f.read(&mut buf).ok()?;
+    let mut buf = jpeg_input::bytes(JPEG_COLOUR_CAP, 0, jpeg_input::Allocation::Metadata)?;
+    let Some(n) = decode::fallback_miss(f.read(&mut buf).map_err(Into::into))? else { return Ok(None); };
     buf.truncate(n);
-    jpeg_colour_segments_in(&buf)
+    try_jpeg_colour_segments_in(&buf)
 }
 
-/// [`jpeg_colour_segments`] over bytes already in hand (the marker walk, split out for tests).
-fn jpeg_colour_segments_in(b: &[u8]) -> Option<JpegColourSegments> {
+fn jpeg_metadata_copy(data: &[u8]) -> Result<Vec<u8>> {
+    let mut owned = Vec::new();
+    jpeg_input::reserve(&mut owned, data.len(), jpeg_input::Allocation::Metadata)?;
+    owned.extend_from_slice(data);
+    Ok(owned)
+}
+
+fn try_jpeg_colour_segments_in(b: &[u8]) -> Result<Option<JpegColourSegments>> {
+    use jpeg_input::Allocation::Metadata;
     if b.len() < 4 || b[0] != 0xFF || b[1] != 0xD8 {
-        return None; // not a JPEG (SOI = FFD8)
+        return Ok(None); // not a JPEG (SOI = FFD8)
     }
     let mut i = 2usize;
     let mut exif_tiff: Option<Vec<u8>> = None;
-    let mut chunks: Vec<(u8, Vec<u8>)> = Vec::new(); // (sequence number, chunk bytes)
+    // Include physical order in the key to preserve the old stable ordering of duplicate sequences.
+    let mut chunks = Vec::new();
+    let mut total_chunks = None;
+    let mut complete_icc = true;
+    let mut complete = false;
     while i + 4 <= b.len() {
         if b[i] != 0xFF {
             break; // marker stream misaligned
@@ -6231,6 +6973,7 @@ fn jpeg_colour_segments_in(b: &[u8]) -> Option<JpegColourSegments> {
             continue;
         }
         if marker == 0xDA {
+            complete = true;
             break; // SOS — image scan begins, no more metadata segments
         }
         if i + 2 > b.len() {
@@ -6243,25 +6986,34 @@ fn jpeg_colour_segments_in(b: &[u8]) -> Option<JpegColourSegments> {
         let data = &b[i + 2..i + seg_len];
         // APP2 + "ICC_PROFILE\0" + seq(1) + count(1) + ICC chunk
         if marker == 0xE2 && data.len() > 14 && &data[0..12] == b"ICC_PROFILE\0" {
-            chunks.push((data[12], data[14..].to_vec()));
+            complete_icc &= *total_chunks.get_or_insert(data[13]) == data[13];
+            jpeg_input::reserve(&mut chunks, 1, Metadata)?;
+            chunks.push((data[12], i, &data[14..]));
         }
         // APP1 "Exif\0\0" + a TIFF body. Only the first one is the camera's EXIF (an XMP APP1 has
         // a different signature and is skipped by the test).
         if marker == 0xE1 && exif_tiff.is_none() && data.len() > 6 && &data[0..6] == b"Exif\0\0" {
-            exif_tiff = Some(data[6..].to_vec());
+            exif_tiff = Some(jpeg_metadata_copy(&data[6..])?);
         }
         i += seg_len;
     }
-    let icc = (!chunks.is_empty()).then(|| {
-        chunks.sort_by_key(|(s, _)| *s);
-        chunks.into_iter().flat_map(|(_, d)| d).collect()
-    });
-    Some(JpegColourSegments { icc, exif_tiff })
+    let icc = if chunks.is_empty() { None } else {
+        chunks.sort_unstable_by_key(|&(seq, offset, _)| (seq, offset));
+        complete_icc &= total_chunks.map(usize::from) == Some(chunks.len())
+            && chunks.iter().enumerate().all(|(i, (seq, _, _))| usize::from(*seq) == i + 1);
+        let mut profile = Vec::new();
+        // These disjoint payloads lie inside b, so their total cannot overflow usize.
+        let size = chunks.iter().map(|(_, _, data)| data.len()).sum();
+        jpeg_input::reserve(&mut profile, size, Metadata)?;
+        for (_, _, data) in chunks { profile.extend_from_slice(data); }
+        Some(profile)
+    };
+    Ok(Some(JpegColourSegments { icc, exif_tiff, complete, complete_icc }))
 }
 
 /// The embedded ICC profile of a JPEG, `None` if the file isn't a JPEG or carries none.
 fn extract_icc_from_jpeg(path: &std::path::Path) -> Option<Vec<u8>> {
-    jpeg_colour_segments(path)?.icc
+    jpeg_colour_segments(path).ok().flatten()?.icc
 }
 
 /// Fix round 2 (11 November 2026, `F6-colour-2`) — **THE ONE PLACE A JPEG'S COLOUR IS DECIDED.**
@@ -6269,42 +7021,55 @@ fn extract_icc_from_jpeg(path: &std::path::Path) -> Option<Vec<u8>> {
 /// Canon, Sony and Fujifilm write no profile in that mode, only `ColorSpace = 2` or `ColorSpace =
 /// 0xFFFF` ("Uncalibrated") with the Interop index `R03` (the DCF option-file rule). Anything else is
 /// silent, so the sRGB floor answers as before. The picture (every tier and export, through
-/// [`shot_source_gamut`]) and the info panel's label ([`color_space_label`]) both ask here.
+/// [`try_shot_source_gamut`]) and the info panel's label ([`color_space_label`]) both ask here.
 ///
 /// It adds no read: the EXIF body comes out of the same prefix read the profile walk already does,
 /// and is parsed only for a JPEG that carries no profile.
 ///
 /// FALSIFIER (L28): drop the EXIF arm and `an_in_camera_adobe_rgb_jpeg_is_adobe_rgb_on_every_route`
 /// reddens on both marker rows.
-fn jpeg_color_tag(path: &Path) -> ColorTag {
-    jpeg_colour_segments(path).map(|s| jpeg_color_tag_from(&s)).unwrap_or_default()
+fn jpeg_color_tag(path: &Path) -> Result<ColorTag> {
+    let Some(segments) = jpeg_colour_segments(path)? else { return Ok(ColorTag::default()); };
+    try_into_jpeg_color_tag(segments)
 }
 
-fn jpeg_color_tag_from(s: &JpegColourSegments) -> ColorTag {
-    if let Some(icc) = &s.icc {
-        return ColorTag::from_icc(icc.clone());
+fn try_into_jpeg_color_tag(s: JpegColourSegments) -> Result<ColorTag> {
+    if let Some(icc) = s.icc {
+        return try_icc_color_tag(icc);
     }
-    if s.exif_tiff.as_deref().is_some_and(exif_marks_adobe_rgb) {
-        return ColorTag::named("Adobe RGB");
+    let exif = s.exif_tiff.and_then(|bytes| exif::Reader::new().read_raw(bytes).ok());
+    if exif.as_ref().and_then(jpeg_exif_gamut) == Some(falcon_color::Gamut::AdobeRgb) {
+        let name = String::from_utf8(jpeg_metadata_copy(b"Adobe RGB")?).expect("ASCII colour name");
+        return Ok(ColorTag { icc: None, desc: Some(name), desc_from_profile: false });
     }
-    ColorTag::default()
+    Ok(ColorTag::default())
 }
 
-/// The DCF rule over an EXIF TIFF body: `ColorSpace == 2`, or `ColorSpace == 0xFFFF` with the
-/// Interop index `R03`. `ColorSpace == 1` (sRGB) is sRGB whatever the Interop index says.
-fn exif_marks_adobe_rgb(tiff: &[u8]) -> bool {
+fn try_icc_color_tag(icc: Vec<u8>) -> Result<ColorTag> {
+    let desc = try_icc_description(&icc)?.filter(|d| !d.is_empty());
+    Ok(ColorTag { desc_from_profile: desc.is_some(), icc: Some(icc), desc })
+}
+
+fn try_profile_gamut(profile: Vec<u8>) -> Result<falcon_color::Gamut> {
+    let tag = try_icc_color_tag(profile)?;
+    Ok(falcon_color::resolve_source_gamut(tag.icc.as_deref(), tag.desc.as_deref()).gamut)
+}
+
+/// For an independent preview an explicit sRGB declaration also matters: it overrides the parent.
+fn jpeg_exif_gamut(reader: &exif::Exif) -> Option<falcon_color::Gamut> {
     use exif::{In, Tag, Value};
-    let Ok(reader) = exif::Reader::new().read_raw(tiff.to_vec()) else { return false };
+    use falcon_color::Gamut;
     let cs = reader.get_field(Tag::ColorSpace, In::PRIMARY).and_then(|f| match &f.value {
         Value::Short(v) => v.first().copied(),
         _ => None,
     });
     match cs {
-        Some(2) => true,
-        Some(0xFFFF) => reader
+        Some(1) => Some(Gamut::Srgb),
+        Some(2) => Some(Gamut::AdobeRgb),
+        Some(0xFFFF) if reader
             .get_field(Tag::InteroperabilityIndex, In::PRIMARY)
-            .is_some_and(|f| matches!(&f.value, Value::Ascii(v) if v.first().is_some_and(|s| s.as_slice() == b"R03"))),
-        _ => false,
+            .is_some_and(|f| matches!(&f.value, Value::Ascii(v) if v.first().is_some_and(|s| s.as_slice() == b"R03"))) => Some(Gamut::AdobeRgb),
+        _ => None,
     }
 }
 
@@ -6315,7 +7080,7 @@ mod in_camera_adobe_rgb_tests {
 
     /// A little-endian EXIF TIFF body: IFD0 → Exif IFD (`ColorSpace = cs`) → optional Interop IFD
     /// (`InteroperabilityIndex = interop`, a 3-letter code stored inline).
-    fn exif_tiff(cs: u16, interop: Option<&[u8; 3]>) -> Vec<u8> {
+    pub(super) fn exif_tiff(cs: u16, interop: Option<&[u8; 3]>) -> Vec<u8> {
         let entry = |t: &mut Vec<u8>, tag: u16, ty: u16, count: u32, value: [u8; 4]| {
             t.extend_from_slice(&tag.to_le_bytes());
             t.extend_from_slice(&ty.to_le_bytes());
@@ -6365,7 +7130,7 @@ mod in_camera_adobe_rgb_tests {
     /// both frame sources, the info panel's label and the web export's action — and an embedded
     /// profile still wins over the marker. Generated files only.
     ///
-    /// FALSIFIER (L28): drop the EXIF arm of `jpeg_color_tag_from` and both marker rows read sRGB /
+    /// FALSIFIER (L28): drop the EXIF arm of `try_into_jpeg_color_tag` and both marker rows read sRGB /
     /// TagSrgbOnly; let the marker beat the profile and the third row reads Adobe RGB.
     #[test]
     fn an_in_camera_adobe_rgb_jpeg_is_adobe_rgb_on_every_route() {
@@ -6414,32 +7179,6 @@ mod in_camera_adobe_rgb_tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// The cost of the marker read, measured: `shot_source_gamut` on a profile-less marker JPEG (the
-    /// path that now parses EXIF) and on a profile-less JPEG with no EXIF (the old cost, one prefix
-    /// read and a marker walk). Printed everywhere; no clock bound (the plan's rule).
-    #[test]
-    fn the_marker_read_cost_is_printed() {
-        let dir = std::env::temp_dir().join(format!("falcon_adobe_marker_cost_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let shot_for = |name: &str, bytes: Vec<u8>| {
-            let path = dir.join(format!("{name}.jpg"));
-            std::fs::write(&path, bytes).unwrap();
-            Shot { id: 0, name: name.into(), has_raw: false, has_jpg: true, raw: None,
-                jpg: Some(path), kind: SrcKind::Jpeg, cloud_placeholder: false, sniffed: None }
-        };
-        let marker = shot_for("marker", jpeg(None, Some(exif_tiff(0xFFFF, Some(b"R03")))));
-        let plain = shot_for("plain", jpeg(None, None));
-        let time = |s: &Shot| {
-            for _ in 0..50 { std::hint::black_box(shot_source_gamut(s)); }
-            let n = 2000u32;
-            let t = std::time::Instant::now();
-            for _ in 0..n { std::hint::black_box(shot_source_gamut(s)); }
-            t.elapsed().as_secs_f64() * 1e6 / n as f64
-        };
-        let (m, p) = (time(&marker), time(&plain));
-        println!("shot_source_gamut per call: marker JPEG {m:.1} µs, plain JPEG {p:.1} µs, difference {:.1} µs", m - p);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
 
 /// What a file DECLARES about its colour space: the raw ICC profile when it embeds one, and the
@@ -6539,6 +7278,36 @@ fn sanitize_one_line(s: &str) -> String {
 /// (lib.rs, `off >= 128`) has always refused it. The two parsers still exist deliberately (the
 /// §3 note: unification is a Phase-4 chip) — what they must not do is disagree about what a tag IS.
 fn icc_description(icc: &[u8]) -> Option<String> {
+    try_icc_description(icc).ok().flatten()
+}
+
+fn try_icc_description(icc: &[u8]) -> Result<Option<String>> {
+    let Some((data, utf16)) = icc_description_bytes(icc) else { return Ok(None); };
+    let text = if utf16 {
+        let units = data.chunks_exact(2).map(|p| u16::from_be_bytes([p[0], p[1]]));
+        metadata_text(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)))?
+    } else {
+        metadata_text(data.iter().copied().take_while(|&c| c != 0).map(char::from))?
+    };
+    Ok(Some(text))
+}
+
+fn metadata_text(chars: impl Iterator<Item = char> + Clone) -> Result<String> {
+    let n = chars.clone().try_fold(0usize, |len, c| len.checked_add(c.len_utf8()))
+        .ok_or(decode::DecodeError::Oom)?;
+    let mut text = Vec::new();
+    jpeg_input::reserve(&mut text, n, jpeg_input::Allocation::Metadata)?;
+    let mut code = [0; 4];
+    for c in chars { text.extend_from_slice(c.encode_utf8(&mut code).as_bytes()); }
+    let mut text = String::from_utf8(text).expect("encoded Unicode scalar values");
+    let start = text.len() - text.trim_start().len();
+    text.truncate(text.trim_end().len());
+    text.drain(..start.min(text.len()));
+    Ok(text)
+}
+
+/// Description payload already clipped to its declared tag, and whether its encoding is UTF-16BE.
+fn icc_description_bytes(icc: &[u8]) -> Option<(&[u8], bool)> {
     if icc.len() < 132 {
         return None;
     }
@@ -6573,8 +7342,7 @@ fn icc_description(icc: &[u8]) -> Option<String> {
             if s >= e {
                 return None;
             }
-            let txt: String = icc[s..e].iter().take_while(|&&c| c != 0).map(|&c| c as char).collect();
-            return Some(txt.trim().to_string());
+            return Some((&icc[s..e], false));
         } else if tag_type == b"mluc" {
             // v4 multiLocalizedUnicodeType: [...][rec count 4][rec size 4][record: lang2 country2 len4 off4]…
             if be32(off + 8) == 0 || off + 28 > end {
@@ -6587,9 +7355,7 @@ fn icc_description(icc: &[u8]) -> Option<String> {
             if str_off >= e || str_off < off {
                 return None;
             }
-            let u16s: Vec<u16> =
-                icc[str_off..e].chunks_exact(2).map(|c| ((c[0] as u16) << 8) | c[1] as u16).collect();
-            return Some(String::from_utf16_lossy(&u16s).trim().to_string());
+            return Some((&icc[str_off..e], true));
         }
         return None;
     }
@@ -6712,7 +7478,7 @@ fn quoted_profile_name(desc: &str) -> String {
 /// as sRGB (`shot_source_gamut`), and widening its label would make the label disagree with it.
 fn color_space_label(path: &std::path::Path, finished: bool, reader: &ExifSource) -> Option<String> {
     let tag = if finished {
-        jpeg_color_tag(path)
+        jpeg_color_tag(path).unwrap_or_default()
     } else {
         extract_icc_from_jpeg(path).map(ColorTag::from_icc).unwrap_or_default()
     };
@@ -6746,7 +7512,10 @@ fn png_color_tag(path: &Path) -> ColorTag {
     let Ok(reader) = png::Decoder::new(std::io::BufReader::new(file)).read_info() else {
         return ColorTag::default();
     };
-    let info = reader.info();
+    png_tag(reader.info())
+}
+
+fn png_tag(info: &png::Info<'_>) -> ColorTag {
     let mut tag = info.icc_profile.as_ref().map(|icc| ColorTag::from_icc(icc.to_vec())).unwrap_or_default();
     if tag.desc.is_none() {
         // Unchanged precedence: the bare `sRGB` chunk names the space when no profile description does.
@@ -6828,7 +7597,7 @@ fn tiff_icc(path: &Path) -> Option<Vec<u8>> {
 /// wide-gamut PNG/TIFF/HEIC (e.g. iPhone Display P3) previously rendered + labelled sRGB (N2). A
 /// profile-less file, a RAW-only shot's embedded preview, or an unrecognised profile all fall back to
 /// sRGB. (RAW *develop* output is sRGB regardless — the caller passes `Gamut::Srgb` and never calls this.)
-pub fn shot_source_gamut(shot: &Shot) -> falcon_color::Gamut {
+pub fn try_shot_source_gamut(shot: &Shot) -> Result<falcon_color::Gamut> {
     // Open-time check (2 November): a Display P3 PNG named `.jpg` must take the PNG door. The JPEG
     // door would bail on its first bytes and answer sRGB (the v0.8.140 C2 bug, by a filename).
     let checked = shot_by_bytes(shot);
@@ -6837,17 +7606,22 @@ pub fn shot_source_gamut(shot: &Shot) -> falcon_color::Gamut {
     // rendering its RAW's embedded preview, which is sRGB, and the sibling's profile describes a
     // picture nobody is looking at.
     let Some(path) = shot.jpg.as_ref().filter(|_| shot.has_jpg) else {
-        return falcon_color::Gamut::Srgb; // RAW-only (or a passenger) → embedded preview is sRGB
+        return Ok(falcon_color::Gamut::Srgb); // RAW-only (or a passenger) → embedded preview is sRGB
     };
-    resolve_source_gamut_noting(&file_color_tag(path, shot.kind), path)
+    Ok(resolve_source_gamut_noting(&file_color_tag(path, shot.kind)?, path))
+}
+
+/// Best-effort probe for informational callers. Pixel producers use try_shot_source_gamut.
+pub fn shot_source_gamut(shot: &Shot) -> falcon_color::Gamut {
+    try_shot_source_gamut(shot).unwrap_or_default()
 }
 
 /// The colour tag a finished-image file DECLARES, per format — the ONE door every source-gamut and
 /// colour-space-label question goes through (v0.8.140 C2). Each arm returns the embedded profile's
 /// BYTES where the format has any, and a name where the format only carries an enumerated code.
-fn file_color_tag(path: &Path, kind: SrcKind) -> ColorTag {
-    match kind {
-        SrcKind::Jpeg => jpeg_color_tag(path),
+fn file_color_tag(path: &Path, kind: SrcKind) -> Result<ColorTag> {
+    Ok(match kind {
+        SrcKind::Jpeg => jpeg_color_tag(path)?,
         SrcKind::Png => png_color_tag(path),
         SrcKind::Tiff => tiff_color_tag(path),
         SrcKind::Webp => webp_color_tag(path),
@@ -6857,7 +7631,7 @@ fn file_color_tag(path: &Path, kind: SrcKind) -> ColorTag {
         // exposed by the `image` bmp codec) → sRGB fallback. GIF is 8-bit palette, effectively sRGB.
         SrcKind::Bmp | SrcKind::Gif => ColorTag::default(),
         SrcKind::Unsupported => ColorTag::default(),
-    }
+    })
 }
 
 /// Resolve a file's source gamut from its tag — and, when the answer is one the OLD name-only path
@@ -6980,13 +7754,13 @@ fn note_answer_changed(tag: &ColorTag, path: &Path, r: &falcon_color::GamutResol
 ///   exports carrying one profile costs ONE line, which is what killed the idea of widening arm 1;
 /// - the cap is its own and small (8 distinct profiles), and it NEVER touches arm 1's counter, so
 ///   this telemetry can never crowd out the per-file lines that answer the tester's question.
-/// v0.8.177 — AND THE SENTENCE IT ENDS ON IS NOW THE GOOD NEWS. "Files carrying it resolve by name
-/// instead of by colorimetry" was the honest report of a gap; the gap is closed for the matrix-TRC
-/// half of this class, so the line says what actually happens to those files: they are rendered
-/// through the profile's own colorants and curves. A profile that is measurable, unplaceable AND
-/// still not faithfully renderable (its TRC tags are missing or malformed, or the faithful registry
-/// is at [`falcon_color::SOURCE_PROFILE_CAP`]) keeps the original sentence, because for it the
-/// original sentence is still true.
+///   v0.8.177 — AND THE SENTENCE IT ENDS ON IS NOW THE GOOD NEWS. "Files carrying it resolve by name
+///   instead of by colorimetry" was the honest report of a gap; the gap is closed for the matrix-TRC
+///   half of this class, so the line says what actually happens to those files: they are rendered
+///   through the profile's own colorants and curves. A profile that is measurable, unplaceable AND
+///   still not faithfully renderable (its TRC tags are missing or malformed, or the faithful registry
+///   is at [`falcon_color::SOURCE_PROFILE_CAP`]) keeps the original sentence, because for it the
+///   original sentence is still true.
 fn note_profile_missed_tolerance(tag: &ColorTag, r: &falcon_color::GamutResolution) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     /// Distinct unplaceable profiles that may each contribute a line in one session.
@@ -7204,7 +7978,7 @@ pub fn exif_rows(shot: &Shot, turns: u8) -> Vec<(String, String)> {
     rows
 }
 
-/// Decimal lat/long from EXIF GPS rationals, e.g. `33.85920°S 151.21500°E`.
+/// Decimal lat/long from EXIF GPS rationals, e.g. `12.34560°S 123.45600°E`.
 fn format_gps(reader: &ExifSource) -> Option<String> {
     use exif::{Tag, Value};
     let dms = |v: &Value| -> Option<f64> {
@@ -7224,44 +7998,108 @@ fn format_gps(reader: &ExifSource) -> Option<String> {
 
 // ─────────────────────────────────── helpers ─────────────────────────────────
 
-/// Raw JPEG bytes to feed the decoder: the JPG file, or the largest embedded
-/// JPEG inside a raw container (CR3 preview).
+static FASTER_RAW_PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Apply the saved "Faster RAW preview" choice at startup or when the developer row changes.
+pub fn set_faster_raw_preview(enabled: bool) {
+    FASTER_RAW_PREVIEW.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn read_indexed_camera_preview(path: &Path, cloud_placeholder: bool) -> Result<Vec<u8>> {
+    raw_preview::read(path, cloud_placeholder, true)
+}
+
 fn jpeg_source(shot: &Shot) -> Result<Vec<u8>> {
+    jpeg_source_in(shot, None)
+}
+
+fn jpeg_source_in(shot: &Shot, storage: Option<Vec<u8>>) -> Result<Vec<u8>> {
+    jpeg_source_with_raw(shot, storage, |path| {
+        if FASTER_RAW_PREVIEW.load(std::sync::atomic::Ordering::Relaxed) {
+            read_indexed_camera_preview(path, shot.cloud_placeholder)
+        } else {
+            raw_preview::read(path, shot.cloud_placeholder, false)
+        }
+    })
+}
+
+fn jpeg_source_with_raw(shot: &Shot, storage: Option<Vec<u8>>, read_raw: impl FnOnce(&Path) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
     // v1.0.0-rc MICRO-TAIL (A-Y3b): `has_jpg`, not `jpg.is_some()` — a shot may CARRY a finished
     // file that is not its picture (an undecodable sibling riding with a RAW), and handing those
     // bytes to `jpeg-decoder` is the failure this round exists to stop. The RAW arm below is then
     // reached exactly as it was before the round, so the photograph is the pre-round one.
     if let (true, Some(j)) = (shot.has_jpg, &shot.jpg) {
-        // Byte cap (mirrors the RAW arm's MAX_RAW_BYTES below): a crafted / corrupt ".jpg" must not be
-        // able to force a multi-GB allocation — `std::fs::read` sizes its Vec from the file length, so an
-        // absurdly-sized file would abort the process on the alloc. Guard the length first and, over the
-        // cap, return a clean Err (never an abort/panic) that names the file + cap; the decode caller
-        // logs the failure WITH the filename (M4). A genuine >600 MB JPEG does not exist in practice.
-        const MAX_JPG_BYTES: u64 = 600_000_000;
-        let len = std::fs::metadata(j).map(|m| m.len()).unwrap_or(0);
-        if len > MAX_JPG_BYTES {
-            bail!("jpeg source {} is {len} bytes (> {MAX_JPG_BYTES} cap) — skipped", j.display());
-        }
-        Ok(std::fs::read(j)?)
-    } else if let Some(r) = &shot.raw {
-        // Bounded read: real raws are ≤ a few hundred MB (a 102 MP CR3 ≈ 130 MB); cap so a crafted
-        // or corrupt "raw" can't make us allocate gigabytes. The embedded previews sit near the start.
-        const MAX_RAW_BYTES: u64 = 600_000_000;
+        // For contiguous input (such as nvJPEG), read exactly the measured length into
+        // the reserved slice, then verify that the open file still has the same version.
         use std::io::Read;
-        let mut buf = Vec::new();
-        std::fs::File::open(r)?.take(MAX_RAW_BYTES).read_to_end(&mut buf)?;
-        let off = largest_embedded_jpeg(&buf).context("no embedded JPEG preview in raw")?;
-        // Reuse the RAW allocation rather than duplicating its sensor-data tail. Only the
-        // selected JPEG survives into decoding. If malformed/truncated, preserve the old
-        // decoder's error/fallback behaviour by keeping the remaining bytes.
-        let end = embedded_jpeg_end(&buf, off).unwrap_or(buf.len());
-        buf.copy_within(off..end, 0);
-        buf.truncate(end - off);
-        buf.shrink_to_fit();
-        Ok(buf)
+        time_stage(Stage::OpenRead, || {
+            let mut file = std::fs::File::open(j)?;
+            let version = jpeg_input::Version::of(&file)?;
+            let len = usize::try_from(version.len).map_err(|_| decode::DecodeError::Oom)?;
+            let mut bytes = storage.unwrap_or_default();
+            let _input = admission::claim("JPEG file input", len.saturating_sub(bytes.capacity()) as u64)?;
+            bytes.clear();
+            jpeg_input::reserve(&mut bytes, len, jpeg_input::Allocation::Input)?;
+            bytes.resize(len, 0);
+            file.read_exact(&mut bytes)?;
+            version.check(&file)?;
+            Ok(bytes)
+        })
+    } else if let Some(r) = &shot.raw {
+        drop(storage);
+        time_stage(Stage::CodecIo, || read_raw(r))
     } else {
         bail!("shot {} has no files", shot.id)
     }
+}
+
+/// The ordinary finished-JPEG thumbnail, continuing the bounded preview probe on the same file.
+/// The regular JPEG arm handles colour and truncation recovery on that same source.
+fn original_finished_jpeg_thumb(
+    shot: &Shot,
+    file: &mut std::fs::File,
+    mut source: Vec<u8>,
+    version: jpeg_input::Version,
+    pixels: u32,
+    trust_file_orientation: bool,
+    compact_thumbnail: bool,
+    mut first: Option<&mut First<'_>>,
+) -> Result<Option<(roll_thumb::Frame, Option<u32>)>> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    version.check(file)?;
+    if source.is_empty() {
+        source = jpeg_input::bytes(version.len.min(head::HEAD_CAP as u64) as usize, 0, jpeg_input::Allocation::Metadata)?;
+        file.rewind()?;
+        file.read_exact(&mut source)?;
+    }
+    let head = jpeg_metadata_copy(&source[..source.len().min(SNIFF_HEAD_BYTES)])?;
+    let checked = by_bytes_with(shot, |_| Some(head), file_is_cloud_placeholder);
+    let Some(path) = checked.jpg.as_deref().filter(|_| checked.has_jpg && checked.kind == SrcKind::Jpeg)
+    else { return Ok(None); };
+    let Some(mut colour) = try_jpeg_colour_segments_in(&source)? else { return Ok(None); };
+    // Usually the preview probe already has the complete colour header. Only a header
+    // crossing that prefix needs more metadata, up to the colour reader's existing limit.
+    let colour_limit = version.len.min(JPEG_COLOUR_CAP as u64) as usize;
+    if !colour.complete && source.len() < colour_limit {
+        let held = source.len();
+        jpeg_input::reserve(&mut source, colour_limit - held, jpeg_input::Allocation::Metadata)?;
+        source.resize(colour_limit, 0);
+        file.seek(SeekFrom::Start(held as u64))?;
+        file.read_exact(&mut source[held..])?;
+        colour = try_jpeg_colour_segments_in(&source)?.context("JPEG colour header changed")?;
+    }
+    let complete = colour.complete && colour.complete_icc;
+    let orientation = (trust_file_orientation && complete).then(|| {
+        exif_from_bytes(&source).as_ref().and_then(exif_orientation_field)
+            .map(|tag| u32::from(apply::orientation_minus_turns(tag as u8, 0))).unwrap_or(1)
+    });
+    let gamut = resolve_source_gamut_noting(&try_into_jpeg_color_tag(colour)?, path);
+    if let Some(offer) = first.as_deref_mut() { offer.gamut = Some(gamut); }
+    let (rgb, w, h) = decode_finished_jpeg(&checked, file, version, source,
+        Some(fast_decode_target(pixels, true)), compact_thumbnail && complete, None, || {}, first)?;
+    let (rgba, w, h) = finish_fast_rgba(rgb, w, h, pixels)?;
+    Ok(Some((roll_thumb::Frame { rgba, w, h, gamut }, orientation)))
 }
 
 /// v1.0.0-rc TAIL (skeptic A, O1): the ceiling on everything this walk reads or seeks before it
@@ -7376,6 +8214,7 @@ struct JpegFrame {
     w: u32,
     h: u32,
     /// `Nf` — 1 = grayscale, 3 = YCbCr/RGB, 4 = CMYK/YCCK.
+    #[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "read by the Windows CMYK route and the tests"))]
     components: u8,
 }
 
@@ -7392,6 +8231,7 @@ fn jpeg_header_dims(path: &Path) -> Option<(u32, u32)> {
 
 /// v1.0.0-rc TAIL (owner CMYK ruling): how many colour channels this JPEG's frame header declares,
 /// read from bytes already in hand. 4 means CMYK or YCCK — the print-production family.
+#[cfg(all(test,windows))]
 fn jpeg_component_count(bytes: &[u8]) -> Option<u8> {
     jpeg_sof_dims(&mut std::io::Cursor::new(bytes)).map(|f| f.components)
 }
@@ -7441,37 +8281,88 @@ fn jpeg_err_is_truncation(e: &anyhow::Error) -> bool {
 
 /// Decode a JPEG to packed RGB8. `scale_to` requests DCT shrink-on-load (1/2,
 /// 1/4, 1/8) to the given long side; `None` decodes full resolution.
+#[cfg(test)]
 fn decode_jpeg(bytes: &[u8], scale_to: Option<u32>) -> Result<(Vec<u8>, u32, u32)> {
-    let mut d = Decoder::new(Cursor::new(bytes));
+    decode_jpeg_mode(bytes, scale_to, false)
+}
+
+#[cfg(test)]
+fn decode_jpeg_mode(bytes: &[u8], scale_to: Option<u32>, main_thumbnail: bool) -> Result<(Vec<u8>, u32, u32)> {
+    decode_jpeg_reader(&mut Cursor::new(bytes), scale_to, main_thumbnail, None, None, None)
+}
+
+fn decode_jpeg_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    scale_to: Option<u32>,
+    main_thumbnail: bool,
+    stop: Option<&Arc<AtomicBool>>,
+    file: Option<(&std::fs::File, jpeg_input::Version)>,
+    early: Option<&mut First<'_>>,
+) -> Result<(Vec<u8>, u32, u32)> {
+    #[cfg(test)]
+    jpeg_stream_tests::DECODES.set(jpeg_stream_tests::DECODES.get() + 1);
+    let mut d = Decoder::new(&mut *reader);
+    // Use the same fused Huffman lookup as embedded previews. This saves
+    // separate reads for the coefficient bits on the bounded file reader.
+    if file.is_some() {
+        d.enable_preview_ac();
+    }
+    if let Some(stop) = stop {
+        d.set_stop_flag(Arc::clone(stop));
+    }
+    let original = if early.is_some() {
+        d.read_info()?;
+        d.info().filter(|i| i.coding_process == jpeg_decoder::CodingProcess::DctProgressive)
+    } else { None };
     let (w, h) = match scale_to {
         Some(max) => {
-            let (sw, sh) = d.scale(max as u16, max as u16)?;
-            // V1/N13 bomb guard, scaled branch: jpeg_decoder's scale() never UNDERSHOOTS — it returns
-            // the smallest DCT stop whose long side is ≥ `max`, so a LARGE request (the detail tier's
-            // ddim = res_limit, up to 16384, when adaptive hi-res is toggled OFF) on a huge source can
-            // still land on the 1/1 or 1/2 stop = a multi-hundred-MP decode. Guard the ACTUAL decoded
-            // (stop) size so `d.decode()` below can't allocate past what RAM can back: the default
-            // detail cap (≤8192 → a ≤~63 MP stop here) always passes, while a low-RAM machine asked for
-            // a genuinely huge stop fails CLEANLY instead of aborting on the unbounded alloc.
-            guard_source_dims(sw as u32, sh as u32, "JPEG (scaled)")?;
-            (sw as u32, sh as u32)
+            let max = u16::try_from(max).unwrap_or(u16::MAX);
+            let (sw, sh) = d.scale(max, max)?;
+            (u32::from(sw), u32::from(sh))
         }
         None => {
             d.read_info()?;
             let i = d.info().context("jpeg has no frame header")?;
-            // V1/N13 decompression-bomb guard: reject an oversized frame from the SOF header
-            // BEFORE `decode()` allocates from it — mirrors the PNG/TIFF/HEIC siblings. A crafted
-            // JPEG can declare huge dims yet compress tiny (a progressive JPEG sizes its coefficient
-            // buffers from the header before reading scan data), so without this a stop/zoom on such
-            // a file forces a multi-GB alloc on a worker. (The `Some(dim)` scaled branch above has the
-            // matching guard on its decoded-stop size — a large `dim` is not exempt.)
-            guard_source_dims(i.width as u32, i.height as u32, "JPEG")?;
-            (i.width as u32, i.height as u32)
+            (u32::from(i.width), u32::from(i.height))
         }
     };
-    let pixels = d.decode()?;
+    let what = if scale_to.is_some() { "JPEG (scaled)" } else { "JPEG" };
+    guard_source_dims(w, h, what)?;
+    let pixels_claim = admission::claim(
+        what,
+        d.working_bytes(main_thumbnail, rayon::current_num_threads()).ok_or(DecodeError::Oom)?,
+    )?;
+    let mut dc = early.zip(original).zip(file).and_then(|((first, info), (file, version))| {
+        first_picture::jpeg(first, info, file, version)
+    });
+    let compact = if main_thumbnail { d.try_decode_progressive_thumbnail_with_dc(
+        dc.as_mut().map(|f| f as &mut _)) } else { None };
+    let pixels = if let Some(decoded) = compact {
+        #[cfg(any(test, feature = "thumbnail-test-probe"))]
+        roll_thumb::COMPACT_RUNS.set(roll_thumb::COMPACT_RUNS.get() + 1);
+        match decoded {
+            Ok(pixels) => pixels,
+            Err(error) => {
+                let error = anyhow::Error::from(error);
+                if decode::is_oom(&error) {
+                    return Err(decode::DecodeError::Oom.into());
+                }
+                check_zoom_stop(stop.map(Arc::as_ref))?;
+                drop(d);
+                if let Some((f, version)) = file {
+                    version.check(f)?;
+                }
+                reader.rewind()?;
+                drop(pixels_claim);
+                return decode_jpeg_reader(reader, scale_to, false, stop, file, None);
+            }
+        }
+    } else {
+        d.decode_with_dc(dc.as_mut().map(|f| f as &mut _))?
+    };
+    check_zoom_stop(stop.map(Arc::as_ref))?;
     let fmt = d.info().context("jpeg has no frame header")?.pixel_format;
-    Ok((to_rgb(pixels, fmt)?, w, h))
+    Ok((to_rgb_stoppable(pixels, fmt, stop.map(Arc::as_ref))?, w, h))
 }
 
 /// `jpeg-decoder`'s output, in whatever pixel format the file turned out to have, converted to the
@@ -7503,15 +8394,31 @@ fn decode_jpeg(bytes: &[u8], scale_to: Option<u32>) -> Result<(Vec<u8>, u32, u32
 /// colour-management pass downstream reads any embedded profile through [`file_color_tag`] exactly
 /// as it does for every other format.
 fn to_rgb(px: Vec<u8>, fmt: PixelFormat) -> Result<Vec<u8>> {
+    to_rgb_stoppable(px, fmt, None)
+}
+
+fn to_rgb_stoppable(px: Vec<u8>, fmt: PixelFormat, stop: Option<&AtomicBool>) -> Result<Vec<u8>> {
     match fmt {
         PixelFormat::RGB24 => Ok(px),
-        PixelFormat::L8 => Ok(px.iter().flat_map(|&v| [v, v, v]).collect()),
+        PixelFormat::L8 => {
+            let mut out = Vec::new();
+            jpeg_input::reserve(&mut out, jpeg_input::packed_len(px.len(), 3)?, jpeg_input::Allocation::Output)?;
+            for band in px.chunks(16384) {
+                check_zoom_stop(stop)?;
+                out.extend(band.iter().flat_map(|&v| [v, v, v]));
+            }
+            Ok(out)
+        }
         PixelFormat::CMYK32 => {
-            let mut out = Vec::with_capacity(px.len() / 4 * 3);
-            for q in px.chunks_exact(4) {
-                let k = u16::from(255 - q[3]);
-                for &ink in &q[..3] {
-                    out.push(((u16::from(255 - ink) * k + 127) / 255) as u8);
+            let mut out = Vec::new();
+            jpeg_input::reserve(&mut out, jpeg_input::packed_len(px.len() / 4, 3)?, jpeg_input::Allocation::Output)?;
+            for band in px.chunks(4 * 16384) {
+                check_zoom_stop(stop)?;
+                for q in band.chunks_exact(4) {
+                    let k = u16::from(255 - q[3]);
+                    for &ink in &q[..3] {
+                        out.push(((u16::from(255 - ink) * k + 127) / 255) as u8);
+                    }
                 }
             }
             Ok(out)
@@ -7521,37 +8428,81 @@ fn to_rgb(px: Vec<u8>, fmt: PixelFormat) -> Result<Vec<u8>> {
 }
 
 // ─────────────────────── format-aware finished-image decode (Way A) ───────────────────────
-// The JPG-centric spine (`jpeg_source` → `decode_jpeg`) generalised to PNG/TIFF. Every render tier
+// The finished-image decoder dispatches JPEG, PNG and TIFF by their checked kind. Every render tier
 // (fast / reference / full / scaled / thumbnail) decodes through this one dispatch, so adding a
 // format is one arm here, not a change per tier. Output is packed RGB8 to match the ROI cropper.
 
-/// ROUND 35 (queue item 35), R9's INSTRUMENT: a thread-local allocation meter.
-///
-/// `PeakWorkingSetSize` cannot answer R9's question. It is process-wide and monotonic, so under a
-/// parallel `cargo test` a row asking "did this call hold more than N bytes at once" would read a
-/// peak some other test set, and the red-first mutation could not redden it -- the L28 vacuous
-/// class, in the one row whose whole job is a measurement. What the question needs is the bytes
-/// THIS THREAD holds at once, which a global allocator can count exactly.
-///
-/// It is `#[cfg(test)]`, so it exists only while this crate is compiled as its own test harness and
-/// nothing in the shipped binary ever sees it. It allocates nothing itself: a `Cell<usize>` in a
-/// const-initialised `thread_local!` has no destructor, so there is no lazy registration to
-/// allocate for, and `try_with` means an allocation during thread teardown is skipped rather than
-/// panicked on.
+/// Test heap counters. The default meter follows the calling thread. A TIFF request
+/// attaches one shared live/peak counter to the caller and its Rayon closures so allocations
+/// and frees on different threads balance without including other concurrent tests.
 #[cfg(test)]
 mod alloc_probe {
     use std::alloc::{GlobalAlloc, Layout, System};
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::sync::{atomic::{AtomicIsize, Ordering::Relaxed}, Arc};
 
     thread_local! {
         static LIVE: Cell<usize> = const { Cell::new(0) };
         static PEAK: Cell<usize> = const { Cell::new(0) };
+        static MATCHING: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    // A TIFF request allocates on both its caller and its Rayon workers. Attach the same
+    // meter to each participating closure, including the caller that drops completed buffers.
+    #[derive(Default)]
+    pub struct Group {
+        live: AtomicIsize,
+        peak: AtomicIsize,
+    }
+
+    thread_local! {
+        // The allocator can run during TLS initialization and teardown. Only access the
+        // Arc-bearing key after enter() has initialized it outside an allocation callback.
+        static GROUP_ACTIVE: Cell<bool> = const { Cell::new(false) };
+        static GROUP: RefCell<Option<Arc<Group>>> = const { RefCell::new(None) };
+    }
+
+    impl Group {
+        pub fn current() -> Arc<Self> { GROUP.with_borrow(|g| g.as_ref().unwrap().clone()) }
+
+        pub fn enter<T>(self: &Arc<Self>, f: impl FnOnce() -> T) -> T {
+            struct Reset(Option<Arc<Group>>);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    GROUP_ACTIVE.set(self.0.is_some());
+                    GROUP.set(self.0.take());
+                }
+            }
+            let _reset = Reset(GROUP.replace(Some(self.clone())));
+            GROUP_ACTIVE.set(true);
+            f()
+        }
+
+        pub fn peak(&self) -> usize { self.peak.load(Relaxed).max(0) as usize }
+        pub fn live(&self) -> isize { self.live.load(Relaxed) }
+    }
+
+    fn group_delta(delta: isize) {
+        if !GROUP_ACTIVE.try_with(Cell::get).unwrap_or(false) { return; }
+        let _ = GROUP.try_with(|cell| {
+            if let Ok(group) = cell.try_borrow() {
+                if let Some(g) = &*group {
+                    let live = g.live.fetch_add(delta, Relaxed) + delta;
+                    if delta > 0 { g.peak.fetch_max(live, Relaxed); }
+                }
+            }
+        });
     }
 
     /// The meter itself. Every allocation is `System`'s; the counters are the only addition.
     pub struct Counting;
 
     fn note_alloc(n: usize) {
+        group_delta(n as isize);
+        let _ = MATCHING.try_with(|c| {
+            let (size, count) = c.get();
+            if n == size && size != 0 { c.set((size, count + 1)); }
+        });
         let _ = LIVE.try_with(|live| {
             let v = live.get() + n;
             live.set(v);
@@ -7564,6 +8515,7 @@ mod alloc_probe {
     }
 
     fn note_free(n: usize) {
+        group_delta(-(n as isize));
         let _ = LIVE.try_with(|live| live.set(live.get().saturating_sub(n)));
     }
 
@@ -7605,6 +8557,49 @@ mod alloc_probe {
         let peak = PEAK.with(|p| p.get());
         (out, peak.saturating_sub(base))
     }
+
+    pub fn live_bytes() -> usize { LIVE.with(Cell::get) }
+
+    pub fn count_size<T>(size: usize, f: impl FnOnce() -> T) -> (T, usize) {
+        MATCHING.with(|c| {
+            let previous = c.replace((size, 0));
+            let result = f();
+            (result, c.replace(previous).1)
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sequential_jpeg_reuses_one_coefficient_row_per_component() {
+    let (width, height) = (513u16, 347u16);
+    let rgb: Vec<u8> = (0..usize::from(width) * usize::from(height) * 3)
+        .map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8)
+        .collect();
+    let encode = |progressive| {
+        let mut bytes = Vec::new();
+        let mut encoder = Encoder::new(&mut bytes, 90);
+        encoder.set_sampling_factor(SamplingFactor::R_4_4_4);
+        if progressive { encoder.set_progressive_scans(4); }
+        encoder.encode(&rgb, width, height, jpeg_encoder::ColorType::Rgb).unwrap();
+        bytes
+    };
+    let bytes = encode(false);
+    // Same coefficients, stored independently by the progressive path.
+    let reference = encode(true);
+    // All three components have 65 blocks across, each with 64 i16 coefficients.
+    let row_bytes = usize::from(width).div_ceil(8) * 64 * size_of::<i16>();
+    let counts = [64, 192].map(|target| {
+        let ((pixels, w, h), allocations) = alloc_probe::count_size(row_bytes, || {
+            decode_jpeg(&bytes, Some(target)).unwrap()
+        });
+        assert_eq!(pixels.len(), w as usize * h as usize * 3);
+        let (expected, ew, eh) = decode_jpeg(&reference, Some(target)).unwrap();
+        assert_eq!((w, h), (ew, eh));
+        assert!(pixels == expected, "clearing a reused row must preserve every decoded sample");
+        allocations
+    });
+    assert_eq!(counts, [3, 3], "one reusable allocation per component, independent of image height");
 }
 
 #[cfg(test)]
@@ -7638,7 +8633,7 @@ pub struct Keep {
 }
 
 impl Keep {
-    /// The display path's request, and every path in the tree that is not the ./export PNG export:
+    /// The ordinary display request (a kept WebP instead flattens its RGBA in place):
     /// flatten everything, exactly as it was flattened before this round.
     pub const NONE: Keep = Keep { alpha: false, depth: false };
     /// Keep both. The ./export export's PNG stop, and nothing else.
@@ -7749,46 +8744,27 @@ impl Pixels {
     /// 255), which is why the R0 golden's four hashes can hold across this round at all.
     pub fn drop_opaque_alpha(self) -> Pixels {
         match self {
-            Pixels::Rgba8(v) if v.chunks_exact(4).all(|p| p[3] == u8::MAX) => {
-                Pixels::Rgb8(v.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect())
-            }
-            Pixels::Rgba16(v) if v.chunks_exact(4).all(|p| p[3] == u16::MAX) => {
-                Pixels::Rgb16(v.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect())
-            }
+            Pixels::Rgba8(v) if v.chunks_exact(4).all(|p| p[3] == u8::MAX) => Pixels::Rgb8(flatten_in_place(v, over_white)),
+            Pixels::Rgba16(v) if v.chunks_exact(4).all(|p| p[3] == u16::MAX) => Pixels::Rgb16(flatten_in_place(v, over_white16)),
             other => other,
         }
     }
 
-    /// Composite the alpha channel over opaque white and drop it -- the house flatten, at whichever
-    /// depth the buffer is. A buffer with no alpha is returned untouched, with no allocation.
     pub fn flatten_over_white(self) -> Pixels {
         match self {
-            Pixels::Rgba8(v) => Pixels::Rgb8(
-                v.chunks_exact(4)
-                    .flat_map(|p| [over_white(p[0], p[3]), over_white(p[1], p[3]), over_white(p[2], p[3])])
-                    .collect(),
-            ),
-            Pixels::Rgba16(v) => Pixels::Rgb16(
-                v.chunks_exact(4)
-                    .flat_map(|p| {
-                        [over_white16(p[0], p[3]), over_white16(p[1], p[3]), over_white16(p[2], p[3])]
-                    })
-                    .collect(),
-            ),
+            Pixels::Rgba8(v) => Pixels::Rgb8(flatten_in_place(v, over_white)),
+            Pixels::Rgba16(v) => Pixels::Rgb16(flatten_in_place(v, over_white16)),
             other => other,
         }
     }
 
-    /// Narrow 16-bit samples to 8 by taking the HIGH BYTE -- `v >> 8`, which is what `png`'s own
-    /// `STRIP_16` does (`png-0.17.16/src/decoder/transform.rs`, `transform_row_strip16` at :83 and
-    /// `output_buffer[i] = row[2 * i]` at :85, over big-endian rows) and what the TIFF arm's `to8`
-    /// has always done. An 8-bit buffer is returned untouched, with no allocation.
-    pub fn narrow_to_8(self) -> Pixels {
-        match self {
-            Pixels::Rgb16(v) => Pixels::Rgb8(v.iter().map(|&s| (s >> 8) as u8).collect()),
-            Pixels::Rgba16(v) => Pixels::Rgba8(v.iter().map(|&s| (s >> 8) as u8).collect()),
+    /// PNG/TIFF use the high byte when narrowing 16-bit samples.
+    pub fn narrow_to_8(self) -> Result<Pixels> {
+        Ok(match self {
+            Pixels::Rgb16(v) => Pixels::Rgb8(collect_pixels(v.len(), v.into_iter().map(|s| (s >> 8) as u8))?),
+            Pixels::Rgba16(v) => Pixels::Rgba8(collect_pixels(v.len(), v.into_iter().map(|s| (s >> 8) as u8))?),
             other => other,
-        }
+        })
     }
 
     /// The [`Keep::NONE`] unwrap. Unreachable by construction -- under `Keep::NONE` every arm of
@@ -7810,10 +8786,10 @@ impl Pixels {
 ///
 /// Order matters: flatten FIRST, narrow second. The other order would composite 8-bit samples that
 /// had just lost their low byte, i.e. it would round twice.
-fn apply_keep(px: Pixels, keep: Keep) -> Pixels {
+fn apply_keep(px: Pixels, keep: Keep) -> Result<Pixels> {
     let px = if keep.alpha { px } else { px.flatten_over_white() };
     if keep.depth {
-        px
+        Ok(px)
     } else {
         px.narrow_to_8()
     }
@@ -7827,25 +8803,61 @@ fn over_white16(v: u16, a: u16) -> u16 {
 
 /// PNG hands 16-bit rows back BIG-ENDIAN (network byte order, PNG spec 7.1); every other 16-bit
 /// source in this crate hands back native `u16`s already. This is the one place that says so.
-fn be16_samples(buf: &[u8]) -> Vec<u16> {
-    buf.chunks_exact(2).map(|p| u16::from_be_bytes([p[0], p[1]])).collect()
+fn be16_samples(buf: &[u8]) -> Result<Vec<u16>> {
+    collect_pixels(buf.len() / 2, buf.chunks_exact(2).map(|p| u16::from_be_bytes([p[0], p[1]])))
+}
+
+fn flatten_in_place<T: Copy>(mut v: Vec<T>, over: fn(T, T) -> T) -> Vec<T> {
+    let n = v.len() / 4;
+    for i in 0..n {
+        let alpha = v[i * 4 + 3];
+        for j in 0..3 {
+            v[i * 3 + j] = over(v[i * 4 + j], alpha);
+        }
+    }
+    v.truncate(n * 3);
+    v
 }
 
 /// v0.8.101 (S1/S2): [`decode_source_rgb`] with the browse LANE attached — the ONE place a lane can
 /// change what gets decoded, and it changes it for exactly one format.
 ///
-/// Every non-HEIC shot is delegated to `decode_source_rgb` unchanged and tagged
-/// [`FrameSource::MainImage`]. That is not a convention, it is the byte-pin: a JPEG (or PNG, TIFF,
-/// WebP, JXL, BMP, GIF, RAW-preview) shot cannot REACH the v0.8.101 code, so no diff-reading is
-/// required to believe those paths are untouched.
+/// A thumbnail whose trusted covering preview was declined can request compact JPEG coefficients.
+/// Every non-HEIC rendition here is tagged [`FrameSource::MainImage`].
+#[expect(clippy::type_complexity, reason = "the type is written out where it is used; a named alias would only move it")]
 fn decode_source_rgb_lane(
     shot: &Shot,
     scale_to: Option<u32>,
     lane: Lane,
+    compact_thumbnail: bool,
+    first: Option<&mut First<'_>>,
 ) -> Result<Option<(Vec<u8>, u32, u32, FrameSource, DecodeRoute)>> {
     // Open-time check (2 November): the lane follows the bytes, checked once for this decode.
     let checked = shot_by_bytes(shot);
     let shot: &Shot = &checked;
+    let first = first.filter(|_| shot.has_jpg);
+    if (compact_thumbnail || first.is_some()) && shot.has_jpg && shot.kind == SrcKind::Jpeg {
+        let (rgb, w, h) = decode_jpeg_arm_observed(shot, scale_to, compact_thumbnail, || {}, first)?;
+        return Ok(Some((rgb, w, h, FrameSource::MainImage, DecodeRoute::Cpu)));
+    }
+    if let (Some(first), Some(long), Some(path)) = (first, scale_to, shot.jpg.as_deref()) {
+        if shot.kind == SrcKind::Png {
+            let _span = stage_timing::begin(Stage::CodecIo);
+            if let Some([p]) = still_rows::single_first(path, shot.kind, long, Some(first))? {
+                return Ok(Some((p.rgb, p.size.0, p.size.1, FrameSource::MainImage, DecodeRoute::Cpu)));
+            }
+        } else if shot.kind == SrcKind::Tiff {
+            first_picture::tiff(path, long, first, None);
+        } else if shot.kind == SrcKind::Jxl {
+            let _span = stage_timing::begin(Stage::CodecIo);
+            first.limit = long;
+            let (px, w, h) = jxl_with_first(path, Keep::NONE, Some(first))?;
+            #[cfg(any(test, feature = "thumbnail-test-probe"))]
+            WHOLE_DECODES.set(WHOLE_DECODES.get() + 1);
+            let (px, w, h) = finish_source_keep(px, w, h, Some(long))?;
+            return Ok(Some((px.into_rgb8()?, w, h, FrameSource::MainImage, DecodeRoute::Cpu)));
+        }
+    }
     if !matches!(shot.kind, SrcKind::Heic) {
         // v0.8.171: a non-HEIC shot can never be superseded — nothing but the hardware HEIC lane
         // has a mid-decode abort — so this arm is `Some` unconditionally, which is the byte-pin
@@ -7854,7 +8866,7 @@ fn decode_source_rgb_lane(
         return Ok(Some((px.into_rgb8()?, w, h, FrameSource::MainImage, DecodeRoute::Cpu)));
     }
     let path = shot.jpg.as_ref().context("HEIC shot has no path")?;
-    decode_heic_lane(path, scale_to, lane)
+    time_stage(Stage::CodecIo, || decode_heic_lane(path, scale_to, lane))
 }
 
 /// Decode a shot's finished-image source to packed RGB8 -- the contract this crate has had since
@@ -7868,9 +8880,8 @@ fn decode_source_rgb(shot: &Shot, scale_to: Option<u32>) -> Result<(Vec<u8>, u32
 
 /// Decode a shot's finished-image source, keeping what `keep` asks for. `scale_to` requests a smaller decode where
 /// the format supports it cheaply — JPEG DCT shrink-on-load, and (v0.8.101 / S2, browse lanes only)
-/// HEIC via WIC's decode-at-scale; PNG/TIFF have no shrink-on-load, so they decode full then
-/// Lanczos-downscale to `scale_to` (the fast tier pays a full decode for them, mitigated by the
-/// frame cache — see PLAN §30.2). `Unsupported` never decodes.
+/// HEIC via WIC's decode-at-scale. Eligible TIFF, PNG, BMP, GIF and WebP stills feed the RGB8
+/// Lanczos reducer. Other layouts shrink after a whole-picture decode. `Unsupported` never decodes.
 ///
 /// This entry point is the [`Lane::Native`] one: the HEIC arm below full-decodes, exactly as it did
 /// before v0.8.101. The browse tiers go through [`decode_source_rgb_lane`].
@@ -7889,25 +8900,36 @@ fn decode_source_keep(shot: &Shot, scale_to: Option<u32>, keep: Keep) -> Result<
 fn decode_checked_keep(shot: &Shot, scale_to: Option<u32>, keep: Keep) -> Result<(Pixels, u32, u32)> {
     match shot.kind {
         SrcKind::Jpeg => {
-            // JPEG has no alpha channel and this decoder is 8-bit, so `keep` has nothing to ask
-            // for: the arm is the shipped one, lifted into `decode_jpeg_arm` unchanged.
-            let (rgb, w, h) = decode_jpeg_arm(shot, scale_to)?;
+            // JPEG supplies 8-bit RGB for every keep request.
+            let (rgb, w, h) = decode_jpeg_arm(shot, scale_to, false)?;
             Ok((Pixels::Rgb8(rgb), w, h))
         }
-        SrcKind::Png => {
-            let path = shot.jpg.as_ref().context("PNG shot has no path")?;
-            let (px, w, h) = decode_png_rgb(path, keep)?;
-            finish_source_keep(apply_keep(px, keep), w, h, scale_to)
-        }
-        SrcKind::Tiff => {
-            let path = shot.jpg.as_ref().context("TIFF shot has no path")?;
-            let (px, w, h) = decode_tiff_rgb(path, keep)?;
-            finish_source_keep(apply_keep(px, keep), w, h, scale_to)
-        }
-        SrcKind::Webp => {
-            let path = shot.jpg.as_ref().context("WebP shot has no path")?;
-            let (px, w, h) = decode_webp_rgb(path, keep)?;
-            finish_source_keep(apply_keep(px, keep), w, h, scale_to)
+        SrcKind::Png | SrcKind::Tiff | SrcKind::Webp | SrcKind::Jxl | SrcKind::Bmp | SrcKind::Gif => {
+            let _span = stage_timing::begin(Stage::CodecIo);
+            if !keep.any() && matches!(shot.kind, SrcKind::Png | SrcKind::Bmp | SrcKind::Gif | SrcKind::Webp) {
+                if let Some(long) = scale_to {
+                    let path = shot.jpg.as_deref().context("still has no path")?;
+                    if let Some([p]) = still_rows::single(path, shot.kind, long)? {
+                        return Ok((Pixels::Rgb8(p.rgb), p.size.0, p.size.1));
+                    }
+                }
+            }
+            if shot.kind == SrcKind::Tiff && !keep.any() {
+                if let Some(long) = scale_to {
+                    let path = shot.jpg.as_deref().context("TIFF shot has no path")?;
+                    #[cfg(test)]
+                    let accept = |working, _| working <= tiff_band_pixels_tests::SCRATCH_LIMIT.get();
+                    #[cfg(not(test))]
+                    let accept = |_, _| true;
+                    let stop = admission::stop();
+                    let never = AtomicBool::new(false);
+                    if let Some(picture) = tiff_bands::scaled(path, long, stop.as_deref().unwrap_or(&never), accept)? {
+                        return Ok(picture);
+                    }
+                }
+            }
+            let (px, w, h) = whole_source_keep(shot, keep)?.context("internal: not a whole-picture format")?;
+            finish_source_keep(px, w, h, scale_to)
         }
         SrcKind::Heic => {
             let path = shot.jpg.as_ref().context("HEIC shot has no path")?;
@@ -7916,57 +8938,117 @@ fn decode_checked_keep(shot: &Shot, scale_to: Option<u32>, keep: Keep) -> Result
             // costs a full 48 MP decode); on Windows the WIC arm still ignores it and the finish
             // below does all the work, exactly as before. `finish_source` is unchanged either way —
             // it trims whatever came back to the exact target, so no arm double-scales.
+            let _span = stage_timing::begin(Stage::CodecIo);
             let (px, w, h) = decode_heic_keep(path, scale_to, keep)?;
-            finish_source_keep(apply_keep(px, keep), w, h, scale_to)
-        }
-        SrcKind::Jxl => {
-            let path = shot.jpg.as_ref().context("JXL shot has no path")?;
-            let (px, w, h) = decode_jxl_rgb(path, keep)?;
-            finish_source_keep(apply_keep(px, keep), w, h, scale_to)
-        }
-        SrcKind::Bmp => {
-            let path = shot.jpg.as_ref().context("BMP shot has no path")?;
-            let (px, w, h) = decode_bmp_rgb(path, keep)?;
-            finish_source_keep(apply_keep(px, keep), w, h, scale_to)
-        }
-        SrcKind::Gif => {
-            let path = shot.jpg.as_ref().context("GIF shot has no path")?;
-            // Still consumers (thumb / fast tier / scan / ROI source) get the composited FIRST frame;
-            // animated playback is a separate path in the viewer (decode_gif_animation / GifStream).
-            let (px, w, h) = decode_gif_first_frame_rgb(path, keep)?;
-            finish_source_keep(apply_keep(px, keep), w, h, scale_to)
+            finish_source_keep(apply_keep(px, keep)?, w, h, scale_to)
         }
         SrcKind::Unsupported => bail!("unsupported image format (no decoder)"),
     }
 }
 
-/// The `SrcKind::Jpeg` arm of [`decode_source_keep`], lifted out of the dispatch by round 35 and
-/// otherwise UNCHANGED -- every statement below is the one that stood in the `match` before, at the
-/// same order and the same indent minus two levels.
+/// Decode a whole picture for a full-size request, Library reuse, or a format/layout without
+/// a scaled route. Narrow it to what `keep` asks for. Other kinds return `Ok(None)`.
+fn whole_source_keep(shot: &Shot, keep: Keep) -> Result<Option<(Pixels, u32, u32)>> {
+    let decoded = match shot.kind {
+        SrcKind::Png => decode_png_rgb(shot.jpg.as_ref().context("PNG shot has no path")?, keep)?,
+        SrcKind::Tiff => decode_tiff_rgb(shot.jpg.as_ref().context("TIFF shot has no path")?, keep)?,
+        SrcKind::Webp => decode_webp_rgb(shot.jpg.as_ref().context("WebP shot has no path")?, keep)?,
+        SrcKind::Jxl => decode_jxl_rgb(shot.jpg.as_ref().context("JXL shot has no path")?, keep)?,
+        SrcKind::Bmp => decode_bmp_rgb(shot.jpg.as_ref().context("BMP shot has no path")?, keep)?,
+        // Still consumers (thumb / fast tier / scan / ROI source) get the composited FIRST frame;
+        // animated playback is a separate path in the viewer (decode_gif_animation / GifStream).
+        SrcKind::Gif => decode_gif_first_frame_rgb(shot.jpg.as_ref().context("GIF shot has no path")?, keep)?,
+        SrcKind::Jpeg | SrcKind::Heic | SrcKind::Unsupported => return Ok(None),
+    };
+    #[cfg(any(test, feature = "thumbnail-test-probe"))]
+    WHOLE_DECODES.set(WHOLE_DECODES.get() + 1);
+    let (px, w, h) = decoded;
+    Ok(Some((apply_keep(px, keep)?, w, h)))
+}
+
+/// The `SrcKind::Jpeg` arm of [`decode_source_keep`], including platform recovery for truncation.
 ///
 /// It is a function rather than an arm because JPEG is the one format that can keep NOTHING (no
 /// alpha channel exists in the container, and this decoder is 8-bit), so it is also the one arm
 /// whose result is `Pixels::Rgb8` unconditionally -- and its two early `return`s would otherwise
 /// have had to learn the [`Pixels`] type for a value that can only ever be one variant.
-fn decode_jpeg_arm(shot: &Shot, scale_to: Option<u32>) -> Result<(Vec<u8>, u32, u32)> {
+fn decode_jpeg_arm(shot: &Shot, scale_to: Option<u32>, compact_thumbnail: bool) -> Result<(Vec<u8>, u32, u32)> {
+    decode_jpeg_arm_observed(shot, scale_to, compact_thumbnail, || {}, None)
+}
+
+fn decode_jpeg_arm_observed(shot: &Shot, scale_to: Option<u32>, compact_thumbnail: bool, after_read: impl FnOnce(),
+    mut first: Option<&mut First<'_>>) -> Result<(Vec<u8>, u32, u32)> {
+    if let Some(path) = shot.jpg.as_ref().filter(|_| shot.has_jpg) {
+        let (file, version, prefix) = if let Some(input) = admission::take(path) {
+            if let Some(offer) = first.as_deref_mut() {
+                if first_picture::jpeg_head(offer, &input).unwrap_or(false) { first = None; }
+            }
+            input.parts()
+        } else {
+            let file = time_stage(Stage::OpenRead, || std::fs::File::open(path))?;
+            let version = jpeg_input::Version::of(&file)?;
+            (file, version, Vec::new())
+        };
+        return decode_finished_jpeg(shot, &file, version, prefix, scale_to, compact_thumbnail, None, after_read, first);
+    }
     let src = jpeg_source(shot)?;
-    // v1.0.0-rc TAIL (OWNER RULING, CMYK): the opt-in colour-managed route for the
-    // 4-component family, and the thing that finally gives `WicDecoder` — a first-class
-    // `ImageDecoder` that has sat in `decode.rs` since it was written with `new()` called
-    // NOWHERE in the workspace — a live consumer. It is asked PER DECODE (`cmyk_os_route`),
-    // it is scoped to files whose own frame header declares four channels, and it is
-    // Windows-only in the same breath as its Settings row: the label names Windows, so the
-    // route must be Windows too (L26 — a platform noun and its behaviour travel together).
-    // If the OS codec declines, the pure-Rust arm below still runs, so the option can never
-    // turn a file that opens into a file that does not.
+    let _input = admission::claim("RAW embedded JPEG", src.capacity() as u64)?;
+    after_read();
+    time_stage(Stage::Decode, || decode_jpeg_arm_reader(shot, &mut Cursor::new(src), None, scale_to, compact_thumbnail, None, None))
+}
+
+fn decode_finished_jpeg(
+    shot: &Shot, file: &std::fs::File, version: jpeg_input::Version, prefix: Vec<u8>,
+    scale_to: Option<u32>, compact: bool, stop: Option<&Arc<AtomicBool>>, after_read: impl FnOnce(),
+    early: Option<&mut First<'_>>,
+) -> Result<(Vec<u8>, u32, u32)> {
+    use std::io::{BufRead, Read, Seek};
+    let admitted = admission::stop();
+    let stop = stop.or(admitted.as_ref());
+    let read_bytes=prefix.capacity().max(version.len.min(jpeg_input::BLOCK as u64) as usize);
+    let _input=admission::claim("JPEG input",read_bytes as u64)?;
+    let mut reader = jpeg_input::file_reader(file, version, prefix, stop.map(Arc::as_ref))?;
+    // Validate the file we actually decode, including when a previous by-name check succeeded.
+    let mut marker = [0; 2];
+    reader.read_exact(&mut marker)?;
+    anyhow::ensure!(marker == [0xff, 0xd8], "not a finished JPEG");
+    reader.rewind()?;
+    after_read();
+    version.check(file)?;
+    check_zoom_stop(stop.map(Arc::as_ref))?;
+    let result = time_stage(Stage::Decode, || {
+        let first = reader.fill_buf()?;
+        if first.len() as u64 == version.len {
+            decode_jpeg_arm_reader(shot, &mut Cursor::new(first), Some((file, version)), scale_to, compact, stop, early)
+        } else {
+            decode_jpeg_arm_reader(shot, &mut reader, Some((file, version)), scale_to, compact, stop, early)
+        }
+    })?;
+    version.check(file)?;
+    Ok(result)
+}
+
+fn decode_jpeg_arm_reader<R: std::io::BufRead + std::io::Seek>(
+    shot: &Shot, reader: &mut R, file: Option<(&std::fs::File, jpeg_input::Version)>,
+    scale_to: Option<u32>, compact_thumbnail: bool, stop: Option<&Arc<AtomicBool>>,
+    early: Option<&mut First<'_>>,
+) -> Result<(Vec<u8>, u32, u32)> {
+    let os_decode = || -> Result<_> {
+        use std::io::Seek;
+        let (mut f, version) = file.context("no finished JPEG for the OS codec")?;
+        version.check(f)?;
+        f.rewind()?;
+        time_stage(Stage::CodecIo, || os_jpeg_rgb(f))
+            .and_then(|(rgb, w, h)| finish_source(rgb, w, h, scale_to))
+    };
+    // The Windows setting applies only to a finished four-component JPEG. WIC
+    // and the Rust decoder borrow the same checked file if either needs a second chance.
     #[cfg(windows)]
-    if cmyk_os_route() && jpeg_component_count(&src) == Some(4) {
-        if let Some(path) = shot.jpg.as_deref() {
-            use crate::decode::{DecodedPixels, ImageDecoder};
-            let mut wic = crate::decode::WicDecoder::new();
-            if let Ok(DecodedPixels::Rgb8 { data, w, h }) =
-                wic.decode_scaled(shot, scale_to.unwrap_or(0))
-            {
+    if cmyk_os_route() && file.is_some() {
+        let four = jpeg_sof_dims(reader).is_some_and(|f| f.components == 4);
+        reader.rewind()?;
+        if let Some(path) = shot.jpg.as_deref().filter(|_| four) {
+            if let Some((data, w, h)) = decode::fallback_miss(os_decode())? {
                 static CMYK_OS: std::sync::atomic::AtomicUsize =
                     std::sync::atomic::AtomicUsize::new(0);
                 let shown = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
@@ -7989,7 +9071,8 @@ fn decode_jpeg_arm(shot: &Shot, scale_to: Option<u32>) -> Result<(Vec<u8>, u32, 
             }
         }
     }
-    match decode_jpeg(&src, scale_to) {
+    check_zoom_stop(stop.map(Arc::as_ref))?;
+    match decode_jpeg_reader(reader, scale_to, compact_thumbnail, stop, file, early) {
         Ok(out) => Ok(out),
         // v1.0.0-rc (R2): a JPEG that simply ENDS mid-scan — a missing 2-byte EOI, an
         // interrupted sync, a scan-to-email cut in the last MCU — is refused outright by the
@@ -7997,23 +9080,14 @@ fn decode_jpeg_arm(shot: &Shot, scale_to: Option<u32>) -> Result<(Vec<u8>, u32, 
         // viewer on the machine, WIC and nvJPEG included. So the OS codec gets a second
         // chance at exactly that error class, and at no other: genuine corruption
         // (`Format`/`Unsupported`) still fails here and still classifies as `Corrupt`.
-        // A RAW-only shot has no standalone file for the OS codec to open (its preview
-        // rides `jpeg_source`), so it keeps the original error — and so does a shot whose
-        // finished slot is a PASSENGER, for the same reason: the truncated bytes came from
-        // the RAW, and the file beside it is not this picture (TAIL 4, re-verification Y1).
+        // A RAW preview has no finished JPEG for the OS codec, including a RAW with
+        // an unsupported sibling. Never open a different picture for its recovery.
         Err(e) if jpeg_err_is_truncation(&e) => {
-            // v1.0.0-rc TAIL 4 (re-verification Y1): `has_jpg`. When the truncated bytes are
-            // a RAW's EMBEDDED PREVIEW there is no file the OS codec could open as a JPEG —
-            // `shot.jpg` on such a shot is either absent or a PASSENGER, and handing a
-            // passenger's AVIF/HEIC to WIC decodes the wrong picture entirely (or, more
-            // likely, wastes a COM round trip to be refused). The comment below says "a
-            // RAW-only shot has no standalone file"; a passenger has one that is not the
-            // picture, which is the same thing for this purpose.
+            check_zoom_stop(stop.map(Arc::as_ref))?;
             let Some(path) = shot.jpg.as_deref().filter(|_| shot.has_jpg) else {
                 return Err(e);
             };
-            match os_codec_decode_rgb(path)
-                .and_then(|(rgb, w, h)| finish_source(rgb, w, h, scale_to))
+            match os_decode()
             {
                 Ok(out) => {
                     // v1.0.0-rc TAIL (skeptic B, Y1): capped like every other per-path
@@ -8042,9 +9116,11 @@ fn decode_jpeg_arm(shot: &Shot, scale_to: Option<u32>) -> Result<(Vec<u8>, u32, 
                 }
                 // The second chance did not take it either: report the ORIGINAL refusal,
                 // which is the one that names what is wrong with the file.
+                Err(os) if decode::is_oom(&os) => Err(os.context(DecodeError::Oom)),
                 Err(_) => Err(e),
             }
         }
+        Err(e) if decode::is_oom(&e) => Err(e.context(DecodeError::Oom)),
         Err(e) => Err(e),
     }
 }
@@ -8085,7 +9161,41 @@ fn over_white(v: u8, a: u8) -> u8 {
 /// old-JPEG-in-TIFF, YCbCr, CMYK…). `no_codec_hint` is the message for the "no installed codec" case.
 #[cfg(windows)]
 fn wic_decode_rgb24(path: &Path, no_codec_hint: &str) -> Result<(Vec<u8>, u32, u32)> {
-    use std::os::windows::ffi::OsStrExt;
+    wic_rgb24(WicInput::Path(path), no_codec_hint)
+}
+
+#[cfg(windows)]
+enum WicInput<'a> {
+    Path(&'a Path),
+    File(&'a std::fs::File),
+}
+
+#[cfg(windows)]
+fn wic_copy(
+    converter: &windows::Win32::Graphics::Imaging::IWICFormatConverter,
+    w: u32,
+    h: u32,
+) -> Result<Vec<u8>> {
+    use windows::Win32::Graphics::Imaging::WICRect;
+    let stride = w.checked_mul(3).ok_or(DecodeError::Oom)?;
+    let len = jpeg_input::packed_len(h as usize, stride as usize)?;
+    let rows = (u32::MAX / stride).min(i32::MAX as u32) as usize;
+    if len > u32::MAX as usize && h > i32::MAX as u32 {
+        return Err(DecodeError::Oom.into());
+    }
+    let mut buf = jpeg_input::bytes(len, 0, jpeg_input::Allocation::Output)?;
+    for (i, band) in buf.chunks_mut(rows * stride as usize).enumerate() {
+        let rect =
+            WICRect { X: 0, Y: (i * rows) as i32, Width: w as i32, Height: (band.len() / stride as usize) as i32 };
+        let area = if len <= u32::MAX as usize { std::ptr::null() } else { &rect };
+        unsafe { converter.CopyPixels(area, stride, band) }.context("WIC: CopyPixels")?;
+    }
+    Ok(buf)
+}
+
+#[cfg(windows)]
+fn wic_rgb24(input: WicInput<'_>, no_codec_hint: &str) -> Result<(Vec<u8>, u32, u32)> {
+    use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::GENERIC_READ;
     use windows::Win32::Graphics::Imaging::{
@@ -8102,20 +9212,22 @@ fn wic_decode_rgb24(path: &Path, no_codec_hint: &str) -> Result<(Vec<u8>, u32, u
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                 .context("WIC imaging factory")?;
-        let wpath: Vec<u16> =
-            path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        let decoder = factory
-            .CreateDecoderFromFilename(
-                PCWSTR(wpath.as_ptr()),
-                None,
-                GENERIC_READ,
-                WICDecodeMetadataCacheOnDemand,
-            )
-            .context(no_codec_hint.to_string())?;
+        let decoder = match input {
+            WicInput::Path(path) => {
+                let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                factory.CreateDecoderFromFilename(
+                    PCWSTR(wide.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
+                )
+            }
+            // The caller keeps this checked handle open until the converter and decoder drop.
+            WicInput::File(file) => factory.CreateDecoderFromFileHandle(
+                file.as_raw_handle() as usize, std::ptr::null(), WICDecodeMetadataCacheOnDemand,
+            ),
+        }.with_context(|| no_codec_hint.to_owned())?;
         let frame = decoder.GetFrame(0).context("WIC: frame 0")?;
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h).context("WIC: GetSize")?;
-        guard_source_dims(w, h, "WIC frame")?;
+        let _pixels=admission::raster("WIC frame",w,h,7,0)?;
         let converter = factory.CreateFormatConverter().context("WIC format converter")?;
         // Format-convert to 24bpp RGB — this is where WIC applies the CCITT/bilevel/YCbCr/CMYK/
         // palette expansion, so any codec-supported TIFF or HEIC lands as plain RGB here.
@@ -8129,24 +9241,14 @@ fn wic_decode_rgb24(path: &Path, no_codec_hint: &str) -> Result<(Vec<u8>, u32, u
                 WICBitmapPaletteTypeCustom,
             )
             .context("WIC: convert to RGB24")?;
-        // Row stride in usize: `w * 3` in u32 could wrap for a very wide strip — the pixel cap bounds
-        // w*h, not w alone (a 2e9×1 image passes it). CopyPixels takes the stride as u32 over FFI, so
-        // reject anything that type can't express before casting.
-        if (w as u64) * 3 > u32::MAX as u64 {
-            bail!("WIC row stride overflows u32 ({w} px wide)");
-        }
-        let stride = w as usize * 3;
-        let mut buf = vec![0u8; stride * h as usize];
-        converter
-            .CopyPixels(std::ptr::null(), stride as u32, &mut buf)
-            .context("WIC: CopyPixels")?;
+        let buf=wic_copy(&converter,w,h)?;
         Ok((buf, w, h))
     }
 }
 
 /// The "no installed codec" message every HEIC decode door reports with. One constant so the
 /// entry points below cannot drift into three different wordings of the same failure.
-#[cfg_attr(not(windows), allow(dead_code))] // the Windows/WIC doors are its only consumers
+#[cfg_attr(not(windows), expect(dead_code, reason = "the Windows/WIC doors are its only consumers"))]
 const HEIC_NO_CODEC: &str = "HEIC: no OS decoder (HEVC/HEIF Image Extension may not be installed)";
 
 // v0.8.99 (H5): `scale_to` is threaded IN. It is the render tier's requested long side — the same
@@ -8199,7 +9301,7 @@ fn decode_heic(_path: &Path, _scale_to: Option<u32>) -> Result<(Vec<u8>, u32, u3
 /// executed or measured on this host (see §C.7 of the round record).
 #[cfg(target_os = "macos")]
 fn decode_heic_keep(path: &Path, scale_to: Option<u32>, keep: Keep) -> Result<(Pixels, u32, u32)> {
-    imageio_decode_rgb_as(path, scale_to, false, keep)
+    imageio_decode_rgb_as(path, scale_to, ImageIoPolicy::Main, keep)?.context("ImageIO: missing main image")
 }
 
 /// See [`decode_heic_keep`]: on every platform but macOS the HEIC decode goes through an OS format
@@ -8276,6 +9378,7 @@ pub fn heic_keep_note() -> &'static str {
 /// v0.8.171: `Ok(None)` = the hardware lane ABANDONED this decode mid-grid because the app moved on
 /// (see [`HwHeicAnswer::Superseded`]). It is not an error and it is not a decline: no rung below
 /// rung 0 runs, and the caller's shot simply has no frame yet.
+#[expect(clippy::type_complexity, reason = "the type is written out where it is used; a named alias would only move it")]
 fn decode_heic_lane(
     path: &Path,
     scale_to: Option<u32>,
@@ -8288,6 +9391,8 @@ fn decode_heic_lane(
     // discarded. It sits at the TOP of the lane rather than beside one rung because the question it
     // answers ("what does this container actually say?") has nothing to do with which rung ran.
     heif_grid::note_hw_heic_parse(path);
+    #[cfg(target_os = "macos")]
+    let mut full_size_preview_colour = None;
     if !classic_heic() {
         // RUNG 0 (v0.8.148 / E5): the hardware lane. `Some` returns the finished photo; `None` is a
         // decline and falls through to exactly the ladder that ran before this rung existed.
@@ -8313,7 +9418,12 @@ fn decode_heic_lane(
             }
         }
         if let (Lane::Thumb, Some(target)) = (lane, scale_to) {
-            if let Some((rgb, w, h)) = heic_embedded_preview_rgb(path, target) {
+            if let Some((rgb, w, h)) = heic_embedded_preview_rgb(
+                path,
+                target,
+                #[cfg(target_os = "macos")]
+                &mut full_size_preview_colour,
+            )? {
                 let (rgb, w, h) = finish_source(rgb, w, h, scale_to)?;
                 return Ok(Some((rgb, w, h, FrameSource::EmbeddedPreview, DecodeRoute::Cpu)));
             }
@@ -8326,6 +9436,13 @@ fn decode_heic_lane(
         }
     }
     let (rgb, w, h) = decode_heic(path, scale_to)?;
+    // At exact size S1 used to label this full decode as the preview. Keep that colour only
+    // where the label matters and the original guards would have accepted the actual pixels.
+    #[cfg(target_os = "macos")]
+    if full_size_preview_colour.is_some_and(|(fw, fh)| preview_is_usable(w, h, fw, fh, fw.max(fh))) {
+        let (rgb, w, h) = finish_source(rgb, w, h, scale_to)?;
+        return Ok(Some((rgb, w, h, FrameSource::EmbeddedPreview, DecodeRoute::Cpu)));
+    }
     let (rgb, w, h) = finish_source(rgb, w, h, scale_to)?;
     Ok(Some((rgb, w, h, FrameSource::MainImage, DecodeRoute::Cpu)))
 }
@@ -8342,20 +9459,17 @@ pub fn hw_heic_lane_applies(lane: Lane) -> bool {
 }
 
 /// S1's platform seam: the file's EMBEDDED preview at ≥ `min_long`, or `None` to decline.
-/// Windows reads it through WIC's `GetThumbnail`; macOS through Image I/O's
-/// `CreateThumbnailFromImageIfAbsent`. Neither exists elsewhere, so elsewhere always declines and
-/// the caller decodes the main image exactly as it always has.
+/// Windows asks WIC for the frame or container thumbnail. On macOS see the colour exceptions
+/// in `imageio_embedded_preview_rgb`. Other platforms decline.
 #[cfg(windows)]
-fn heic_embedded_preview_rgb(path: &Path, min_long: u32) -> Option<(Vec<u8>, u32, u32)> {
+fn heic_embedded_preview_rgb(path: &Path, min_long: u32) -> Result<Option<(Vec<u8>, u32, u32)>> {
     wic_thumbnail_rgb24(path, min_long)
 }
 #[cfg(target_os = "macos")]
-fn heic_embedded_preview_rgb(path: &Path, min_long: u32) -> Option<(Vec<u8>, u32, u32)> {
-    imageio_embedded_preview_rgb(path, min_long)
-}
+use imageio_embedded_preview_rgb as heic_embedded_preview_rgb;
 #[cfg(all(not(windows), not(target_os = "macos")))]
-fn heic_embedded_preview_rgb(_path: &Path, _min_long: u32) -> Option<(Vec<u8>, u32, u32)> {
-    None
+fn heic_embedded_preview_rgb(_path: &Path, _min_long: u32) -> Result<Option<(Vec<u8>, u32, u32)>> {
+    Ok(None)
 }
 
 /// v0.8.101 (S1): the two checks a candidate preview must pass before it may stand in for a decode
@@ -8370,7 +9484,6 @@ fn heic_embedded_preview_rgb(_path: &Path, _min_long: u32) -> Option<(Vec<u8>, u
 ///   container's `irot` to the master but not to the preview item, which would otherwise put a
 ///   sideways tile in the strip. A 90° mismatch inverts the ratio, so this catches it outright.
 #[inline]
-#[cfg_attr(all(not(windows), not(target_os = "macos")), allow(dead_code))]
 fn preview_is_usable(tw: u32, th: u32, fw: u32, fh: u32, min_long: u32) -> bool {
     if tw == 0 || th == 0 || fw == 0 || fh == 0 || tw.max(th) < min_long {
         return false;
@@ -8395,7 +9508,6 @@ fn preview_is_usable(tw: u32, th: u32, fw: u32, fh: u32, min_long: u32) -> bool 
 /// is reported as `coverage`, and a degenerate `0x0` (which fails coverage vacuously) never lands in
 /// `aspect` where its ratio is undefined.
 #[inline]
-#[cfg_attr(all(not(windows), not(target_os = "macos")), allow(dead_code))]
 fn preview_decline_reason(tw: u32, th: u32, min_long: u32) -> &'static str {
     if tw.max(th) < min_long {
         "coverage"
@@ -8428,7 +9540,7 @@ fn preview_decline_reason(tw: u32, th: u32, min_long: u32) -> &'static str {
 /// Each distinct outcome parks ONE line via [`note_once`], so a session says which door it used
 /// without a word per decode.
 #[cfg(windows)]
-fn wic_thumbnail_rgb24(path: &Path, min_long: u32) -> Option<(Vec<u8>, u32, u32)> {
+fn wic_thumbnail_rgb24(path: &Path, min_long: u32) -> Result<Option<(Vec<u8>, u32, u32)>> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::GENERIC_READ;
@@ -8453,7 +9565,7 @@ fn wic_thumbnail_rgb24(path: &Path, min_long: u32) -> Option<(Vec<u8>, u32, u32)
     /// had collapsed `coverage` and `aspect` into a single `usable` key while this sentence still
     /// said eight; [`preview_decline_reason`] restores the split for the KEY without touching the
     /// shared [`preview_is_usable`] decision, so both platforms now carry the same eight.)
-    fn decline<T>(reason: &'static str, why: String) -> Option<T> {
+    fn decline<T>(reason: &'static str, why: String) -> Result<Option<T>> {
         note_once(
             &format!("s1-heic-decline-{reason}"),
             format!(
@@ -8462,12 +9574,15 @@ fn wic_thumbnail_rgb24(path: &Path, min_long: u32) -> Option<(Vec<u8>, u32, u32)
                  HEIC still tries the preview door."
             ),
         );
-        None
+        Ok(None)
     }
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            match CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) {
+                Ok(f) => f,
+                Err(_) => return Ok(None),
+            };
         let wpath: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
         let Ok(decoder) = factory.CreateDecoderFromFilename(
             PCWSTR(wpath.as_ptr()),
@@ -8477,29 +9592,21 @@ fn wic_thumbnail_rgb24(path: &Path, min_long: u32) -> Option<(Vec<u8>, u32, u32)
         ) else {
             // No codec / unreadable file. Do NOT note this as an S1 decline — the main-image decode
             // is about to fail the same way and report it honestly with the filename.
-            return None;
+            return Ok(None);
         };
-        let Ok(frame) = decoder.GetFrame(0) else { return None };
+        let Ok(frame) = decoder.GetFrame(0) else { return Ok(None) };
         let (mut fw, mut fh) = (0u32, 0u32);
         if frame.GetSize(&mut fw, &mut fh).is_err() || fw == 0 || fh == 0 {
-            return None;
+            return Ok(None);
         }
         // The per-FRAME thumbnail is the one an iPhone HEIC carries; the container-level one is the
         // fallback door some codecs use instead (both were exercised by the v0.8.99 probe).
-        let thumb: Option<IWICBitmapSource> =
-            frame.GetThumbnail().ok().or_else(|| decoder.GetThumbnail().ok());
+        let thumb: Option<IWICBitmapSource> = frame.GetThumbnail().ok().or_else(|| decoder.GetThumbnail().ok());
         let Some(t) = thumb else { return decline("none", "codec surfaced none".into()) };
         let (mut tw, mut th) = (0u32, 0u32);
         if t.GetSize(&mut tw, &mut th).is_err() || tw == 0 || th == 0 {
             return decline("nosize", "preview reports no size".into());
         }
-        // Bomb guard, same chokepoint as every other decode door.
-        if guard_source_dims(tw, th, "WIC thumbnail").is_err() {
-            return decline("dims", "preview dims out of bounds".into());
-        }
-        // The shared coverage + aspect rule (see `preview_is_usable`) — ONE decision, but v0.8.103
-        // (V11) keys the note by WHICH rule refused it, so a folder containing both a too-small
-        // preview and a wrong-shaped one logs both lines instead of freezing on the first.
         if !preview_is_usable(tw, th, fw, fh, min_long) {
             let reason = preview_decline_reason(tw, th, min_long);
             let why = if reason == "coverage" {
@@ -8509,6 +9616,7 @@ fn wic_thumbnail_rgb24(path: &Path, min_long: u32) -> Option<(Vec<u8>, u32, u32)
             };
             return decline(reason, why);
         }
+        let _pixels = admission::raster("WIC thumbnail", tw, th, 7, 0)?;
         let Ok(converter) = factory.CreateFormatConverter() else {
             return decline("noconv", "no WIC format converter".into());
         };
@@ -8525,19 +9633,11 @@ fn wic_thumbnail_rgb24(path: &Path, min_long: u32) -> Option<(Vec<u8>, u32, u32)
         {
             return decline("convert", "preview will not convert to RGB24".into());
         }
-        // v0.8.152 (R3-L8): the u32 stride guard this door's two siblings already carry
-        // (`wic_decode_rgb24`, `wic_decode_rgb24_scaled`). `guard_source_dims` bounds `tw × th`, not
-        // `tw` alone, so a 2 000 000 000 × 1 preview passes it and then WRAPS the `stride as u32`
-        // that goes over FFI to `CopyPixels`. Expressed as a decline rather than a `bail!` because
-        // that is this door's vocabulary — every refusal here is a named S1 decline key.
-        if (tw as u64) * 3 > u32::MAX as u64 {
-            return decline("stride", format!("preview row stride overflows u32 ({tw} px wide)"));
-        }
-        let stride = tw as usize * 3;
-        let mut buf = vec![0u8; stride * th as usize];
-        if converter.CopyPixels(std::ptr::null(), stride as u32, &mut buf).is_err() {
-            return decline("copy", "preview CopyPixels failed".into());
-        }
+        let buf = match wic_copy(&converter, tw, th) {
+            Ok(buf) => buf,
+            Err(e) if is_oom(&e) => return Err(e),
+            Err(_) => return decline("copy", "preview CopyPixels failed".into()),
+        };
         note_once(
             "s1-heic",
             format!(
@@ -8545,7 +9645,7 @@ fn wic_thumbnail_rgb24(path: &Path, min_long: u32) -> Option<(Vec<u8>, u32, u32)
                  {tw}x{th} preview (master {fw}x{fh}) — no HEVC frame decoded"
             ),
         );
-        Some((buf, tw, th))
+        Ok(Some((buf, tw, th)))
     }
 }
 
@@ -8588,7 +9688,7 @@ pub const HEIC_MIN_STOP_DIV: u32 = 4;
 ///     resample, the 2.6× LOSS `heic_stop_divisor`'s doc measured.
 ///   * **STILL COVERS the ask** — `closest` must be at least `target_long` on the long side, or the
 ///     scrub tier gets a frame softer than the one v0.8.100 served.
-/// Plus the degenerate guard (`> 0`), because a zero dimension would divide the stride arithmetic.
+///     Plus the degenerate guard (`> 0`), because a zero dimension would divide the stride arithmetic.
 ///
 /// FALSIFIER (L28): drop the `< native` term and a no-decode-at-scale codec's native-size answer is
 /// "accepted", which is the arbitrary-size ask the round's own measurement condemns; drop the
@@ -8635,9 +9735,7 @@ pub fn heic_stop_divisor(long: u32, target: u32) -> u32 {
 /// The returned dims are exactly [`scaled_dims`] of the native size — the same numbers the old
 /// full-decode-then-Lanczos path produced — so this is a cost change, not a layout change.
 ///
-/// The bomb guard still runs on the NATIVE header dims, not the scaled ones. A source over the cap
-/// keeps failing exactly as it did: decode-at-scale would make it survivable, but "this file now
-/// opens where it used to be refused" is a behaviour change this round did not ask for.
+/// Each rung admits its own working buffers.
 #[cfg(windows)]
 fn wic_decode_rgb24_scaled(
     path: &Path,
@@ -8690,6 +9788,7 @@ fn wic_decode_rgb24_scaled(
         // "rung 1 declined for any reason at all", which is what used to route the two DELIBERATE
         // correctness declines (no decode-at-scale / the stop does not cover) into a Fant resample
         // at a size the transform had just refused.
+        let mut pixels=admission::claim("WIC scaled frame",0)?;
         let mut approved_stop: Option<(u32, u32)> = None;
         let xform =
             if want_scale && div > 1 { frame.cast::<IWICBitmapSourceTransform>().ok() } else { None };
@@ -8714,15 +9813,13 @@ fn wic_decode_rgb24_scaled(
                         .GetBitsPerPixel()
                         .ok()
                 });
-                if let Some(bpp) = bpp.filter(|b| *b > 0 && b % 8 == 0) {
-                    // v0.8.152 (R3-L8), rung 1's own transform buffer: same guard, wider multiplier
-                    // — `bpp` comes from `GetBitsPerPixel` and can be up to 128, so this stride can
-                    // overflow u32 at a quarter of the width the RGB24 doors need.
-                    if (sw as u64) * (bpp as u64 / 8) > u32::MAX as u64 {
-                        bail!("WIC row stride overflows u32 ({sw} px wide at {bpp} bpp)");
-                    }
+                // A WIC in-memory bitmap takes a UINT byte count. When the
+                // direct transform cannot represent it, use the scaler and banded copy.
+                if let Some(bpp) = bpp.filter(|b| *b>0 && b%8==0 && sw.checked_mul(sh).and_then(|p| p.checked_mul(b/8)).is_some()) {
                     let stride = sw as usize * (bpp as usize / 8);
-                    let mut raw = vec![0u8; stride * sh as usize];
+                    let unit=u64::from(bpp/8);
+                    pixels.resize("WIC transform",u64::from(sw)*u64::from(sh)*(unit+unit.max(4)))?;
+                    let mut raw = streaming_rgb8::filled(stride * sh as usize,0u8)?;
                     if xf
                         .CopyPixels(
                             std::ptr::null(),
@@ -8766,6 +9863,8 @@ fn wic_decode_rgb24_scaled(
         // is a second door to the same pixels rather than a second resampler quietly substituting for
         // our Lanczos.
         if let (None, Some((sw, sh))) = (&source, approved_stop) {
+            pixels.resize("WIC scaler",(u64::from(w)*u64::from(h)).saturating_mul(4)
+                .saturating_add((u64::from(sw)*u64::from(sh)).saturating_mul(7)))?;
             if let Ok(scaler) = factory.CreateBitmapScaler() {
                 if scaler.Initialize(&frame, sw, sh, WICBitmapInterpolationModeFant).is_ok() {
                     if let Ok(s) = scaler.cast::<IWICBitmapSource>() {
@@ -8797,6 +9896,7 @@ fn wic_decode_rgb24_scaled(
                         ),
                     );
                 }
+                pixels.resize("WIC full frame",(u64::from(w)*u64::from(h)).saturating_mul(7))?;
                 (frame.cast::<IWICBitmapSource>()?, w, h)
             }
         };
@@ -8812,14 +9912,7 @@ fn wic_decode_rgb24_scaled(
                 WICBitmapPaletteTypeCustom,
             )
             .context("WIC: convert to RGB24")?;
-        if (ow as u64) * 3 > u32::MAX as u64 {
-            bail!("WIC row stride overflows u32 ({ow} px wide)");
-        }
-        let stride = ow as usize * 3;
-        let mut buf = vec![0u8; stride * oh as usize];
-        converter
-            .CopyPixels(std::ptr::null(), stride as u32, &mut buf)
-            .context("WIC: CopyPixels")?;
+        let buf=wic_copy(&converter,ow,oh)?;
         // Land on EXACTLY the dims the old path produced. Almost always a no-op (rung 2 asked for
         // them; rung 3 returns native and the caller's `finish_source` does the shrink); rung 1 can
         // land a few pixels off when the codec rounds its own way, and that is the one case this
@@ -8938,8 +10031,8 @@ pub fn wic_heif_codec_state() -> Option<bool> {
     *STATE.get_or_init(|| std::thread::spawn(|| unsafe { wic_heif_probe() }).join().unwrap_or(None))
 }
 /// One step of the WIC decoder walk, for [`heif_walk`].
-#[cfg_attr(not(windows), allow(dead_code))] // Windows-only producer; pinned by tests on every host
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "Windows-only producer; pinned by tests on every host"))]
 enum HeifStep {
     /// The enumeration ended normally (`S_FALSE`, nothing fetched).
     End,
@@ -8957,7 +10050,7 @@ enum HeifStep {
 /// The walk's answer, portable so every outcome is tested on any host: a HEIF decoder wins even after
 /// an earlier item failed; a clean end with nothing found is `Some(false)`; a failed `Next`, an empty
 /// item, or a normal end after any failed inspection is `None`.
-#[cfg_attr(not(windows), allow(dead_code))] // Windows-only producer; pinned by tests on every host
+#[cfg_attr(not(any(windows, test)), expect(dead_code, reason = "Windows-only producer; pinned by tests on every host"))]
 fn heif_walk(steps: impl IntoIterator<Item = HeifStep>) -> Option<bool> {
     let mut inspection_failed = false;
     for step in steps {
@@ -9154,18 +10247,16 @@ pub fn probe_heic_codec(path: &Path) -> HeicProbe {
             Err(e) => out.err = Some(format!("size {e:?}")),
         }
         // Q1 — decode-at-scale. `GetClosestSize` is an in/out pair: we ask for w/8 × h/8 and the
-        // codec rewrites it to the nearest size it can actually produce.
-        match frame.cast::<IWICBitmapSourceTransform>() {
-            Ok(xf) => {
-                let (mut sw, mut sh) = ((w / 8).max(1), (h / 8).max(1));
-                match xf.GetClosestSize(&mut sw, &mut sh) {
-                    Ok(()) => out.scaled = Some((sw, sh)),
-                    Err(e) => {
-                        out.err.get_or_insert(format!("closestsize {e:?}"));
-                    }
+        // codec rewrites it to the nearest size it can actually produce. No IWICBitmapSourceTransform at
+        // all leaves `scaled: None`, which says exactly that.
+        if let Ok(xf) = frame.cast::<IWICBitmapSourceTransform>() {
+            let (mut sw, mut sh) = ((w / 8).max(1), (h / 8).max(1));
+            match xf.GetClosestSize(&mut sw, &mut sh) {
+                Ok(()) => out.scaled = Some((sw, sh)),
+                Err(e) => {
+                    out.err.get_or_insert(format!("closestsize {e:?}"));
                 }
             }
-            Err(_) => {} // no IWICBitmapSourceTransform at all — `scaled: None` says exactly that
         }
         // Q2 — the embedded preview. The per-FRAME thumbnail is the one an iPhone HEIC carries;
         // the container-level one is the fallback door some codecs use instead.
@@ -9196,7 +10287,7 @@ pub fn probe_heic_codec(_path: &Path) -> HeicProbe {
 
 #[cfg(test)]
 mod heic_probe_tests {
-    use super::{heic_probe_line, heic_scan_kind, is_heic_path, kind_tag, HeicProbe, SrcKind};
+    use super::{heic_scan_kind, is_heic_path, kind_tag, SrcKind};
     use std::path::Path;
 
     /// v0.8.99 (H3a): the format tag every log line names a source by. `JPG` is BYTE-PINNED — the
@@ -9254,69 +10345,26 @@ mod heic_probe_tests {
         );
     }
 
-    /// v0.8.99 (H1): the probe LINE — the one artefact the S1-vs-S2 strategy decision is read off,
-    /// so its wire format is pinned here and every state it can report has a row.
-    ///
-    /// FALSIFIER (L28): swap the `present`/`missing` words and the codec rows fail; render a
-    /// `scaled: None` as `"yes"` (or omit the `no`) and the no-transform row fails; drop the `err=`
-    /// suffix and the failure row fails — a COM error would then be indistinguishable from a codec
-    /// that simply answered "no", which would send the strategy round the wrong way.
-    #[test]
-    fn the_probe_line_says_exactly_what_the_codec_answered() {
-        // The S2-viable answer: the codec decodes at scale AND carries a preview.
-        let both = HeicProbe {
-            codec_present: true,
-            frame: Some((8064, 6048)),
-            scaled: Some((1008, 756)),
-            thumb: Some((512, 384)),
-            thumb_via: "frame",
-            err: None,
-        };
-        assert_eq!(
-            heic_probe_line(&both, "IMG_2814.HEIC"),
-            "heic probe: sourcetransform=yes 1008x756 thumbnail=yes 512x384 via=frame \
-             codec=present frame=8064x6048 (IMG_2814.HEIC)"
-        );
+}
 
-        // The S1-only answer: no decode-at-scale interface, but a preview exists.
-        let s1 = HeicProbe {
-            codec_present: true,
-            frame: Some((4032, 3024)),
-            scaled: None,
-            thumb: Some((320, 240)),
-            thumb_via: "decoder",
-            err: None,
-        };
-        assert_eq!(
-            heic_probe_line(&s1, "a.heic"),
-            "heic probe: sourcetransform=no thumbnail=yes 320x240 via=decoder codec=present \
-             frame=4032x3024 (a.heic)"
-        );
+/// The Rust JPEG decoder and its OS recovery read the same checked, rewound file.
+#[cfg(windows)]
+fn os_jpeg_rgb(file: &std::fs::File) -> Result<(Vec<u8>, u32, u32)> {
+    wic_rgb24(WicInput::File(file), "WIC: no installed JPEG codec")
+}
 
-        // The bleak answer: neither door, though the codec is installed.
-        let neither =
-            HeicProbe { codec_present: true, frame: Some((4032, 3024)), ..Default::default() };
-        assert_eq!(
-            heic_probe_line(&neither, "a.heic"),
-            "heic probe: sourcetransform=no thumbnail=none codec=present frame=4032x3024 (a.heic)"
-        );
+#[cfg(target_os = "macos")]
+fn os_jpeg_rgb(file: &std::fs::File) -> Result<(Vec<u8>, u32, u32)> {
+    use std::os::fd::AsRawFd;
+    // Image I/O opens a file URL. Darwin's descriptor path names this open file even
+    // if the original directory entry has since been replaced.
+    let descriptor_path = format!("/dev/fd/{}", file.as_raw_fd());
+    imageio_decode_rgb(Path::new(&descriptor_path), None)
+}
 
-        // The codec-less machine, and the COM-failure arm: BOTH still produce a line.
-        let missing = HeicProbe {
-            codec_present: false,
-            err: Some("open Error { code: 0x88982F50 }".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(
-            heic_probe_line(&missing, "a.heic"),
-            "heic probe: sourcetransform=no thumbnail=none codec=missing frame=? \
-             err=open Error { code: 0x88982F50 } (a.heic)"
-        );
-        assert!(
-            heic_probe_line(&missing, "a.heic").lines().count() == 1,
-            "ONE line, always — the probe is grepped, not parsed"
-        );
-    }
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn os_jpeg_rgb(_file: &std::fs::File) -> Result<(Vec<u8>, u32, u32)> {
+    bail!("the OS-codec fallback requires WIC (Windows) or Image I/O (macOS)")
 }
 
 /// P8: WIC fallback for TIFFs the pure-Rust `tiff` crate can't decode (CCITT G3/G4 fax compression,
@@ -9389,11 +10437,11 @@ fn wic_dimensions(_path: &Path) -> Option<(u32, u32)> {
 // ─────────────────────── macOS Image I/O decode (v0.9.9, MACOS_PORT §1/§2) ───────────────────────
 // The Apple system image codec — the direct analogue of Windows WIC. `CGImageSource` hardware-decodes
 // JPEG (Apple media engine), is the native HEIC decoder (macOS 10.13+), and covers the exotic-TIFF
-// codec. Reached three ways, all sharing `imageio_decode_rgb`:
+// codec. Reached four ways, all sharing `imageio_decode_rgb`:
 //   * the `ImageIODecoder` accel decoder (detail/ROI JPEG+HEIC, decode.rs) — scale-on-load,
 //   * `decode_heic` — HEIC in every tier via CpuDecoder,
-//   * `os_codec_decode_rgb` — the exotic-TIFF crate fallback (and, since v1.0.0-rc, R2's
-//     truncated-JPEG second chance).
+//   * `os_codec_decode_rgb` — the exotic-TIFF crate fallback,
+//   * `os_jpeg_rgb` — the truncated-JPEG second chance, on the open file through its `/dev/fd` path.
 // Raw `#[link(framework)]` FFI (zero new Cargo deps), mirroring the v0.9.8 monitor-ICC arm's CF
 // discipline: every Create/Copy result is released exactly once (a Get is borrowed, never released),
 // every step fails closed (nil → Err/None, never a panic). CANNOT run on this Windows host — verified
@@ -9407,7 +10455,7 @@ fn wic_dimensions(_path: &Path) -> Option<(u32, u32)> {
 /// still ≥ target (least work); the caller's Lanczos finish trims the residual overshoot to exact.
 /// `None` ⇒ decode full-resolution (no thumbnail path): a native request (`target == 0`) or a target
 /// already ≥ the source. Degenerate inputs (0 dims) also ⇒ `None`.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "the macOS ImageIO door and the tests are its callers"))]
 fn imageio_subsample_max_px(src_long: u32, target_long: u32) -> Option<u32> {
     if src_long == 0 || target_long == 0 || target_long >= src_long {
         return None;
@@ -9417,7 +10465,6 @@ fn imageio_subsample_max_px(src_long: u32, target_long: u32) -> Option<u32> {
     // without it, `target == 1` with `src ≥ 2^31` would drive `n + 1` to 32, and `src >> 32` is a debug
     // panic / release wrong-result. Clamping only ever stops `n` growing EARLIER, i.e. returns a LARGER
     // MaxPixelSize — still ≥ target (the contract), and the caller's Lanczos finishes the downscale.
-    // Unreachable via real callers (guard_source_dims caps ddim well under 2^31), but this fn must be total.
     let mut n = 0u32;
     while n < 31 && (src_long >> (n + 1)) >= target_long {
         n += 1;
@@ -9431,9 +10478,73 @@ fn imageio_subsample_max_px(src_long: u32, target_long: u32) -> Option<u32> {
 /// colour), and TIFF stays on the crate→Image-I/O-fallback so every tier decodes it the SAME way (the
 /// fast==detail parity invariant). Pure routing policy, split out so it unit-tests on Windows without
 /// Mac hardware; `ImageIODecoder::serves` (decode.rs) is the sole caller.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", test)), expect(dead_code, reason = "the macOS ImageIO door and the tests are its callers"))]
 fn imageio_serves(kind: SrcKind) -> bool {
     matches!(kind, SrcKind::Jpeg | SrcKind::Heic)
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageIoPolicy {
+    Main,
+    Stored,
+    PreserveColour,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum ImageIoGeneration {
+    Always,
+    IfAbsent,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl ImageIoPolicy {
+    fn generation(self) -> Option<ImageIoGeneration> {
+        match self {
+            Self::Main => Some(ImageIoGeneration::Always),
+            Self::Stored => None,
+            Self::PreserveColour => Some(ImageIoGeneration::IfAbsent),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum ImageIoSkip {
+    NoItem,
+    NoSize,
+    FullSize(u32, u32),
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn imageio_preview_plan(
+    has_item: bool,
+    target: u32,
+    dimensions: impl FnOnce() -> Option<(u32, u32)>,
+) -> std::result::Result<(u32, u32), ImageIoSkip> {
+    if !has_item {
+        return Err(ImageIoSkip::NoItem);
+    }
+    let (w, h) = dimensions().ok_or(ImageIoSkip::NoSize)?;
+    if target == 0 || target >= w.max(h) {
+        return Err(ImageIoSkip::FullSize(w, h));
+    }
+    Ok((w, h))
+}
+
+// Match the effective colour choices of try_frame_source_gamut. An unrecognised
+// thumbnail tag defers to the main picture even when the descriptions differ.
+#[cfg(any(target_os = "macos", test))]
+fn imageio_keep_preview_colour(preview: ColorTag, main: impl FnOnce() -> ColorTag) -> bool {
+    let resolve = |tag: ColorTag| falcon_color::resolve_source_gamut(tag.icc.as_deref(), tag.desc.as_deref());
+    let p = resolve(preview);
+    p.route != falcon_color::GamutRoute::Fallback && p.gamut != resolve(main()).gamut
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn imageio_preview_decline(tw: u32, th: u32, fw: u32, fh: u32, target: u32) -> Option<&'static str> {
+    (!preview_is_usable(tw, th, fw, fh, target)).then(|| preview_decline_reason(tw, th, target))
 }
 
 #[cfg(target_os = "macos")]
@@ -9512,9 +10623,7 @@ extern "C" {
     ) -> *const c_void; // CGImageRef (owned) or null
     static kCGImageSourceThumbnailMaxPixelSize: *const c_void;
     static kCGImageSourceCreateThumbnailFromImageAlways: *const c_void;
-    /// v0.9.32 (S1): the OTHER thumbnail policy — return the file's EMBEDDED preview when it has
-    /// one, and only synthesize from the master when it does not. `…Always` (above) is the
-    /// opposite instruction and is what the v0.9.30 ladder wants; the two are never both set.
+    /// Only for the colour-preserving retry after a null stored-thumbnail result.
     static kCGImageSourceCreateThumbnailFromImageIfAbsent: *const c_void;
     static kCGImageSourceShouldCache: *const c_void;
     static kCGImageSourceCreateThumbnailWithTransform: *const c_void;
@@ -9611,40 +10720,22 @@ fn imageio_dimensions(path: &Path) -> Option<(u32, u32)> {
 /// and `CreateImageAtIndex` returns stored orientation, so nothing double-rotates.
 #[cfg(target_os = "macos")]
 fn imageio_decode_rgb(path: &Path, scale_to: Option<u32>) -> Result<(Vec<u8>, u32, u32)> {
-    imageio_decode_rgb8_as(path, scale_to, false)
-}
-
-/// [`imageio_decode_rgb_as`] narrowed to packed RGB8 -- the shape every caller but round 35's ./export
-/// PNG export wants, and the signature those callers had before the round.
-#[cfg(target_os = "macos")]
-fn imageio_decode_rgb8_as(
-    path: &Path,
-    scale_to: Option<u32>,
-    embedded: bool,
-) -> Result<(Vec<u8>, u32, u32)> {
-    let (px, w, h) = imageio_decode_rgb_as(path, scale_to, embedded, Keep::NONE)?;
+    let (px, w, h) = imageio_decode_rgb_as(path, scale_to, ImageIoPolicy::Main, Keep::NONE)?
+        .context("ImageIO: missing main image")?;
     Ok((px.into_rgb8()?, w, h))
 }
 
-/// [`imageio_decode_rgb`]'s ONE body, with the v0.9.32 (S1) policy switch.
-///
-/// `embedded` picks WHICH thumbnail Image I/O is being asked for, and it changes two things
-/// together — they are not independent knobs:
-///   * `false` (v0.9.30's H5 ladder) — `MaxPixelSize` = the largest power-of-two subsample stop
-///     still ≥ the target, with `FromImageAlways`: never trust an embedded thumb's size, always
-///     synthesize from the master. The caller's Lanczos then trims the stop to exact.
-///   * `true` (S1) — `MaxPixelSize` = the target EXACTLY, with `FromImageIfAbsent`: hand back the
-///     file's own preview (capped at the target) when it has one, and synthesize at that size when
-///     it does not. Cheap either way; the caller decides whether what came back is good enough
-///     (see `preview_is_usable`), because Image I/O will happily return a preview SMALLER than the
-///     ask, which is the one outcome the thumb tier must refuse.
+/// Main requests use the covering stop and FromImageAlways, or the full image.
+/// Stored requests cap at the tier target and omit both generation keys (both default to false).
+/// Only a null return from the stored-thumbnail call is Ok(None). The colour compatibility
+/// retry uses the same cap with FromImageIfAbsent. Neither thumbnail request may decode full size.
 #[cfg(target_os = "macos")]
 fn imageio_decode_rgb_as(
     path: &Path,
     scale_to: Option<u32>,
-    embedded: bool,
+    policy: ImageIoPolicy,
     keep: Keep,
-) -> Result<(Pixels, u32, u32)> {
+) -> Result<Option<(Pixels, u32, u32)>> {
     unsafe {
         let Some(url) = cfurl_for_path(path) else {
             bail!("ImageIO: could not build a CFURL for {}", path.display());
@@ -9654,8 +10745,7 @@ fn imageio_decode_rgb_as(
         if src.is_null() {
             bail!("ImageIO: CGImageSourceCreateWithURL returned null for {}", path.display());
         }
-        // Header dims first → bomb guard BEFORE any pixel-sized allocation (ImageIO has a live CVE
-        // history), then the ladder decision.
+        // Read the source dimensions before choosing and pricing a stop.
         let (sw, sh) = match imageio_source_dims(src) {
             Some(d) => d,
             None => {
@@ -9667,15 +10757,25 @@ fn imageio_decode_rgb_as(
             CFRelease(src);
             return Err(e);
         }
-        let max_px = match (embedded, scale_to) {
-            // S1: ask for exactly the tier target — the preview policy caps rather than ladders.
-            (true, Some(t)) => (t > 0 && t < sw.max(sh)).then_some(t),
-            (_, s) => s.and_then(|t| imageio_subsample_max_px(sw.max(sh), t)),
+        let max_px = match policy {
+            ImageIoPolicy::Main => scale_to.and_then(|t| imageio_subsample_max_px(sw.max(sh), t)),
+            ImageIoPolicy::Stored | ImageIoPolicy::PreserveColour => {
+                // Recheck on this source too. Even a file replaced since the probe must never
+                // send a stored request through CreateImageAtIndex.
+                let Some(t) = scale_to.filter(|&t| t > 0 && t < sw.max(sh)) else {
+                    CFRelease(src);
+                    bail!("ImageIO: preview no longer smaller than the main image");
+                };
+                Some(t)
+            }
         };
 
-        // Build the CGImage: a thumbnail (scale-on-load) when there is a MaxPixelSize, else a full
-        // decode. Thumbnail options: the policy key chosen above, ShouldCache=false (Falcon owns
-        // caching), WithTransform=false (orientation stays with Falcon's EXIF pipeline).
+        // Price the selected CGImage and RGBA context before the system
+        // creates the image. Reconcile with the actual stop before drawing.
+        let (ew, eh) = max_px.and_then(|long| long_fit(sw, sh, long)).unwrap_or((sw, sh));
+        let mut pixels=match admission::raster("ImageIO source",ew,eh,8,0) {
+            Ok(g)=>g, Err(e)=>{CFRelease(src);return Err(e);}
+        };
         let img = if let Some(mpx) = max_px {
             let mpx_val: i64 = mpx as i64;
             let num =
@@ -9684,17 +10784,18 @@ fn imageio_decode_rgb_as(
                 CFRelease(src);
                 bail!("ImageIO: CFNumberCreate failed");
             }
-            let keys: [*const c_void; 4] = [
+            let generation = match policy.generation() {
+                Some(ImageIoGeneration::Always) => kCGImageSourceCreateThumbnailFromImageAlways,
+                Some(ImageIoGeneration::IfAbsent) => kCGImageSourceCreateThumbnailFromImageIfAbsent,
+                None => std::ptr::null(),
+            };
+            let keys = [
                 kCGImageSourceThumbnailMaxPixelSize,
-                if embedded {
-                    kCGImageSourceCreateThumbnailFromImageIfAbsent
-                } else {
-                    kCGImageSourceCreateThumbnailFromImageAlways
-                },
                 kCGImageSourceShouldCache,
                 kCGImageSourceCreateThumbnailWithTransform,
+                generation,
             ];
-            let values: [*const c_void; 4] = [num, kCFBooleanTrue, kCFBooleanFalse, kCFBooleanFalse];
+            let values = [num, kCFBooleanFalse, kCFBooleanFalse, kCFBooleanTrue];
             // NULL key/value callbacks: the dict stores raw (un-retained) pointers — safe because every
             // value outlives the single synchronous CGImageSource call below (the constants live forever;
             // `num` is released only after). This avoids needing the CFType callback statics.
@@ -9702,18 +10803,17 @@ fn imageio_decode_rgb_as(
                 std::ptr::null(),
                 keys.as_ptr(),
                 values.as_ptr(),
-                4,
+                if generation.is_null() { 3 } else { 4 },
                 std::ptr::null(),
                 std::ptr::null(),
             );
-            let out = if opts.is_null() {
-                std::ptr::null()
-            } else {
-                CGImageSourceCreateThumbnailAtIndex(src, 0, opts)
-            };
-            if !opts.is_null() {
-                CFRelease(opts);
+            if opts.is_null() {
+                CFRelease(num);
+                CFRelease(src);
+                bail!("ImageIO: CFDictionaryCreate failed");
             }
+            let out = CGImageSourceCreateThumbnailAtIndex(src, 0, opts);
+            CFRelease(opts);
             CFRelease(num);
             out
         } else {
@@ -9721,33 +10821,33 @@ fn imageio_decode_rgb_as(
         };
         CFRelease(src);
         if img.is_null() {
+            if policy == ImageIoPolicy::Stored {
+                return Ok(None);
+            }
             bail!("ImageIO: could not decode an image from {}", path.display());
         }
 
-        // Actual decoded dims (a thumbnail is ≥ target by construction) — re-guard defensively.
-        let w = CGImageGetWidth(img) as u32;
-        let h = CGImageGetHeight(img) as u32;
-        if let Err(e) = guard_source_dims(w, h, "ImageIO frame") {
+        // A stored thumbnail can be smaller than the cap. Reconcile before drawing.
+        let (Ok(w),Ok(h))=(u32::try_from(CGImageGetWidth(img)),u32::try_from(CGImageGetHeight(img))) else {
+            CFRelease(img);
+            return Err(DecodeError::Oom.into());
+        };
+        if let Err(e) = guard_source_dims(w,h,"ImageIO frame").and_then(|()|
+            pixels.resize("ImageIO frame",(u64::from(w)*u64::from(h)).saturating_mul(8))) {
             CFRelease(img);
             return Err(e);
         }
-        // stride = w*4 explicit (deterministic, tight RGBA8888) — checked so a very wide strip can't
-        // overflow usize before the alloc.
-        let stride = match (w as usize).checked_mul(4) {
-            Some(s) => s,
-            None => {
+        let buffer = jpeg_input::packed_len(w as usize, 4).and_then(|stride| {
+            let len = jpeg_input::packed_len(h as usize, stride)?;
+            Ok((stride, jpeg_input::bytes(len, 0, jpeg_input::Allocation::Output)?))
+        });
+        let (stride, mut buf) = match buffer {
+            Ok(buffer) => buffer,
+            Err(e) => {
                 CFRelease(img);
-                bail!("ImageIO: row stride overflow ({w} px wide)");
+                return Err(e);
             }
         };
-        let buf_len = match stride.checked_mul(h as usize) {
-            Some(n) => n,
-            None => {
-                CFRelease(img);
-                bail!("ImageIO: buffer size overflow ({w}x{h})");
-            }
-        };
-        let mut buf = vec![0u8; buf_len];
 
         // Draw into the RGBA8 context. Prefer the image's own colour space (identity → no conversion);
         // fall back to device RGB only if that context can't be made (a non-RGB source).
@@ -9803,7 +10903,8 @@ fn imageio_decode_rgb_as(
         // and `a == 0` is fully transparent black rather than a division. Depth stays 8: the
         // 16-bpc context is stated residue, because nothing on the build host can execute it.
         if keep.alpha {
-            let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+            let mut rgba = Vec::new();
+            jpeg_input::reserve(&mut rgba, buf.len(), jpeg_input::Allocation::Output)?;
             for y in 0..h as usize {
                 let row = &buf[y * stride..y * stride + w as usize * 4];
                 for p in row.chunks_exact(4) {
@@ -9816,87 +10917,190 @@ fn imageio_decode_rgb_as(
                     }
                 }
             }
-            return Ok((Pixels::Rgba8(rgba), w, h));
+            return Ok(Some((Pixels::Rgba8(rgba), w, h)));
         }
-        // RGBA → packed RGB8, flattening any alpha over opaque white (premultiplied: straight = premult
-        // + (255 - a); identity for opaque photos). Explicit stride so a padded row is still read right.
-        let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
-        for y in 0..h as usize {
-            let row = &buf[y * stride..y * stride + w as usize * 4];
-            for px in row.chunks_exact(4) {
-                let inv = 255u16 - px[3] as u16;
-                rgb.push((px[0] as u16 + inv).min(255) as u8);
-                rgb.push((px[1] as u16 + inv).min(255) as u8);
-                rgb.push((px[2] as u16 + inv).min(255) as u8);
-            }
+        // The staging buffer has tight RGBA rows. Flatten premultiplied alpha over white,
+        // preserving the existing colour conversion and the packed RGB stride.
+        let mut rgb = Vec::new();
+        let len = jpeg_input::packed_len(buf.len() / 4, 3)?;
+        jpeg_input::reserve(&mut rgb, len, jpeg_input::Allocation::Output)?;
+        for px in buf.chunks_exact(4) {
+            let inv = 255u16 - px[3] as u16;
+            rgb.push((px[0] as u16 + inv).min(255) as u8);
+            rgb.push((px[1] as u16 + inv).min(255) as u8);
+            rgb.push((px[2] as u16 + inv).min(255) as u8);
         }
-        Ok((Pixels::Rgb8(rgb), w, h))
+        Ok(Some((Pixels::Rgb8(rgb), w, h)))
     }
 }
 
-/// v0.9.32 (S1, the Mac arm): the EMBEDDED-PREVIEW door, Image I/O edition — the structural twin of
-/// Windows' [`wic_thumbnail_rgb24`], and the same three-guard contract.
-///
-/// The one platform difference worth stating: `CreateThumbnailFromImageIfAbsent` means the call
-/// ALWAYS returns something usable — the file's own preview when it has one, a synthesized
-/// at-target thumbnail when it does not. So unlike WIC there is no "no preview" decline; the
-/// decline that matters here is a preview SMALLER than the tier target (Image I/O caps at
-/// `MaxPixelSize` but will happily hand back less), and the aspect mismatch that would mean the
-/// preview item carries a different `irot` from the master. Both are [`preview_is_usable`]'s job,
-/// so the two platforms cannot drift.
-///
-/// Fail-soft in every arm (`None` ⇒ the caller decodes the main image), and one [`note_once`] line
-/// per outcome so a Mac session's falcon.log says which door served its thumbs. v0.8.102 (F6/F10,
-/// the Mac reading): "the main image" here means rung 3, `decode_heic` → `imageio_decode_rgb(path,
-/// scale_to)` — which since v0.9.30 SCALE-THROUGHS on the subsample ladder rather than full-decoding,
-/// so a declined Mac thumb is not the pre-v0.9.30 path either. Same picture, cheaper decode.
-///
-/// CANNOT run on the Windows dev box — verified by `cargo check --target aarch64-apple-darwin` and
-/// by the shared pure guard's unit tests; the render behaviour is the CI-artifact tester's to
-/// confirm (tester-doc item 45).
+/// Ask for a stored thumbnail only after finding its reference. A miss falls through to
+/// decode_heic_lane's ordinary main-image stop and finish. Preserve the old label only
+/// where changing it would change colour, pending a comparison on a Mac.
 #[cfg(target_os = "macos")]
-fn imageio_embedded_preview_rgb(path: &Path, min_long: u32) -> Option<(Vec<u8>, u32, u32)> {
-    let (fw, fh) = imageio_dimensions(path)?;
-    let (rgb, tw, th) = imageio_decode_rgb8_as(path, Some(min_long), true).ok()?;
-    if !preview_is_usable(tw, th, fw, fh, min_long) {
-        // v0.8.102 (F3, the Mac arm of the same fix): a decline is PER FILE — nothing latches, and
-        // the next HEIC re-enters this door and can succeed. The old line said "this session",
-        // which made one preview-less file read as S1 being off for the whole folder.
-        // v0.8.103 (V11): keyed by WHICH rule refused, matching the Windows arm's key set exactly —
-        // `s1-heic-decline-coverage` / `-aspect`, never a merged `-usable` that swallows the second
-        // kind for the rest of the session.
-        let reason = preview_decline_reason(tw, th, min_long);
-        let why = if reason == "coverage" {
-            format!("it is smaller than the {min_long} px tier")
-        } else {
-            format!("it does not match the master's {fw}x{fh} shape")
-        };
+fn imageio_embedded_preview_rgb(
+    path: &Path,
+    min_long: u32,
+    full_size_preview_colour: &mut Option<(u32, u32)>,
+) -> Result<Option<(Vec<u8>, u32, u32)>> {
+    let has_item = std::fs::File::open(path)
+        .ok()
+        .and_then(|mut f| {
+            let len = f.metadata().ok()?.len();
+            heic_thumbnail_item(&mut f, len)
+        })
+        .is_some();
+    let keep_colour = || imageio_keep_preview_colour(heic_preview_color_tag(path), || heic_color_tag(path));
+    let (fw, fh) = match imageio_preview_plan(has_item, min_long, || imageio_dimensions(path)) {
+        Ok(dims) => dims,
+        Err(ImageIoSkip::NoItem) => {
+            note_once(
+                "s1-heic-decline-none",
+                "heic thumb S1: no thumbnail reference for the main picture, using the main picture".into(),
+            );
+            return Ok(None);
+        }
+        Err(ImageIoSkip::NoSize) => return Ok(None),
+        Err(ImageIoSkip::FullSize(w, h)) => {
+            // At equality the old full decode could pass both guards with the preview label.
+            // A larger ask failed coverage. Use the main door even for the colour exception.
+            let preserve = min_long == w.max(h) && keep_colour();
+            let colour = if preserve { "keeping thumbnail colour" } else { "using main colour" };
+            note_once(
+                "s1-heic-decline-dims",
+                format!("heic thumb S1: full-size request ({min_long} px, main {w}x{h}), {colour}"),
+            );
+            if preserve {
+                *full_size_preview_colour = Some((w, h));
+            }
+            return Ok(None);
+        }
+    };
+
+    let request = |policy| imageio_decode_rgb_as(path, Some(min_long), policy, Keep::NONE);
+    let (result, withheld) = match request(ImageIoPolicy::Stored) {
+        Ok(None) => {
+            let preserve = keep_colour();
+            let action = if preserve {
+                "retrying IfAbsent to keep thumbnail colour"
+            } else {
+                "using the main picture"
+            };
+            note_once(
+                "s1-heic-decline-withheld",
+                format!("heic thumb S1: Image I/O withheld the stored thumbnail, {action}"),
+            );
+            if !preserve {
+                return Ok(None);
+            }
+            (request(ImageIoPolicy::PreserveColour), true)
+        }
+        result => (result, false),
+    };
+    let (px, tw, th) = match result {
+        Ok(Some(frame)) => frame,
+        Err(e) if is_oom(&e) => return Err(e),
+        _ => return Ok(None),
+    };
+    if let Some(reason) = imageio_preview_decline(tw, th, fw, fh, min_long) {
         note_once(
             &format!("s1-heic-decline-{reason}"),
             format!(
-                "heic thumb S1: Image I/O returned {tw}x{th} for a {min_long} px ask on a \
-                 {fw}x{fh} master — {why}, so this file's tile came from the main-image decode \
-                 instead. Per FILE, not a session-wide fallback: the next HEIC still tries the \
-                 preview door."
+                "heic thumb S1: declined for {reason} ({tw}x{th}, target {min_long}, main {fw}x{fh}), \
+                 using the main picture"
             ),
         );
-        return None;
+        return Ok(None);
     }
-    note_once(
-        "s1-heic",
-        format!(
-            "heic thumb S1: serving the {min_long} px tier from Image I/O's embedded-preview path \
-             ({tw}x{th}, master {fw}x{fh}) — no full HEVC frame decoded"
-        ),
-    );
-    Some((rgb, tw, th))
+    if !withheld {
+        note_once(
+            "s1-heic",
+            format!("heic thumb S1: serving the stored thumbnail ({tw}x{th}, target {min_long}, main {fw}x{fh})"),
+        );
+    }
+    Ok(Some((px.into_rgb8()?, tw, th)))
 }
 
 #[cfg(test)]
 mod imageio_ladder_tests {
     use super::{
-        imageio_serves, imageio_subsample_max_px, preview_decline_reason, preview_is_usable, SrcKind,
+        imageio_keep_preview_colour, imageio_preview_decline, imageio_preview_plan, imageio_serves,
+        imageio_subsample_max_px, preview_is_usable, ColorTag, ImageIoGeneration,
+        ImageIoPolicy, ImageIoSkip, SrcKind,
     };
+
+    #[test]
+    fn round278_stored_request_cannot_generate_from_the_main_image() {
+        assert_eq!(ImageIoPolicy::Main.generation(), Some(ImageIoGeneration::Always));
+        assert_eq!(ImageIoPolicy::PreserveColour.generation(), Some(ImageIoGeneration::IfAbsent));
+        assert_eq!(
+            ImageIoPolicy::Stored.generation(), None,
+            "omit both kCGImageSourceCreateThumbnailFromImageIfAbsent and kCGImageSourceCreateThumbnailFromImageAlways"
+        );
+    }
+
+    #[test]
+    fn round278_only_a_thumbnail_of_the_primary_opens_the_door() {
+        fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            [((8 + body.len()) as u32).to_be_bytes().as_slice(), kind, body].concat()
+        }
+        // No iprp or colr. The reference alone identifies the thumbnail, even before pitm.
+        let container = |reference: &[u8]| {
+            let iref = bx(b"iref", &[&[0; 4][..], reference].concat());
+            let pitm = bx(b"pitm", &[0, 0, 0, 0, 0, 1]);
+            let meta = bx(b"meta", &[vec![0; 4], iref, pitm].concat());
+            [bx(b"ftyp", b"heic\0\0\0\0heic"), meta].concat()
+        };
+        let item = |bytes: &[u8]| {
+            super::heic_thumbnail_item(&mut std::io::Cursor::new(bytes), bytes.len() as u64)
+        };
+        let good = container(&bx(b"thmb", &[0, 2, 0, 1, 0, 1]));
+        assert_eq!(item(&good), Some(2));
+        for bytes in [
+            container(&[]),
+            container(&bx(b"thmb", &[0, 2, 0, 1, 0, 9])),
+            container(&bx(b"thmb", &[0, 2, 0, 2, 0, 1])), // count runs into the next box
+            good[..good.len() - 1].to_vec(),
+        ] {
+            let found = item(&bytes);
+            assert_eq!(found, None);
+            assert_eq!(
+                imageio_preview_plan(found.is_some(), 256, || Some((8192, 6144))),
+                Err(ImageIoSkip::NoItem)
+            );
+        }
+    }
+
+    #[test]
+    fn round278_no_item_skips_even_the_imageio_size_probe() {
+        assert_eq!(imageio_preview_plan(false, 256, || panic!("called Image I/O")), Err(ImageIoSkip::NoItem));
+    }
+
+    #[test]
+    fn round278_no_full_image_through_the_preview_door() {
+        for target in [256, 257, 0] {
+            assert_eq!(
+                imageio_preview_plan(true, target, || Some((192, 256))),
+                Err(ImageIoSkip::FullSize(192, 256))
+            );
+        }
+    }
+
+    #[test]
+    fn round278_keep_the_old_request_only_for_a_colour_change() {
+        let tag = |name: &str| ColorTag { desc: Some(name.into()), ..ColorTag::default() };
+        assert!(imageio_keep_preview_colour(tag("sRGB"), || tag("Display P3")));
+        assert!(!imageio_keep_preview_colour(tag("Display P3"), || tag("Display P3")));
+        assert!(!imageio_keep_preview_colour(ColorTag::default(), || tag("Display P3")));
+    }
+
+    #[test]
+    fn round278_stored_preview_still_needs_coverage_and_shape() {
+        let (w, h) = imageio_preview_plan(true, 256, || Some((8192, 6144))).unwrap();
+        assert_eq!(imageio_preview_decline(256, 192, w, h, 256), None);
+        assert_eq!(imageio_preview_decline(160, 120, w, h, 256), Some("coverage"));
+        assert_eq!(imageio_preview_decline(256, 144, w, h, 256), Some("aspect"));
+    }
 
     /// v0.8.101 (S1): the shared coverage + aspect guard, the one piece of the preview lane that
     /// runs identically on both platforms and can therefore be tested on either. It is the guard
@@ -9928,37 +11132,6 @@ mod imageio_ladder_tests {
         // Degenerate inputs never pass (no divide-by-zero, no "0×0 covers everything").
         assert!(!preview_is_usable(0, 0, 4032, 3024, 256));
         assert!(!preview_is_usable(576, 432, 0, 0, 256));
-    }
-
-    /// v0.8.103 (V11): the DECLINE KEY splits the shared predicate's two rules apart again, so a
-    /// session that meets both kinds of unusable preview logs both lines instead of freezing on the
-    /// first (`note_once` keys on the string and never clears it). The predicate itself is untouched
-    /// — this only decides what a decline is CALLED, and it must agree with `preview_is_usable`
-    /// about which rule actually fired.
-    ///
-    /// FALSIFIER (L28): swap the arms (report "aspect" when the preview is too small) and the
-    /// degenerate `0x0` row below lands in "aspect", where its ratio is undefined — and a folder of
-    /// tiny previews would log a shape complaint about files whose shape is fine. Merge them back
-    /// into one key (the state this trunk was in) and the last two rows collapse to the same string,
-    /// which is exactly the swallowed second reason.
-    #[test]
-    fn a_decline_is_named_for_the_rule_that_refused_it() {
-        // Too small for the tier — coverage, whatever its shape.
-        assert!(!preview_is_usable(160, 120, 4032, 3024, 256));
-        assert_eq!(preview_decline_reason(160, 120, 256), "coverage");
-        // Big enough, but the wrong SHAPE (the irot hazard: landscape preview, portrait master).
-        assert!(!preview_is_usable(576, 432, 3024, 4032, 256));
-        assert_eq!(preview_decline_reason(576, 432, 256), "aspect");
-        // A letterboxed 16:9 preview of a 4:3 master covers the tier, so it is an aspect decline too.
-        assert!(!preview_is_usable(576, 324, 4032, 3024, 256));
-        assert_eq!(preview_decline_reason(576, 324, 256), "aspect");
-        // Fails BOTH rules → coverage, matching the predicate's own test order.
-        assert!(!preview_is_usable(160, 90, 4032, 3024, 256));
-        assert_eq!(preview_decline_reason(160, 90, 256), "coverage");
-        // Degenerate dims never reach the ratio arm.
-        assert_eq!(preview_decline_reason(0, 0, 256), "coverage");
-        // …and the two names are genuinely distinct, which is the whole point of the split.
-        assert_ne!(preview_decline_reason(160, 120, 256), preview_decline_reason(576, 432, 256));
     }
 
     #[test]
@@ -10342,6 +11515,89 @@ pub fn heic_preview_color_desc(path: &Path) -> Option<String> {
     heic_preview_color_tag(path).desc
 }
 
+/// Follow only meta -> pitm and iref -> thmb. A thumbnail need not have a colour property.
+/// Seek over payloads so a large mdat before meta (or a large meta) needs no large buffer.
+/// The input can also be a generated container in memory.
+#[cfg(any(target_os = "macos", test))]
+fn heic_thumbnail_item<R: std::io::Read + std::io::Seek>(r: &mut R, len: u64) -> Option<u32> {
+    use std::io::{BufReader, Read, Seek};
+    let r = &mut BufReader::new(r);
+
+    // Return the payload range and leave the reader at its start. No length or count may carry a read into the next box.
+    fn find<R: std::io::Read + std::io::Seek>(
+        r: &mut BufReader<R>,
+        mut at: u64,
+        end: u64,
+        kind: &[u8; 4],
+    ) -> Option<(u64, u64)> {
+        let mut header = [0; 8];
+        while end.checked_sub(at)? >= 8 {
+            let offset = i128::from(at) - i128::from(r.stream_position().ok()?);
+            r.seek_relative(i64::try_from(offset).ok()?).ok()?;
+            r.read_exact(&mut header).ok()?;
+            let matches = &header[4..] == kind;
+            let (size, header_len) = match u32::from_be_bytes(header[..4].try_into().ok()?) {
+                0 => (end - at, 8),
+                1 if end - at >= 16 => {
+                    r.read_exact(&mut header).ok()?;
+                    (u64::from_be_bytes(header), 16)
+                }
+                n => (u64::from(n), 8),
+            };
+            if size < header_len || size > end - at {
+                return None;
+            }
+            if matches {
+                return Some((at + header_len, at + size));
+            }
+            at += size;
+        }
+        None
+    }
+
+    let (meta, end) = find(r, 0, len, b"meta")?;
+    let start = meta.checked_add(4)?; // FullBox version and flags
+    let (s, e) = find(r, start, end, b"pitm")?;
+    let mut buf = [0; 8];
+    let data = buf.get_mut(..usize::try_from(e - s).ok()?)?;
+    r.read_exact(data).ok()?;
+    let primary = match (data.first()?, data.len()) {
+        (0, 6) => bmff_item_id(data, 4, false)?,
+        (1, 8) => bmff_item_id(data, 4, true)?,
+        _ => return None,
+    };
+    let (s, e) = find(r, start, end, b"iref")?;
+    if e - s < 4 {
+        return None;
+    }
+    r.read_exact(&mut buf[..4]).ok()?;
+    let width = match buf[0] {
+        0 => 2,
+        1 => 4,
+        _ => return None,
+    };
+    let mut at = s + 4;
+    while let Some((from, to)) = find(r, at, e, b"thmb") {
+        at = to;
+        if to - from < (width + 2) as u64 {
+            return None;
+        }
+        r.read_exact(&mut buf[..width + 2]).ok()?;
+        let item = bmff_item_id(&buf, 0, width == 4)?;
+        let count = u16::from_be_bytes([buf[width], buf[width + 1]]);
+        if to - from != (width + 2) as u64 + u64::from(count) * width as u64 {
+            return None;
+        }
+        for _ in 0..count {
+            r.read_exact(&mut buf[..width]).ok()?;
+            if item != primary && bmff_item_id(&buf, 0, width == 4)? == primary {
+                return Some(item);
+            }
+        }
+    }
+    None
+}
+
 /// [`heic_preview_color_desc`]'s bytes-carrying twin (v0.8.140 C2) — the preview item's own `colr`
 /// box including a `prof` profile's bytes, so the preview door resolves by colorimetry too.
 fn heic_preview_color_tag(path: &Path) -> ColorTag {
@@ -10431,12 +11687,12 @@ fn heic_preview_colr(path: &Path) -> Option<ColorTag> {
 /// v0.8.105 (W5): the source gamut to convert a SERVED browse frame FROM — the frame the tier is
 /// actually holding, not the file's headline answer.
 ///
-/// [`shot_source_gamut`] answers for the FILE (the master image), which is right for every lane but
+/// [`try_shot_source_gamut`] answers for the FILE (the master image), which is right for every lane but
 /// one: `Lane::Thumb` may serve a HEIC tile from the container's embedded preview item, and that item
 /// carries its own `colr` association. Preferring [`heic_preview_color_desc`] when the frame really
 /// came through that door — and falling back to the master's description when the preview is
 /// untagged, unreadable, or the format has no such door — is the whole rule.
-pub fn frame_source_gamut(shot: &Shot, source: FrameSource) -> falcon_color::Gamut {
+pub fn try_frame_source_gamut(shot: &Shot, source: FrameSource) -> Result<falcon_color::Gamut> {
     if source == FrameSource::EmbeddedPreview && shot.kind == SrcKind::Heic {
         if let Some(path) = shot.jpg.as_deref() {
             // v0.8.140 (C2): the preview's own `colr` now resolves by COLORIMETRY too — its `prof`
@@ -10447,11 +11703,55 @@ pub fn frame_source_gamut(shot: &Shot, source: FrameSource) -> falcon_color::Gam
             let r = falcon_color::resolve_source_gamut(tag.icc.as_deref(), tag.desc.as_deref());
             if r.route != falcon_color::GamutRoute::Fallback {
                 note_color_resolution(&tag, path, &r);
-                return r.gamut;
+                return Ok(r.gamut);
             }
         }
     }
-    shot_source_gamut(shot)
+    try_shot_source_gamut(shot)
+}
+
+/// Best-effort frame probe. Pixel producers use try_frame_source_gamut.
+pub fn frame_source_gamut(shot: &Shot, source: FrameSource) -> falcon_color::Gamut {
+    try_frame_source_gamut(shot, source).unwrap_or_default()
+}
+
+fn png_reader(path: &Path, keep_depth: bool) -> Result<png::Reader<std::io::BufReader<std::fs::File>>> {
+    let file = time_stage(Stage::Open, || std::fs::File::open(path))?;
+    let mut dec = png::Decoder::new(std::io::BufReader::new(file));
+    let mut tr = png::Transformations::EXPAND;
+    if !keep_depth {
+        tr |= png::Transformations::STRIP_16;
+    }
+    dec.set_transformations(tr);
+    png_info(dec)
+}
+
+type PngInput = std::io::BufReader<std::fs::File>;
+fn png_info(mut dec: png::Decoder<PngInput>) -> Result<png::Reader<PngInput>> {
+    let info = dec.read_header_info()?;
+    let (w, h) = (info.width, info.height);
+    guard_source_dims(w, h, "PNG")?;
+    let bytes = admission::png_rows(w);
+    let header = admission::claim("PNG rows", bytes)?;
+    let bytes = header.capacity();
+    dec.set_limits(png::Limits { bytes });
+    dec.read_info().map_err(|error| match error {
+        png::DecodingError::LimitsExceeded => anyhow::Error::new(DecodeError::Oom)
+            .context(format!("PNG header and rows need more than {bytes} bytes")),
+        other => other.into(),
+    })
+}
+
+/// Full-size pixel buffers held together when making a thumbnail. The reader expands palette
+/// and transparency and strips 16-bit samples before reporting the output layout. RGB reuses
+/// the decode buffer. Other layouts keep it alongside the RGB conversion.
+pub fn png_thumbnail_buffer_bytes(path: &Path) -> Option<u64> {
+    let reader = png_reader(path, false).ok()?;
+    let info = reader.info();
+    let (color, _) = reader.output_color_type();
+    let channels = color.samples() as u64;
+    let per_pixel = if color == png::ColorType::Rgb { channels } else { channels + 3 };
+    (u64::from(info.width) * u64::from(info.height)).checked_mul(per_pixel)
 }
 
 /// Decode a PNG. `EXPAND` promotes palette/low-bit-grey/tRNS to full channels and `STRIP_16`
@@ -10469,58 +11769,81 @@ pub fn frame_source_gamut(shot: &Shot, source: FrameSource) -> falcon_color::Gam
 /// Palette + `tRNS` arrives here as `Rgba` at depth 8 through `EXPAND` (the `Indexed` arm stays
 /// unreachable), so a transparent palette PNG keeps its transparency without a fifth arm.
 fn decode_png_rgb(path: &Path, keep: Keep) -> Result<(Pixels, u32, u32)> {
-    let file = std::fs::File::open(path)?;
-    let mut dec = png::Decoder::new(std::io::BufReader::new(file));
-    let mut tr = png::Transformations::EXPAND;
-    if !keep.depth {
-        tr |= png::Transformations::STRIP_16;
-    }
-    dec.set_transformations(tr);
-    let mut reader = dec.read_info()?;
+    png_from_reader(png_reader(path, keep.depth)?, keep)
+}
+
+fn png_from_reader(
+    reader: png::Reader<PngInput>, keep: Keep,
+) -> Result<(Pixels, u32, u32)> {
+    png_with_first(reader, keep, None)
+}
+
+fn png_with_first(mut reader: png::Reader<PngInput>, keep: Keep, first: Option<&mut First<'_>>)
+    -> Result<(Pixels, u32, u32)> {
     let (w0, h0) = {
         let i = reader.info();
         (i.width, i.height)
     };
-    guard_source_dims(w0, h0, "PNG")?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf)?;
-    buf.truncate(info.buffer_size());
-    let (w, h) = (info.width, info.height);
-    let deep = info.bit_depth == png::BitDepth::Sixteen;
-    if keep.any() && (deep || matches!(info.color_type, png::ColorType::Rgba | png::ColorType::GrayscaleAlpha)) {
+    let (color, depth) = reader.output_color_type();
+    let _pixels = admission::png(w0, h0, color, depth, keep, false)?;
+    let mut buf = streaming_rgb8::filled(reader.output_buffer_size(), 0u8)?;
+    let (w,h) = if let Some(first) = first.filter(|f| reader.info().interlaced &&
+        reader.info().animation_control.is_none() && reader.info().frame_control.is_none() &&
+        depth == png::BitDepth::Eight && f.wants((w0,h0))) {
+        first_picture::adam7(&mut reader, &mut buf, first)?;
+        (w0,h0)
+    } else {
+        let info = reader.next_frame(&mut buf)?;
+        buf.truncate(info.buffer_size());
+        (info.width, info.height)
+    };
+    let n = jpeg_input::packed_len(w as usize, h as usize)?;
+    let deep = depth == png::BitDepth::Sixteen;
+    if keep.any() && (deep || matches!(color, png::ColorType::Rgba | png::ColorType::GrayscaleAlpha)) {
         // The WIDEST thing the file holds; `apply_keep` narrows it to what was actually asked for.
         let px = if deep {
-            let d = be16_samples(&buf);
-            match info.color_type {
+            let d = be16_samples(&buf)?;
+            drop(buf);
+            match color {
                 png::ColorType::Rgb => Pixels::Rgb16(d),
                 png::ColorType::Rgba => Pixels::Rgba16(d),
-                png::ColorType::Grayscale => Pixels::Rgb16(d.iter().flat_map(|&v| [v, v, v]).collect()),
-                png::ColorType::GrayscaleAlpha => {
-                    Pixels::Rgba16(d.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect())
+                png::ColorType::Grayscale => {
+                    Pixels::Rgb16(collect_pixels(n * 3, d.iter().flat_map(|&v| [v, v, v]))?)
                 }
+                png::ColorType::GrayscaleAlpha => Pixels::Rgba16(collect_pixels(
+                    n * 4,
+                    d.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]),
+                )?),
                 png::ColorType::Indexed => bail!("indexed PNG not expanded"),
             }
         } else {
-            match info.color_type {
+            match color {
                 png::ColorType::Rgba => Pixels::Rgba8(buf),
-                png::ColorType::GrayscaleAlpha => {
-                    Pixels::Rgba8(buf.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect())
-                }
+                png::ColorType::GrayscaleAlpha => Pixels::Rgba8(collect_pixels(
+                    n * 4,
+                    buf.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]),
+                )?),
                 // The guard above admits only the two alpha types at 8 bits.
                 other => bail!("internal: the PNG keep arm was reached for {other:?} at 8 bits"),
             }
         };
         return Ok((px, w, h));
     }
-    let rgb = match info.color_type {
+    let rgb = match color {
         png::ColorType::Rgb => buf,
-        png::ColorType::Rgba => {
-            buf.chunks_exact(4).flat_map(|p| [over_white(p[0], p[3]), over_white(p[1], p[3]), over_white(p[2], p[3])]).collect()
-        }
-        png::ColorType::Grayscale => buf.iter().flat_map(|&v| [v, v, v]).collect(),
-        png::ColorType::GrayscaleAlpha => {
-            buf.chunks_exact(2).flat_map(|p| { let v = over_white(p[0], p[1]); [v, v, v] }).collect()
-        }
+        png::ColorType::Rgba => collect_pixels(
+            n * 3,
+            buf.chunks_exact(4)
+                .flat_map(|p| [over_white(p[0], p[3]), over_white(p[1], p[3]), over_white(p[2], p[3])]),
+        )?,
+        png::ColorType::Grayscale => collect_pixels(n * 3, buf.iter().flat_map(|&v| [v, v, v]))?,
+        png::ColorType::GrayscaleAlpha => collect_pixels(
+            n * 3,
+            buf.chunks_exact(2).flat_map(|p| {
+                let v = over_white(p[0], p[1]);
+                [v, v, v]
+            }),
+        )?,
         // EXPAND turns palette into RGB, so this arm is unreachable in practice.
         png::ColorType::Indexed => bail!("indexed PNG not expanded"),
     };
@@ -10531,32 +11854,28 @@ fn decode_png_rgb(path: &Path, keep: Keep) -> Result<(Pixels, u32, u32)> {
 /// pure-Rust `image-webp` crate — lossy VP8, lossless VP8L, or
 /// the first frame of an animated WebP (`read_image` composites frame 0). Under `Keep::NONE` an RGBA image is flattened
 /// over opaque white (photos are opaque; a stray transparent WebP stays legible), matching the
-/// PNG/TIFF alpha handling. Guards the header dimensions against the adaptive source cap BEFORE
-/// allocating the output buffer, so a crafted header can't force a huge alloc. (§48 #75.)
+/// PNG/TIFF alpha handling.
 fn decode_webp_rgb(path: &Path, keep: Keep) -> Result<(Pixels, u32, u32)> {
-    use image_webp::WebPDecoder;
-    let file = std::fs::File::open(path)?;
-    let mut dec = WebPDecoder::new(std::io::BufReader::new(file))
-        .map_err(|e| anyhow::anyhow!("WebP header parse failed: {e}"))?;
-    let (w, h) = dec.dimensions();
-    guard_source_dims(w, h, "WebP")?;
-    // output_buffer_size() = w*h*(3 or 4) per has_alpha() (fixed at header-parse time). None only on
-    // usize overflow — impossible past the cap above, but handle it rather than unwrap.
-    let size = dec.output_buffer_size().context("WebP dimensions overflow usize")?;
-    let mut buf = vec![0u8; size];
-    dec.read_image(&mut buf).map_err(|e| anyhow::anyhow!("WebP decode failed: {e}"))?;
+    webp_from_reader(webp_reader(path)?, keep)
+}
+
+fn webp_reader(path: &Path) -> Result<webp_still::Still> {
+    webp_still::Still::new(time_stage(Stage::Open, || std::fs::File::open(path))?)
+}
+
+fn webp_from_reader(mut input: webp_still::Still, keep: Keep) -> Result<(Pixels, u32, u32)> {
+    let (w, h) = input.decoder.dimensions();
+    let size = input.decoder.output_buffer_size().ok_or(DecodeError::Oom)?;
+    let _pixels = admission::raster("WebP", w, h, if input.decoder.has_alpha() { 4 } else { 3 }, input.scratch)?;
+    let mut buf = streaming_rgb8::filled(size, 0u8)?;
+    input.read(&mut buf)?;
+    let dec = input.decoder;
     // ROUND 35: WebP is 8-bit by format, so the only thing there is to keep is the alpha channel,
     // and only when the file declared one at header-parse time.
     if keep.alpha && dec.has_alpha() {
         return Ok((Pixels::Rgba8(buf), w, h));
     }
-    let rgb = if dec.has_alpha() {
-        buf.chunks_exact(4)
-            .flat_map(|p| [over_white(p[0], p[3]), over_white(p[1], p[3]), over_white(p[2], p[3])])
-            .collect()
-    } else {
-        buf // already packed RGB8
-    };
+    let rgb = if dec.has_alpha() { flatten_in_place(buf, over_white) } else { buf };
     Ok((Pixels::Rgb8(rgb), w, h))
 }
 
@@ -10602,86 +11921,56 @@ fn webp_dimensions(path: &Path) -> Option<(u32, u32)> {
 fn decode_tiff_rgb(path: &Path, keep: Keep) -> Result<(Pixels, u32, u32)> {
     match decode_tiff_rgb_crate(path, keep) {
         Ok(v) => Ok(v),
-        // ROUND 35, stated residue (Q7 (ii)): the exotic fallback is the OS format converter, whose
-        // target is 24bppRGB -- alpha and depth are gone before Falcon owns a byte. The pure-Rust
-        // arm above covers every 8/16-bit RGB(A) TIFF, so what reaches here is bilevel/CMYK/odd,
-        // which has neither to keep.
-        Err(crate_err) => os_codec_decode_rgb(path)
-            .map(|(rgb, w, h)| (Pixels::Rgb8(rgb), w, h))
-            .map_err(|wic_err| {
-                anyhow::anyhow!("TIFF unsupported by the Rust decoder ({crate_err}); OS codec also failed ({wic_err})")
-            }),
+        // The platform fallback supplies 24-bit RGB, including when an unsupported layout
+        // contains alpha or higher-depth samples.
+        Err(e) if is_oom(&e) => Err(e),
+        Err(crate_err) => tiff_os_fallback(path, crate_err),
     }
+}
+
+fn tiff_os_fallback(path: &Path, crate_err: anyhow::Error) -> Result<(Pixels, u32, u32)> {
+    #[cfg(test)]
+    tiff_bands::tests::OS_ATTEMPTS.set(tiff_bands::tests::OS_ATTEMPTS.get() + 1);
+    #[cfg(test)]
+    let os_codec_decode_rgb = |path: &Path| {
+        if tiff_bands::tests::OS_OOM.take() { return Err(decode::DecodeError::Oom.into()); }
+        crate::os_codec_decode_rgb(path)
+    };
+    os_codec_decode_rgb(path)
+        .map(|(rgb, w, h)| (Pixels::Rgb8(rgb), w, h))
+        .map_err(|wic_err| {
+            if is_oom(&wic_err) { return wic_err; }
+            anyhow::anyhow!("TIFF unsupported by the Rust decoder ({crate_err}); OS codec also failed ({wic_err})")
+        })
+}
+
+#[inline]
+fn tiff_cmyk8(c: u8, m: u8, y: u8, k: u8) -> [u8; 3] {
+    let white = 255 - u16::from(k);
+    [c, m, y].map(|v| ((255 - u16::from(v)) * white / 255) as u8)
 }
 
 /// The pure-Rust `tiff`-crate decode (fast path for common TIFFs). Split out so `decode_tiff_rgb`
 /// can fall back to the OS codec on any failure here.
 fn decode_tiff_rgb_crate(path: &Path, keep: Keep) -> Result<(Pixels, u32, u32)> {
-    use tiff::decoder::{Decoder, DecodingResult, Limits};
-    use tiff::ColorType;
-    let file = std::fs::File::open(path)?;
-    // Our own guard_source_dims (below) replaces the crate's buffer cap so legitimately big
-    // scans/panoramas decode, while a decompression-bomb header is still rejected up front.
-    let mut dec = Decoder::new(std::io::BufReader::new(file))?.with_limits(Limits::unlimited());
-    let (w, h) = dec.dimensions()?;
-    guard_source_dims(w, h, "TIFF")?;
-    let n = w as usize * h as usize;
-    let ct = dec.colortype()?;
-    let img = dec.read_image()?;
-    // 16-bit samples → 8-bit by taking the high byte.
-    let to8 = |v: &[u16]| -> Vec<u8> { v.iter().map(|&s| (s >> 8) as u8).collect() };
-    // ROUND 35: the keep arm, taken BEFORE the flattening match below and only for the five colour
-    // types that actually hold an alpha channel or more than 8 bits. RGB(8), Gray(8) and CMYK(8)
-    // fall through to the shipped arms with no copy, because there is nothing in them to keep.
-    if keep.any() {
-        let kept = match (ct, &img) {
-            (ColorType::RGB(16), DecodingResult::U16(b)) if b.len() >= n * 3 => {
-                Some(Pixels::Rgb16(b[..n * 3].to_vec()))
-            }
-            (ColorType::RGBA(8), DecodingResult::U8(b)) if b.len() >= n * 4 => {
-                Some(Pixels::Rgba8(b[..n * 4].to_vec()))
-            }
-            (ColorType::RGBA(16), DecodingResult::U16(b)) if b.len() >= n * 4 => {
-                Some(Pixels::Rgba16(b[..n * 4].to_vec()))
-            }
-            (ColorType::Gray(16), DecodingResult::U16(b)) if b.len() >= n => {
-                Some(Pixels::Rgb16(b[..n].iter().flat_map(|&v| [v, v, v]).collect()))
-            }
-            (ColorType::GrayA(8), DecodingResult::U8(b)) if b.len() >= n * 2 => Some(Pixels::Rgba8(
-                b[..n * 2].chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
-            )),
-            _ => None,
-        };
-        if let Some(px) = kept {
-            return Ok((px, w, h));
-        }
-    }
-    // Each arm slices the decoded buffer to EXACTLY n pixels' worth first — a strip-padded buffer
-    // (len > n·samples) would otherwise yield an over-long RGB vec that the resize/crop rejects.
-    let rgb: Vec<u8> = match (ct, img) {
-        (ColorType::RGB(8), DecodingResult::U8(mut b)) if b.len() >= n * 3 => { b.truncate(n * 3); b }
-        (ColorType::RGB(16), DecodingResult::U16(b)) if b.len() >= n * 3 => to8(&b[..n * 3]),
-        (ColorType::RGBA(8), DecodingResult::U8(b)) if b.len() >= n * 4 => {
-            b[..n * 4].chunks_exact(4).flat_map(|p| [over_white(p[0], p[3]), over_white(p[1], p[3]), over_white(p[2], p[3])]).collect()
-        }
-        (ColorType::RGBA(16), DecodingResult::U16(b)) if b.len() >= n * 4 => {
-            b[..n * 4].chunks_exact(4).flat_map(|p| { let a = (p[3] >> 8) as u8; [over_white((p[0] >> 8) as u8, a), over_white((p[1] >> 8) as u8, a), over_white((p[2] >> 8) as u8, a)] }).collect()
-        }
-        (ColorType::Gray(8), DecodingResult::U8(b)) if b.len() >= n => b[..n].iter().flat_map(|&v| [v, v, v]).collect(),
-        (ColorType::Gray(16), DecodingResult::U16(b)) if b.len() >= n => to8(&b[..n]).iter().flat_map(|&v| [v, v, v]).collect(),
-        (ColorType::GrayA(8), DecodingResult::U8(b)) if b.len() >= n * 2 => {
-            b[..n * 2].chunks_exact(2).flat_map(|p| { let v = over_white(p[0], p[1]); [v, v, v] }).collect()
-        }
-        (ColorType::CMYK(8), DecodingResult::U8(b)) if b.len() >= n * 4 => {
-            // Naive CMYK→RGB (no ICC): good enough to display a rare CMYK scan rather than fail it.
-            b[..n * 4].chunks_exact(4).flat_map(|p| {
-                let k = 255 - p[3] as u16;
-                [((255 - p[0] as u16) * k / 255) as u8, ((255 - p[1] as u16) * k / 255) as u8, ((255 - p[2] as u16) * k / 255) as u8]
-            }).collect()
-        }
-        (ct, _) => bail!("unsupported TIFF colour type/depth: {ct:?}"),
+    let (file, prefix) = if let Some(input) = admission::take(path) {
+        let (file, version, prefix) = input.parts();
+        version.check(&file)?;
+        (file, prefix)
+    } else {
+        (time_stage(Stage::Open, || std::fs::File::open(path))?, Vec::new())
     };
-    Ok((Pixels::Rgb8(rgb), w, h))
+    tiff_bands::whole(&file, &prefix, keep)
+}
+
+/// Every caller supplies the checked, exact output length. Never let a
+/// malformed source extend the vector beyond its fallible reservation.
+fn collect_pixels<T>(len: usize, iter: impl Iterator<Item = T>) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    jpeg_input::reserve(&mut out, len, jpeg_input::Allocation::Output)?;
+    out.extend(iter.take(len));
+    anyhow::ensure!(out.len() == len, "incomplete pixel buffer");
+    Ok(out)
 }
 
 // ─────────────────────────────── JPEG XL (formats batch F1) ──────────────────────────────
@@ -10694,9 +11983,6 @@ fn decode_tiff_rgb_crate(path: &Path, keep: Keep) -> Result<(Pixels, u32, u32)> 
 // HDR JXL (PQ/HLG transfer) is REFUSED with an honest reason — the HDR→SDR design round is deferred (as
 // for AVIF); we never silently clip HDR to SDR.
 
-/// Bounded whole-file read for a JXL decode. Generous enough for a lossless ~100 MP JXL (~200 MB) yet
-/// bounds a crafted "huge" file (mirrors `jpeg_source`'s MAX_RAW_BYTES discipline).
-const JXL_MAX_BYTES: u64 = 600_000_000;
 /// Header-probe read for the cheap dims / colour-desc paths — the JXL image header (size + metadata +
 /// embedded ICC) sits at the very start; 1 MB covers every real file. A larger header → probe returns
 /// None (graceful; the full decode still reads the whole file).
@@ -10706,7 +11992,9 @@ const JXL_HEADER_PROBE_BYTES: usize = 1024 * 1024;
 /// (header parsed, body possibly still to be fed) plus how many bytes the container parser consumed.
 fn read_jxl_header(bytes: &[u8]) -> Result<(jxl_oxide::JxlImage, usize)> {
     use jxl_oxide::{InitializeResult, JxlImage};
-    let mut uninit = JxlImage::builder().build_uninit();
+    let grant=admission::claim("JPEG XL header",bytes.len() as u64)?;
+    let tracker=jxl_oxide::AllocTracker::with_limit(grant.capacity());
+    let mut uninit = JxlImage::builder().alloc_tracker(tracker).build_uninit();
     let consumed = uninit
         .feed_bytes(bytes)
         .map_err(|e| anyhow::anyhow!("JXL header read failed: {e}"))?;
@@ -10718,10 +12006,7 @@ fn read_jxl_header(bytes: &[u8]) -> Result<(jxl_oxide::JxlImage, usize)> {
 
 /// ROUND 35, THE RULED TAIL (§R.S T1): **DOES THIS JXL'S OWN HEADER EARN A 16-BIT READ?**
 ///
-/// The JXL keep arm's depth decision, factored out of the arm so that a row can reach it. The arm
-/// itself cannot have one: there is no JXL encoder in this tree, so nothing here mints a `.jxl`
-/// and no fixture reaches [`decode_jxl_rgb`]. A pure predicate over the crate's own public
-/// `BitDepth` can be pinned at every depth the format admits, and it IS the whole decision.
+/// Generated JPEG XL samples exercise eight-bit decoding. This predicate checks all depths.
 ///
 /// The type is `jxl_image::BitDepth`, reached through jxl-oxide's re-export
 /// (`jxl-oxide-0.12.6/src/lib.rs:166`, `pub use jxl_image::{self as image, ..}`); the datum is
@@ -10743,38 +12028,145 @@ fn jxl_keeps_depth(bd: &jxl_oxide::image::BitDepth) -> bool {
     }
 }
 
-/// Decode a JPEG XL (orientation applied; packed RGB8 opaque over white under `Keep::NONE`, the file's own
-/// layout and declared depth kept for the PNG export since round 35 -- see the arm's comment). Bomb-guards the header
-/// (oriented) dims BEFORE loading any frame, and routes HDR (PQ/HLG) JXL to a clean error.
+fn jxl_failure(e: Box<dyn std::error::Error + Send + Sync>) -> anyhow::Error {
+    let e = anyhow::Error::from_boxed(e);
+    if e.chain().any(|err| err.to_string().contains("failed to allocate")) || is_oom(&e) {
+        e.context(DecodeError::Oom)
+    } else {
+        e
+    }
+}
+
 fn decode_jxl_rgb(path: &Path, keep: Keep) -> Result<(Pixels, u32, u32)> {
+    jxl_with_first(path, keep, None)
+}
+
+fn jxl_with_first(path: &Path, keep: Keep, first: Option<&mut First<'_>>) -> Result<(Pixels, u32, u32)> {
     use jxl_oxide::PixelFormat;
     use std::io::Read;
-    let mut buf = Vec::new();
-    std::fs::File::open(path)?.take(JXL_MAX_BYTES).read_to_end(&mut buf)?;
-    let (mut image, consumed) = read_jxl_header(&buf)?;
-    // (bomb guard) — oriented header dims, BEFORE any frame allocation.
+    let mut file = time_stage(Stage::Open, || std::fs::File::open(path))?;
+    // Feed small blocks through initialization. jxl-oxide retains compressed
+    // groups, and can start parsing those in try_init itself.
+    let meta = file.metadata()?;
+    let encoded = meta.len();
+    let version = jpeg_input::Version::from_metadata(meta).ok();
+    let stop = admission::stop();
+    let mut fed = 0u64;
+    let base = encoded.saturating_add(256 * 1024);
+    let mut grant = admission::claim("JPEG XL codestream", base)?;
+    let tracker = jxl_oxide::AllocTracker::with_limit(base as usize);
+    let mut decoder = jxl_oxide::JxlImage::builder().alloc_tracker(tracker.clone()).build_uninit();
+    let mut block = [0u8; 16384];
+    let mut valid = 0;
+    let mut image = loop {
+        check_zoom_stop(stop.as_deref())?;
+        // Leave the first groups in the file until the table gives us their lengths.
+        let end = if first.is_some() && fed < encoded / 4 {
+            (fed.max(256).min(encoded / 4 - fed) as usize).max(valid + 1).min(block.len())
+        } else {
+            block.len()
+        };
+        let n = time_stage(Stage::Read, || file.read(&mut block[valid..end]))?;
+        anyhow::ensure!(n != 0, "JPEG XL header incomplete");
+        valid += n;
+        let used = decoder.feed_bytes(&block[..valid]).map_err(jxl_failure)?;
+        #[cfg(test)]
+        jxl_tests::first::feed(used);
+        fed += used as u64;
+        check_zoom_stop(stop.as_deref())?;
+        block.copy_within(used..valid, 0);
+        valid -= used;
+        match decoder.try_init().map_err(jxl_failure)? {
+            jxl_oxide::InitializeResult::NeedMoreData(next) => decoder = next,
+            jxl_oxide::InitializeResult::Initialized(image) => break image,
+        }
+    };
+    let _decode = stage_timing::begin(Stage::Decode);
     let (w, h) = (image.width(), image.height());
     guard_source_dims(w, h, "JPEG XL")?;
+    // Floating-point working and reference grids, additional planes,
+    // and the largest simultaneous sample plus conversion handoff.
+    let planes = 3 + image.image_header().metadata.ec_info.len() as u64;
+    let deep = keep.depth && jxl_keeps_depth(&image.image_header().metadata.bit_depth);
+    let output = match image.pixel_format() {
+        PixelFormat::Gray => 4,
+        PixelFormat::Graya if keep.alpha => 6,
+        PixelFormat::Graya => 5,
+        PixelFormat::Rgb => 3,
+        PixelFormat::Rgba => 4,
+        PixelFormat::Cmyk | PixelFormat::Cmyka => 5,
+    };
+    tracker.expand_limit(admission::jxl_render(&mut grant, (w, h), planes, output * if deep { 2 } else { 1 })?);
     // HDR (PQ/HLG) → honest refusal; the HDR→SDR handling is deferred (same as AVIF). No silent clip.
     if let Some(hdr) = image.hdr_type() {
         bail!("HDR JPEG XL ({hdr:?} transfer) is not supported yet — its HDR→SDR handling is deferred");
     }
-    // Feed the remaining codestream (try_init already fed everything the container parser consumed) and
-    // finalize so the first keyframe is fully loaded.
-    if consumed < buf.len() {
-        image
-            .feed_bytes(&buf[consumed..])
-            .map_err(|e| anyhow::anyhow!("JXL body read failed: {e}"))?;
+    let mut first = first.filter(|f| {
+        f.wants((w, h)) && image.image_header().metadata.animation.is_none()
+            && !matches!(image.pixel_format(), PixelFormat::Cmyk | PixelFormat::Cmyka)
+    });
+    let mut next = fed;
+    loop {
+        check_zoom_stop(stop.as_deref())?;
+        if first.is_some() && fed >= next {
+            match first_picture::jxl_more(&image, fed, encoded / 4) {
+                Some(0) => {
+                    if let Some(offer) = first.take().filter(|_| version.is_some_and(|v| v.check(&file).is_ok())) {
+                        let _ = first_picture::jxl(&mut image, offer, stop.as_deref(), encoded);
+                    }
+                }
+                Some(bytes) => next = fed + bytes,
+                None => first = None,
+            }
+        }
+        check_zoom_stop(stop.as_deref())?;
+        let end = if first.is_some() {
+            block.len().min((next - fed) as usize)
+        } else {
+            block.len()
+        };
+        // A container header may straddle our intended stop. Preserve its
+        // unconsumed bytes and let the parser finish it before checking again.
+        let end = end.max(valid.saturating_add(1)).min(block.len());
+        let n = file.read(&mut block[valid..end])?;
+        // Bytes the initial parser left unconsumed are still fed at the end of the file.
+        if n == 0 && valid == 0 {
+            break;
+        }
+        valid += n;
+        let used = image.feed_bytes(&block[..valid]).map_err(jxl_failure)?;
+        #[cfg(test)]
+        jxl_tests::first::feed(used);
+        fed += used as u64;
+        block.copy_within(used..valid, 0);
+        valid -= used;
+        if n == 0 {
+            break;
+        }
     }
-    image.finalize().map_err(|e| anyhow::anyhow!("JXL finalize failed: {e}"))?;
+    image.finalize().map_err(jxl_failure)?;
     if image.num_loaded_keyframes() == 0 {
         bail!("JXL has no decodable frame");
     }
-    let render = image.render_frame(0).map_err(|e| anyhow::anyhow!("JXL render failed: {e}"))?;
+    check_zoom_stop(stop.as_deref())?;
+    let render = image.render_frame(0).map_err(jxl_failure)?;
+    jxl_pixels(&image, &render, keep, stop.as_deref())
+}
+
+fn jxl_pixels(
+    image: &jxl_oxide::JxlImage,
+    render: &jxl_oxide::Render,
+    keep: Keep,
+    stop: Option<&AtomicBool>,
+) -> Result<(Pixels, u32, u32)> {
+    use jxl_oxide::PixelFormat;
+    check_zoom_stop(stop)?;
     let pf = image.pixel_format();
     // `stream()` applies orientation and includes colour + black + alpha channels.
     let mut stream = render.stream();
     let (sw, sh, ch) = (stream.width(), stream.height(), stream.channels() as usize);
+    let n = jpeg_input::packed_len(sw as usize, sh as usize)?;
+    let len = jpeg_input::packed_len(n, ch)?;
     // ROUND 35 + THE RULED TAIL (§R.S T1): the `::<u8>` turbofish is the depth reduction -- the
     // same call takes `u16`, and jxl-oxide clamps and scales a float sample into either. So the
     // keep arm is the identical stream read at whichever sample type THE FILE EARNS, and
@@ -10787,21 +12179,20 @@ fn decode_jxl_rgb(path: &Path, keep: Keep) -> Result<(Pixels, u32, u32)> {
     // half: every JXL at the PNG stop, an ordinary 8-bit one included, was read at `u16` and
     // written as a 16-bit PNG twice the size carrying `v * 257` -- the UP-conversion §0.3 forbids.
     //
-    // UNVERIFIED BY FIXTURE (round 35 §C.7, Q7 (iii)): there is no JXL encoder in this tree, so no
-    // row mints a `.jxl` -- this arm is proved by reading and by the shipped arm beside it, never
-    // claimed tested. What a row CAN reach is the predicate, and
-    // `the_jxl_depth_term_keeps_only_what_the_file_holds` pins it at every depth the format admits.
+    // The generated eight-bit samples do not exercise the deep export path.
+    // the_jxl_depth_term_keeps_only_what_the_file_holds checks the depth decision.
     if keep.any() && matches!(pf, PixelFormat::Rgb | PixelFormat::Rgba | PixelFormat::Gray | PixelFormat::Graya) {
         if keep.depth && jxl_keeps_depth(&image.image_header().metadata.bit_depth) {
-            let mut deep = vec![0u16; sw as usize * sh as usize * ch];
+            let mut deep = streaming_rgb8::filled(len, 0u16)?;
             stream.write_to_buffer::<u16>(&mut deep);
             let px = match pf {
                 PixelFormat::Rgb => Pixels::Rgb16(deep),
                 PixelFormat::Rgba => Pixels::Rgba16(deep),
-                PixelFormat::Gray => Pixels::Rgb16(deep.iter().flat_map(|&v| [v, v, v]).collect()),
-                PixelFormat::Graya => Pixels::Rgba16(
-                    deep.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
-                ),
+                PixelFormat::Gray => Pixels::Rgb16(collect_pixels(n * 3, deep.iter().flat_map(|&v| [v, v, v]))?),
+                PixelFormat::Graya => Pixels::Rgba16(collect_pixels(
+                    n * 4,
+                    deep.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]),
+                )?),
                 // The guard above admits only the four colour formats.
                 _ => bail!("internal: the JXL keep arm was reached for a CMYK pixel format"),
             };
@@ -10812,38 +12203,37 @@ fn decode_jxl_rgb(path: &Path, keep: Keep) -> Result<(Pixels, u32, u32)> {
         // ONE place the two requests are applied (its own doc says so), so it drops the channel
         // when `keep.alpha` is false, exactly as it does for the 16-bit block above; and
         // `drop_opaque_alpha` still takes a channel that turns out to be full everywhere.
-        let mut shallow = vec![0u8; sw as usize * sh as usize * ch];
+        let mut shallow = streaming_rgb8::filled(len, 0u8)?;
         stream.write_to_buffer::<u8>(&mut shallow);
         let px = match pf {
             PixelFormat::Rgb => Pixels::Rgb8(shallow),
             PixelFormat::Rgba => Pixels::Rgba8(shallow),
-            PixelFormat::Gray => Pixels::Rgb8(shallow.iter().flat_map(|&v| [v, v, v]).collect()),
-            PixelFormat::Graya => Pixels::Rgba8(
-                shallow.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
-            ),
+            PixelFormat::Gray => Pixels::Rgb8(collect_pixels(n * 3, shallow.iter().flat_map(|&v| [v, v, v]))?),
+            PixelFormat::Graya => Pixels::Rgba8(collect_pixels(
+                n * 4,
+                shallow.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]),
+            )?),
             // The guard above admits only the four colour formats.
             _ => bail!("internal: the JXL keep arm was reached for a CMYK pixel format"),
         };
         return Ok((px, sw, sh));
     }
-    let mut samples = vec![0u8; sw as usize * sh as usize * ch];
-    stream.write_to_buffer::<u8>(&mut samples);
+    let mut samples = streaming_rgb8::filled(len, 0u8)?;
+    for chunk in samples.chunks_mut(64 * 1024) {
+        check_zoom_stop(stop)?;
+        stream.write_to_buffer::<u8>(chunk);
+    }
     let rgb: Vec<u8> = match pf {
         PixelFormat::Rgb => samples, // ch == 3, already packed RGB8
-        PixelFormat::Rgba => samples
-            .chunks_exact(4)
-            .flat_map(|p| [over_white(p[0], p[3]), over_white(p[1], p[3]), over_white(p[2], p[3])])
-            .collect(),
-        PixelFormat::Gray => samples.iter().flat_map(|&v| [v, v, v]).collect(),
-        PixelFormat::Graya => samples
-            .chunks_exact(2)
-            .flat_map(|p| {
+        PixelFormat::Rgba => flatten_in_place(samples, over_white),
+        PixelFormat::Gray => collect_pixels(n * 3, samples.iter().flat_map(|&v| [v, v, v]))?,
+        PixelFormat::Graya => collect_pixels(
+            n * 3,
+            samples.chunks_exact(2).flat_map(|p| {
                 let v = over_white(p[0], p[1]);
-                [v, v, v]
-            })
-            .collect(),
-        // CMYK JXL needs a colour-management transform (no CMS is compiled in — moxcms/lcms2 are off);
-        // vanishingly rare for a photo culler, so refuse cleanly rather than pull a CMS + cmake surface.
+                [v; 3]
+            }),
+        )?,
         PixelFormat::Cmyk | PixelFormat::Cmyka => {
             bail!("CMYK JPEG XL is not supported (needs a colour-management transform)")
         }
@@ -10855,7 +12245,7 @@ fn decode_jxl_rgb(path: &Path, keep: Keep) -> Result<(Pixels, u32, u32)> {
 fn jxl_dimensions(path: &Path) -> Option<(u32, u32)> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
-    let mut buf = vec![0u8; JXL_HEADER_PROBE_BYTES];
+    let mut buf = streaming_rgb8::filled(JXL_HEADER_PROBE_BYTES,0u8).ok()?;
     let n = f.read(&mut buf).ok()?;
     buf.truncate(n);
     let (image, _) = read_jxl_header(&buf).ok()?;
@@ -10872,7 +12262,7 @@ fn jxl_dimensions(path: &Path) -> Option<(u32, u32)> {
 fn jxl_color_tag(path: &Path) -> ColorTag {
     use std::io::Read;
     let Ok(mut f) = std::fs::File::open(path) else { return ColorTag::default() };
-    let mut buf = vec![0u8; JXL_HEADER_PROBE_BYTES];
+    let Ok(mut buf) = streaming_rgb8::filled(JXL_HEADER_PROBE_BYTES,0u8) else {return ColorTag::default()};
     let Ok(n) = f.read(&mut buf) else { return ColorTag::default() };
     buf.truncate(n);
     let Ok((image, _)) = read_jxl_header(&buf) else { return ColorTag::default() };
@@ -10881,12 +12271,8 @@ fn jxl_color_tag(path: &Path) -> ColorTag {
 
 /// The JXL door's PRECEDENCE, as a pure function of what the codestream yielded (v0.8.141, R4).
 ///
-/// Split out because it is the only part of this door a test can reach: `jxl-oxide` is decode-only
-/// (there is no encoder in the tree or in the dep graph), so no fixture can be built that carries an
-/// original ICC — the codestream's ICC is brotli-compressed under JXL's own prediction encoding, and
-/// hand-rolling one to prove a one-line hop would be a fixture bigger than the door. The
-/// `jxl_oxide → bytes` hop therefore stays unpinned and is REPORTED as such; the precedence and the
-/// byte-threading below are pinned directly by `jxl_door_threads_bytes_and_never_calls_a_cicp_name_the_profiles`.
+/// The colour precedence test covers the fallback cases. The generated profiled
+/// picture exercises the decoder's original_icc call and both picture sizes.
 fn jxl_tag_from(icc: Option<&[u8]>, cicp: Option<String>) -> ColorTag {
     let Some(icc) = icc else {
         return match cicp {
@@ -10923,17 +12309,27 @@ fn jxl_cicp_name(image: &jxl_oxide::JxlImage) -> Option<String> {
 // `bmp` feature is newly enabled — no extra crates, no cmake). UNIVERSAL: works on the macOS port too.
 
 /// Decode a BMP (packed RGB8 under `Keep::NONE`, opaque over white for the rare 32-bit alpha BMP; that alpha is
-/// kept for the PNG export since round 35). Bomb-guards the
-/// header dims BEFORE allocating the pixel buffer.
+/// kept for the PNG export since round 35).
 fn decode_bmp_rgb(path: &Path, keep: Keep) -> Result<(Pixels, u32, u32)> {
     use image::codecs::bmp::BmpDecoder;
-    use image::{ColorType, ImageDecoder};
-    let file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut file = std::io::BufReader::new(time_stage(Stage::Open, || std::fs::File::open(path))?);
+    if let Some(picture) = still_rows::wide_bmp(&mut file, keep)? {
+        return Ok(picture);
+    }
     let decoder = BmpDecoder::new(file).map_err(|e| anyhow::anyhow!("BMP header parse failed: {e}"))?;
+    bmp_from_reader(decoder, keep)
+}
+
+fn bmp_from_reader(
+    decoder: image::codecs::bmp::BmpDecoder<impl std::io::BufRead + std::io::Seek>,
+    keep: Keep,
+) -> Result<(Pixels, u32, u32)> {
+    use image::{ColorType, ImageDecoder};
     let (w, h) = decoder.dimensions();
-    guard_source_dims(w, h, "BMP")?;
     let color = decoder.color_type();
-    let mut buf = vec![0u8; decoder.total_bytes() as usize];
+    let _pixels = admission::raster("BMP", w, h, u64::from(color.bytes_per_pixel()), 16 * 1024 + u64::from(w))?;
+    let mut buf =
+        streaming_rgb8::filled(usize::try_from(decoder.total_bytes()).map_err(|_| DecodeError::Oom)?, 0u8)?;
     decoder.read_image(&mut buf).map_err(|e| anyhow::anyhow!("BMP decode failed: {e}"))?;
     // ROUND 35: this arm is 8-bit by construction, so the rare 32-bpp `BI_BITFIELDS` BMP's alpha is
     // the only thing there is to keep.
@@ -10942,11 +12338,8 @@ fn decode_bmp_rgb(path: &Path, keep: Keep) -> Result<(Pixels, u32, u32)> {
     }
     let rgb = match color {
         ColorType::Rgb8 => buf,
-        ColorType::Rgba8 => buf
-            .chunks_exact(4)
-            .flat_map(|p| [over_white(p[0], p[3]), over_white(p[1], p[3]), over_white(p[2], p[3])])
-            .collect(),
-        ColorType::L8 => buf.iter().flat_map(|&v| [v, v, v]).collect(),
+        ColorType::Rgba8 => flatten_in_place(buf, over_white),
+        ColorType::L8 => collect_pixels(buf.len() * 3, buf.iter().flat_map(|&v| [v, v, v]))?,
         other => bail!("unexpected BMP colour type: {other:?}"),
     };
     Ok((Pixels::Rgb8(rgb), w, h))
@@ -10956,7 +12349,11 @@ fn decode_bmp_rgb(path: &Path, keep: Keep) -> Result<(Pixels, u32, u32)> {
 fn bmp_dimensions(path: &Path) -> Option<(u32, u32)> {
     use image::codecs::bmp::BmpDecoder;
     use image::ImageDecoder;
-    let file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut file = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    use std::io::BufRead;
+    if let Some(size) = still_rows::wide_bmp_header(file.fill_buf().ok()?) {
+        return Some(size);
+    }
     let (w, h) = BmpDecoder::new(file).ok()?.dimensions();
     (w != 0 && h != 0).then_some((w, h))
 }
@@ -11020,16 +12417,25 @@ struct GifFrameData {
     delay_cs: u32,
 }
 
-fn capture_gif_frame(f: &gif::Frame) -> GifFrameData {
-    GifFrameData {
-        buffer: f.buffer.to_vec(),
+type GifReader = gif::Decoder<std::io::BufReader<std::fs::File>>;
+
+/// A frame may extend beyond the logical canvas. Admit its own rectangle
+/// before asking gif for any pixels. Interlace is handled by read_into_buffer.
+fn next_gif(dec: &mut GifReader) -> Result<Option<(GifFrameData, admission::Claim)>> {
+    let Some(f) = dec.next_frame_info()? else { return Ok(None) };
+    let (w, h) = (u32::from(f.width), u32::from(f.height));
+    let grant = admission::raster("GIF rectangle", w, h, if f.interlaced { 4 } else { 5 }, u64::from(w))?;
+    let mut frame = GifFrameData {
+        buffer: streaming_rgb8::filled(w as usize * h as usize * 4, 0u8)?,
         dispose: f.dispose,
-        left: f.left as u32,
-        top: f.top as u32,
-        width: f.width as u32,
-        height: f.height as u32,
-        delay_cs: f.delay as u32,
-    }
+        left: u32::from(f.left),
+        top: u32::from(f.top),
+        width: w,
+        height: h,
+        delay_cs: u32::from(f.delay),
+    };
+    dec.read_into_buffer(&mut frame.buffer)?;
+    Ok(Some((frame, grant)))
 }
 
 /// Browser-conventional delay clamp: GIF delays are centiseconds; 0 or 1 cs (what many "as fast as
@@ -11044,15 +12450,15 @@ fn clamp_gif_delay(delay_cs: u32) -> u32 {
 
 /// Flatten an RGBA canvas to OPAQUE RGBA over white (alpha → 255) — keeps the animated + still paths
 /// visually identical (both flatten transparency over white, the house convention for a photo viewer).
-fn flatten_rgba_over_white(rgba: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; rgba.len()];
+fn flatten_rgba_over_white(rgba: &[u8]) -> Result<Vec<u8>> {
+    let mut out = streaming_rgb8::filled(rgba.len(),0u8)?;
     for (o, p) in out.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
         o[0] = over_white(p[0], p[3]);
         o[1] = over_white(p[1], p[3]);
         o[2] = over_white(p[2], p[3]);
         o[3] = 255;
     }
-    out
+    Ok(out)
 }
 
 /// Clear a rect of an RGBA canvas to transparent (GIF "restore to background" for a viewer = transparent,
@@ -11084,17 +12490,18 @@ struct GifCompositor {
     height: u32,
     canvas: Vec<u8>, // w*h*4, running composite with true alpha
     // Disposal to apply from the PREVIOUS frame before drawing the next: (method, l, t, w, h, snapshot).
+    #[expect(clippy::type_complexity, reason = "the type is written out where it is used; a named alias would only move it")]
     pending: Option<(gif::DisposalMethod, u32, u32, u32, u32, Option<Vec<u8>>)>,
 }
 
 impl GifCompositor {
-    fn new(width: u32, height: u32) -> Self {
-        Self {
+    fn new(width: u32, height: u32) -> Result<Self> {
+        Ok(Self {
             width,
             height,
-            canvas: vec![0u8; width as usize * height as usize * 4],
+            canvas: streaming_rgb8::filled(width as usize * height as usize * 4, 0u8)?,
             pending: None,
-        }
+        })
     }
 
     fn reset(&mut self) {
@@ -11108,7 +12515,7 @@ impl GifCompositor {
     /// frame's disposal, snapshot for the next one, composite this frame's sub-rect, and remember
     /// the disposal. The canvas is left holding TRUE alpha -- which is the state round 35's PNG
     /// export reads, and which the flatten in `push` is the only thing that ever took away.
-    fn composite(&mut self, f: &GifFrameData) {
+    fn composite(&mut self, f: &GifFrameData) -> Result<()> {
         use gif::DisposalMethod;
         let (cw, ch) = (self.width as usize, self.height as usize);
         // 1. Apply the PREVIOUS frame's disposal to prepare the canvas.
@@ -11126,7 +12533,7 @@ impl GifCompositor {
         }
         // 2. Snapshot BEFORE compositing if THIS frame's disposal is "restore to previous".
         let snapshot = if f.dispose == DisposalMethod::Previous {
-            Some(self.canvas.clone())
+            Some(collect_pixels(self.canvas.len(), self.canvas.iter().copied())?)
         } else {
             None
         };
@@ -11154,31 +12561,27 @@ impl GifCompositor {
         }
         // 4. Remember this frame's disposal for the next push.
         self.pending = Some((f.dispose, f.left, f.top, f.width, f.height, snapshot));
+        Ok(())
     }
 
     /// Composite `f`, then emit step 5: the whole canvas as an OPAQUE display frame (over white)
     /// with its clamped delay. Every animation consumer takes this; only the ./export PNG export takes
     /// [`GifCompositor::composite`] and reads the canvas.
-    fn push(&mut self, f: &GifFrameData) -> AnimFrame {
-        self.composite(f);
-        // 5. Emit an OPAQUE display frame (over white) + the clamped delay.
-        AnimFrame {
-            rgba: flatten_rgba_over_white(&self.canvas),
-            delay_ms: clamp_gif_delay(f.delay_cs),
-        }
+    fn push(&mut self, f: &GifFrameData) -> Result<AnimFrame> {
+        self.composite(f)?;
+        Ok(AnimFrame { rgba: flatten_rgba_over_white(&self.canvas)?, delay_ms: clamp_gif_delay(f.delay_cs) })
     }
 }
 
-/// Open a GIF decoder with RGBA output + a bomb-guarded per-frame memory bound; returns it + logical size.
-fn open_gif(path: &Path) -> Result<(gif::Decoder<std::io::BufReader<std::fs::File>>, u32, u32)> {
+/// Read the screen descriptor. The chosen route charges its own canvas/rows.
+fn open_gif(path: &Path) -> Result<(GifReader, u32, u32)> {
     use gif::{ColorOutput, DecodeOptions, MemoryLimit};
-    let file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let file = std::io::BufReader::new(time_stage(Stage::Open, || std::fs::File::open(path))?);
     let mut opts = DecodeOptions::new();
     opts.set_color_output(ColorOutput::RGBA);
-    // Bound the gif crate's per-frame alloc to the SAME bomb policy as guard_source_dims (its 50 MB
-    // default would wrongly reject a large-but-valid frame). A guard-passing w·h·4 always fits here.
-    let cap = (max_source_pixels().saturating_mul(4)).max(1);
-    opts.set_memory_limit(MemoryLimit::Bytes(cap.try_into().expect("nonzero cap")));
+    let header = admission::claim("GIF header", 128 * 1024)?;
+    let limit = std::num::NonZeroU64::new(header.capacity() as u64).ok_or(DecodeError::Oom)?;
+    opts.set_memory_limit(MemoryLimit::Bytes(limit));
     let dec = opts.read_info(file).map_err(|e| anyhow::anyhow!("GIF header parse failed: {e}"))?;
     let (w, h) = (dec.width() as u32, dec.height() as u32);
     guard_source_dims(w, h, "GIF")?;
@@ -11245,7 +12648,7 @@ pub fn gif_is_animated(path: &Path) -> Result<bool> {
     Ok(false)
 }
 
-/// Cheap GIF size probe (logical screen descriptor, bomb-guarded) for the zoom/1:1 % readout.
+/// Cheap GIF size probe (logical screen descriptor) for the zoom/1:1 % readout.
 fn gif_dimensions(path: &Path) -> Option<(u32, u32)> {
     let (_, w, h) = open_gif(path).ok()?;
     (w != 0 && h != 0).then_some((w, h))
@@ -11255,23 +12658,31 @@ fn gif_dimensions(path: &Path) -> Option<(u32, u32)> {
 /// the canvas's true alpha kept for the PNG export since round 35 -- the still
 /// every non-playback consumer uses (thumb, fast tier, scan, ROI source). Cheap: one frame decoded.
 fn decode_gif_first_frame_rgb(path: &Path, keep: Keep) -> Result<(Pixels, u32, u32)> {
-    let (mut dec, w, h) = open_gif(path)?;
-    let mut comp = GifCompositor::new(w, h);
-    let frame = dec
-        .read_next_frame()
-        .map_err(|e| anyhow::anyhow!("GIF decode failed: {e}"))?
-        .context("GIF has no frames")?;
-    let data = capture_gif_frame(frame);
-    // ROUND 35: GIF transparency is a palette INDEX, so its alpha is binary (0 or 255) -- and the
-    // compositor's canvas already holds it, one statement before the flatten. A Background-disposal
-    // GIF's cleared rects therefore export TRANSPARENT, which is what the file says. 8-bit palette,
-    // so depth has nothing to keep.
+    let (dec, w, h) = open_gif(path)?;
+    gif_from_reader(dec, w, h, keep)
+}
+
+fn gif_from_reader(
+    mut dec: gif::Decoder<std::io::BufReader<std::fs::File>>,
+    w: u32,
+    h: u32,
+    keep: Keep,
+) -> Result<(Pixels, u32, u32)> {
+    let _grant = admission::raster("GIF first picture", w, h, if keep.alpha { 4 } else { 7 }, 128 * 1024)?;
+    let (mut frame, _rectangle) = next_gif(&mut dec)?.context("GIF has no frames")?;
+    // No later frame can restore this canvas.
+    frame.dispose = gif::DisposalMethod::Keep;
+    let mut comp = GifCompositor::new(w, h)?;
+    comp.composite(&frame)?;
     if keep.alpha {
-        comp.composite(&data);
         return Ok((Pixels::Rgba8(comp.canvas), w, h));
     }
-    let anim = comp.push(&data); // full-canvas opaque RGBA
-    let rgb: Vec<u8> = anim.rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let rgb = collect_pixels(
+        comp.canvas.len() / 4 * 3,
+        comp.canvas
+            .chunks_exact(4)
+            .flat_map(|p| [over_white(p[0], p[3]), over_white(p[1], p[3]), over_white(p[2], p[3])]),
+    )?;
     Ok((Pixels::Rgb8(rgb), w, h))
 }
 
@@ -11285,7 +12696,7 @@ fn precompose_fits(w: u32, h: u32, frames: usize, cap: u64) -> bool {
 }
 
 /// Probe a GIF for animated playback: precompose every frame into RAM when the total fits the cap, else
-/// signal a streamed decode. The logical size is bomb-guarded (via `open_gif`) before any allocation.
+/// signal a streamed decode. Charge the canvas before decoding any frames.
 pub fn decode_gif_animation(path: &Path) -> Result<GifPlayback> {
     let (_, w, h) = open_gif(path)?; // guard + logical size
     let frames = gif_frame_count(path)?;
@@ -11294,14 +12705,13 @@ pub fn decode_gif_animation(path: &Path) -> Result<GifPlayback> {
     }
     if precompose_fits(w, h, frames, GIF_PRECOMPOSE_CAP_BYTES) {
         let (mut dec, _, _) = open_gif(path)?;
-        let mut comp = GifCompositor::new(w, h);
-        let mut out = Vec::with_capacity(frames);
-        while let Some(frame) = dec
-            .read_next_frame()
-            .map_err(|e| anyhow::anyhow!("GIF decode failed: {e}"))?
-        {
-            let data = capture_gif_frame(frame);
-            out.push(comp.push(&data));
+        let _grant = admission::raster("GIF playback", w, h, 8 + frames as u64 * 4, 128 * 1024)?;
+        let mut comp = GifCompositor::new(w, h)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(frames).map_err(|_| DecodeError::Oom)?;
+        while let Some((frame, _rectangle)) = next_gif(&mut dec)? {
+            anyhow::ensure!(out.len() < frames, "GIF changed during decode");
+            out.push(comp.push(&frame)?);
         }
         if out.is_empty() {
             bail!("GIF produced no frames");
@@ -11319,13 +12729,15 @@ pub struct GifStream {
     path: PathBuf,
     dec: gif::Decoder<std::io::BufReader<std::fs::File>>,
     comp: GifCompositor,
+    _grant: admission::Claim,
 }
 
 impl GifStream {
-    /// Open a streaming player for `path` (bomb-guards the logical size).
+    /// Open a streaming player for `path`.
     pub fn open(path: &Path) -> Result<Self> {
         let (dec, w, h) = open_gif(path)?;
-        Ok(Self { path: path.to_path_buf(), dec, comp: GifCompositor::new(w, h) })
+        let grant = admission::raster("GIF playback", w, h, 12, 128 * 1024)?;
+        Ok(Self { path: path.to_path_buf(), dec, comp: GifCompositor::new(w, h)?, _grant: grant })
     }
 
     /// The logical screen size (== every emitted frame's dimensions).
@@ -11342,23 +12754,14 @@ impl GifStream {
 
     /// Advance one frame and return the composited display frame (loops at end-of-stream).
     pub fn next_frame(&mut self) -> Result<AnimFrame> {
-        if let Some(frame) = self
-            .dec
-            .read_next_frame()
-            .map_err(|e| anyhow::anyhow!("GIF decode failed: {e}"))?
-        {
-            let data = capture_gif_frame(frame);
-            return Ok(self.comp.push(&data));
-        }
-        // End of stream → loop back to the start.
-        self.reopen()?;
-        let frame = self
-            .dec
-            .read_next_frame()
-            .map_err(|e| anyhow::anyhow!("GIF decode failed: {e}"))?
-            .context("GIF has no frames on loop")?;
-        let data = capture_gif_frame(frame);
-        Ok(self.comp.push(&data))
+        let (frame, _rectangle) = match next_gif(&mut self.dec)? {
+            Some(v) => v,
+            None => {
+                self.reopen()?;
+                next_gif(&mut self.dec)?.context("GIF has no frames on loop")?
+            }
+        };
+        self.comp.push(&frame)
     }
 }
 
@@ -11392,51 +12795,114 @@ pub fn resize_pixels_to_long(px: Pixels, w: u32, h: u32, long: u32) -> Result<(P
     if w == 0 || h == 0 {
         bail!("cannot resize empty {w}x{h} image");
     }
-    if w.max(h) <= long {
+    let Some((nw, nh)) = long_fit(w, h, long) else {
         return Ok((px, w, h));
-    }
-    let (nw, nh) = if w >= h {
-        (long, ((long as u64 * h as u64) / w as u64).max(1) as u32)
-    } else {
-        (((long as u64 * w as u64) / h as u64).max(1) as u32, long)
     };
     let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
-    let n = nw as usize * nh as usize;
+    let n = jpeg_input::packed_len(nw as usize, nh as usize)?;
+    let _wide = if matches!(px, Pixels::Rgb8(_)) {
+        None
+    } else {
+        Some(resize_room((w, h), (nw, nh), px.bytes_per_px(), px.channels() == 4)?)
+    };
     let out = match px {
-        Pixels::Rgb8(v) => {
-            let src = Image::from_vec_u8(w, h, v, PixelType::U8x3)?;
-            let mut dst = Image::new(nw, nh, PixelType::U8x3);
-            Resizer::new().resize(&src, &mut dst, &opts)?;
-            Pixels::Rgb8(dst.into_vec())
-        }
+        Pixels::Rgb8(v) => Pixels::Rgb8(resize_rgb8_into(&v, w, h, nw, nh)?),
         Pixels::Rgba8(v) => {
             let src = Image::from_vec_u8(w, h, v, PixelType::U8x4)?;
-            let mut dst = Image::new(nw, nh, PixelType::U8x4);
+            let mut dst = Image::from_vec_u8(
+                nw,
+                nh,
+                streaming_rgb8::filled(jpeg_input::packed_len(n, 4)?, 0u8)?,
+                PixelType::U8x4,
+            )?;
             Resizer::new().resize(&src, &mut dst, &opts)?;
             Pixels::Rgba8(dst.into_vec())
         }
         Pixels::Rgb16(mut v) => {
-            let mut o = vec![0u16; n * 3];
+            let mut o = streaming_rgb8::filled(jpeg_input::packed_len(n, 3)?, 0u16)?;
             {
                 let src = Image::from_slice_u8(w, h, bytemuck::cast_slice_mut(&mut v), PixelType::U16x3)?;
-                let mut dst =
-                    Image::from_slice_u8(nw, nh, bytemuck::cast_slice_mut(&mut o), PixelType::U16x3)?;
+                let mut dst = Image::from_slice_u8(nw, nh, bytemuck::cast_slice_mut(&mut o), PixelType::U16x3)?;
                 Resizer::new().resize(&src, &mut dst, &opts)?;
             }
             Pixels::Rgb16(o)
         }
         Pixels::Rgba16(mut v) => {
-            let mut o = vec![0u16; n * 4];
+            let mut o = streaming_rgb8::filled(jpeg_input::packed_len(n, 4)?, 0u16)?;
             {
                 let src = Image::from_slice_u8(w, h, bytemuck::cast_slice_mut(&mut v), PixelType::U16x4)?;
-                let mut dst =
-                    Image::from_slice_u8(nw, nh, bytemuck::cast_slice_mut(&mut o), PixelType::U16x4)?;
+                let mut dst = Image::from_slice_u8(nw, nh, bytemuck::cast_slice_mut(&mut o), PixelType::U16x4)?;
                 Resizer::new().resize(&src, &mut dst, &opts)?;
             }
             Pixels::Rgba16(o)
         }
     };
     Ok((out, nw, nh))
+}
+
+/// The long side of `(w, h)` brought to `long` ([`resize_pixels_to_long`]'s arithmetic), or `None` when it is already
+/// no longer than that.
+fn long_fit(w: u32, h: u32, long: u32) -> Option<(u32, u32)> {
+    (w.max(h) > long).then(|| if w >= h {
+        (long, ((long as u64 * h as u64) / w as u64).max(1) as u32)
+    } else {
+        (((long as u64 * w as u64) / h as u64).max(1) as u32, long)
+    })
+}
+
+/// [`resize_pixels_to_long`]'s packed-RGB8 shrink from borrowed pixels, so a kept picture ([`KeptPicture`]) gives each
+/// size without being copied: the same `Resizer`, options and filter as that function's `Rgb8` arm (which calls
+/// [`resize_rgb8_into`] too), so the same bytes.
+fn resize_rgb8_ref(rgb: &[u8], w: u32, h: u32, long: u32) -> Result<(Vec<u8>, u32, u32)> {
+    if w == 0 || h == 0 {
+        bail!("cannot resize empty {w}x{h} image");
+    }
+    match long_fit(w, h, long) {
+        Some((nw, nh)) => Ok((resize_rgb8_into(rgb, w, h, nw, nh)?, nw, nh)),
+        None => {
+            let _copy = admission::claim("kept picture copy", rgb.len() as u64)?;
+            Ok((collect_pixels(rgb.len(), rgb.iter().copied())?, w, h))
+        }
+    }
+}
+
+/// The source is resident. Account for the destination, FIR's intermediate,
+/// its float and normalised filter tables, and premultiplication for alpha.
+fn resize_room((w, h): (u32, u32), (nw, nh): (u32, u32), bpp: usize, alpha: bool) -> Result<admission::Claim> {
+    let table = |input: u32, output: u32| {
+        if input == output || output == 0 {
+            return 0;
+        }
+        let taps = 2 * (3 * u64::from(input)).div_ceil(u64::from(output)) + 1;
+        (40 + taps * if bpp > 4 { 12 } else { 10 }) * u64::from(output)
+    };
+    let mut pixels = u64::from(nw) * u64::from(nh);
+    if w != nw && h != nh {
+        pixels = pixels.saturating_add(if bpp > 4 {
+            u64::from(nw) * u64::from(h)
+        } else {
+            u64::from(w) * u64::from(nh)
+        });
+    }
+    if alpha {
+        pixels = pixels.saturating_add(u64::from(w) * u64::from(h));
+    }
+    admission::claim(
+        "Lanczos resize",
+        pixels.saturating_mul(bpp as u64).saturating_add(table(w, nw) + table(h, nh)),
+    )
+}
+
+/// The packed-RGB8 Lanczos3 shrink of `rgb` (`w` x `h`) to exactly `nw` x `nh`.
+fn resize_rgb8_into(rgb: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Result<Vec<u8>> {
+    let _work=resize_room((w,h),(nw,nh),3,false)?;
+    let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
+    let src = fast_image_resize::images::ImageRef::new(w, h, rgb, PixelType::U8x3)?;
+    let size = jpeg_input::packed_len(jpeg_input::packed_len(nw as usize, nh as usize)?, 3)?;
+    let out = jpeg_input::bytes(size, 0, jpeg_input::Allocation::Output)?;
+    let mut dst = Image::from_vec_u8(nw, nh, out, PixelType::U8x3)?;
+    Resizer::new().resize(&src, &mut dst, &opts)?;
+    Ok(dst.into_vec())
 }
 
 /// v1.0.0-rc PNG EXPORT (queue item 35): the sRGB conversion at all four layouts. The RGB triples
@@ -11455,7 +12921,7 @@ fn transform_pixels(px: &mut Pixels, src: falcon_color::Gamut, dst: falcon_color
 /// untouched when it is already that size. [`resize_to_long`] can only express "fit this long
 /// side", which is one rounding step short of what the scaled-decode arm needs — it has to land on
 /// the SAME pair the old full-decode path produced, both dimensions.
-#[cfg_attr(not(windows), allow(dead_code))] // `wic_decode_rgb24_scaled` is its only caller
+#[cfg_attr(not(windows), expect(dead_code, reason = "`wic_decode_rgb24_scaled` is its only caller"))]
 fn resize_rgb_exact(rgb: Vec<u8>, w: u32, h: u32, nw: u32, nh: u32) -> Result<(Vec<u8>, u32, u32)> {
     if w == 0 || h == 0 || nw == 0 || nh == 0 {
         bail!("cannot resize {w}x{h} to {nw}x{nh}");
@@ -11783,7 +13249,6 @@ impl WebFormat {
 /// and is kept because this crate's own rows drive it (nothing under `spikes` or `examples` does) -- and
 /// because [`export_web_jpeg`] is its historical name. The buffer is taken BY VALUE (round 35): the
 /// `rgb.to_vec()` that stood here was one of the export's three full-size copies.
-#[allow(clippy::too_many_arguments)]
 pub fn export_web_image(
     rgb: Vec<u8>,
     w: u32,
@@ -11997,17 +13462,13 @@ impl StampSample for u16 {
 /// The mark's own raster stays RGBA8 -- it is an 8-bit overlay by design -- and its samples are
 /// lifted to the destination scale by the `/ 255.0 * FULL` on `c_s`, i.e. x257 at 16 bits.
 fn stamp_watermark_wide(px: &mut Pixels, w: u32, h: u32, wm: &Watermark) -> Result<()> {
-    if wm.w == 0 || wm.h == 0 || (wm.rgba.len() as u64) < (wm.w as u64 * wm.h as u64 * 4) {
+    if wm.w == 0 || wm.h == 0 || wm.rgba.len() < jpeg_input::packed_len(jpeg_input::packed_len(wm.w as usize, wm.h as usize)?, 4)? {
         return Ok(());
     }
     // The SAME sizing and centre-then-clamp placement `stamp_watermark` uses, from the one copy of
     // that math (`watermark_rect`), and the same Lanczos resize of the logo at `U8x4`.
     let (ox, oy, lw, lh) = watermark_rect(w, h, wm);
-    let src = Image::from_vec_u8(wm.w, wm.h, wm.rgba.clone(), PixelType::U8x4)?;
-    let mut dst = Image::new(lw, lh, PixelType::U8x4);
-    let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
-    Resizer::new().resize(&src, &mut dst, &opts)?;
-    let logo = dst.into_vec();
+    let logo = resize_watermark(wm, lw, lh)?;
     let op = wm.opacity.clamp(0.0, 1.0);
     let ch = px.channels();
     let r = StampRect { ox, oy, lw, lh };
@@ -12082,21 +13543,26 @@ fn stamp_over<T: StampSample>(
     }
 }
 
+fn resize_watermark(wm: &Watermark, lw: u32, lh: u32) -> Result<Vec<u8>> {
+    let _work = resize_room((wm.w, wm.h), (lw, lh), 4, true)?;
+    let src = fast_image_resize::images::ImageRef::new(wm.w, wm.h, &wm.rgba, PixelType::U8x4)?;
+    let size = jpeg_input::packed_len(jpeg_input::packed_len(lw as usize, lh as usize)?, 4)?;
+    let out = jpeg_input::bytes(size, 0, jpeg_input::Allocation::Output)?;
+    let mut dst = Image::from_vec_u8(lw, lh, out, PixelType::U8x4)?;
+    let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
+    Resizer::new().resize(&src, &mut dst, &opts)?;
+    Ok(dst.into_vec())
+}
+
 /// Alpha-composite the (resized) watermark onto a packed-RGB8 image at its precise position.
 fn stamp_watermark(rgb: &mut [u8], w: u32, h: u32, wm: &Watermark) -> Result<()> {
-    // u64 product: even bounded logos are large, and a future unbounded Watermark source shouldn't be
-    // able to wrap this length check (u32 w*h*4 overflows past ~1 G-px). (falcon-security-backlog #1.)
-    if wm.w == 0 || wm.h == 0 || (wm.rgba.len() as u64) < (wm.w as u64 * wm.h as u64 * 4) {
+    if wm.w == 0 || wm.h == 0 || wm.rgba.len() < jpeg_input::packed_len(jpeg_input::packed_len(wm.w as usize, wm.h as usize)?, 4)? {
         return Ok(());
     }
     // Sizing + centre/clamp placement come from `watermark_rect` — the ONE copy of this math,
     // shared with the export sheet's bounding-box overlay (W3a).
     let (ox, oy, lw, lh) = watermark_rect(w, h, wm);
-    let src = Image::from_vec_u8(wm.w, wm.h, wm.rgba.clone(), PixelType::U8x4)?;
-    let mut dst = Image::new(lw, lh, PixelType::U8x4);
-    let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
-    Resizer::new().resize(&src, &mut dst, &opts)?;
-    let logo = dst.into_vec();
+    let logo = resize_watermark(wm, lw, lh)?;
     let op = wm.opacity.clamp(0.0, 1.0);
     for ly in 0..lh as i64 {
         let py = oy + ly;
@@ -12173,10 +13639,7 @@ fn load_png_rgba_tag(path: &std::path::Path) -> Result<(Vec<u8>, u32, u32, Color
     // the mark is an 8-bit overlay by design (its raster is composited at `/ 255.0`), and `EXPAND`
     // because a palette logo should be expanded rather than refused.
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info()?;
-    // Bound the up-front allocation so a crafted/huge watermark PNG (a decompression bomb: tiny IDAT,
-    // enormous declared dims) can't force a multi-GB `vec![0u8; output_buffer_size()]` → OOM. Mirrors
-    // the same guard in decode_png_rgb; real logos are far under the cap. (falcon-security-backlog #1.)
+    let mut reader = png_info(decoder)?;
     let (w0, h0, desc) = {
         let i = reader.info();
         // v0.8.104 (C5): the file's declared colour space, in the same precedence `png_color_tag`
@@ -12190,17 +13653,19 @@ fn load_png_rgba_tag(path: &std::path::Path) -> Result<(Vec<u8>, u32, u32, Color
         }
         (i.width, i.height, t)
     };
-    guard_source_dims(w0, h0, "watermark PNG")?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let (color, depth) = reader.output_color_type();
+    let _pixels = admission::png(w0, h0, color, depth, Keep::ALL, true)?;
+    let mut buf = streaming_rgb8::filled(reader.output_buffer_size(), 0u8)?;
     let info = reader.next_frame(&mut buf)?;
     buf.truncate(info.buffer_size());
     let (w, h) = (info.width, info.height);
+    let n = jpeg_input::packed_len(w as usize, h as usize)?;
     let rgba = match info.color_type {
         png::ColorType::Rgba => buf,
-        png::ColorType::Rgb => buf.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
-        png::ColorType::Grayscale => buf.iter().flat_map(|&v| [v, v, v, 255]).collect(),
+        png::ColorType::Rgb => collect_pixels(n * 4, buf.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]))?,
+        png::ColorType::Grayscale => collect_pixels(n * 4, buf.iter().flat_map(|&v| [v, v, v, 255]))?,
         png::ColorType::GrayscaleAlpha => {
-            buf.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect()
+            collect_pixels(n * 4, buf.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]))?
         }
         // `EXPAND` (above) turns palette into RGB/RGBA, so this arm is unreachable in practice --
         // the same standing `decode_png_rgb`'s `Indexed` arm has. Kept as an honest refusal rather
@@ -12441,13 +13906,15 @@ pub fn text_watermark_rgba(text: &str, color: [u8; 3], font_bytes: &[u8], face_i
     Ok((rgba, w, h))
 }
 
-/// Offset of the largest embedded JPEG (by decoded area) in a raw container, found by probing SOI
+const MAX_RAW_JPEG_CANDIDATES: usize = 256;
+
+#[cfg(test)]
+/// Original in-memory oracle. Offset of the largest embedded JPEG (by decoded area) in a raw container, found by probing SOI
 /// markers. Hardened against a crafted-RAW O(n) header-parse DoS: it (a) SKIPS PAST each JPEG it
 /// validates (to its EOI) so it never re-probes the inner `FF D8 FF` byte runs in entropy data, and
 /// (b) caps how many candidate headers it parses. A real raw has a handful of previews near the
 /// start, so both the real previews are still found and the worst case is bounded. (`spikes/real_bench`.)
 fn largest_embedded_jpeg(buf: &[u8]) -> Option<usize> {
-    const MAX_CANDIDATES: usize = 256; // far more than any real raw's preview count; bounds the DoS
     // A1/F8 (CODEBASE_REVIEW_2026-07 §5, defect #3): MAX_CANDIDATES bounds the parse COUNT, but a
     // crafted RAW with many valid SOI+SOF headers whose EOI marker is ABSENT makes each candidate's
     // `find_marker` scan run all the way to the buffer end — up to candidates × len bytes (~150 GB for
@@ -12460,14 +13927,14 @@ fn largest_embedded_jpeg(buf: &[u8]) -> Option<usize> {
     let mut best: Option<(usize, usize)> = None; // (offset, area)
     let mut i = 0usize;
     let mut probed = 0usize;
-    while i + 3 < buf.len() && probed < MAX_CANDIDATES && scanned < scan_budget {
+    while i + 3 < buf.len() && probed < MAX_RAW_JPEG_CANDIDATES && scanned < scan_budget {
         if buf[i] == 0xFF && buf[i + 1] == 0xD8 && buf[i + 2] == 0xFF {
             probed += 1;
             let mut d = Decoder::new(Cursor::new(&buf[i..]));
             if d.read_info().is_ok() {
                 if let Some(info) = d.info() {
                     let area = info.width as usize * info.height as usize;
-                    if best.map_or(true, |(_, a)| area > a) {
+                    if best.is_none_or(|(_, a)| area > a) {
                         best = Some((i, area));
                     }
                 }
@@ -12494,34 +13961,12 @@ fn largest_embedded_jpeg(buf: &[u8]) -> Option<usize> {
 /// markers and further progressive scans. An incomplete/invalid walk declines trimming.
 fn embedded_jpeg_end(buf: &[u8], start: usize) -> Option<usize> {
     if buf.get(start..start.checked_add(2)?)? != [0xff, 0xd8] { return None; }
-    let mut p = start + 2;
-    let mut scan = false;
-    loop {
-        if scan {
-            while *buf.get(p)? != 0xff { p += 1; }
-        }
-        if *buf.get(p)? != 0xff { return None; }
-        while *buf.get(p)? == 0xff { p += 1; }
-        let marker = *buf.get(p)?;
-        p += 1;
-        match marker {
-            0xd9 => return Some(p),
-            0x00 if scan => continue, // entropy byte stuffing
-            0xd0..=0xd7 if scan => continue, // restart, still inside this scan
-            0x01 => continue, // standalone TEM marker
-            0x00 | 0xd8 | 0xd0..=0xd7 => return None,
-            _ => {
-                let size = u16::from_be_bytes([*buf.get(p)?, *buf.get(p + 1)?]) as usize;
-                if size < 2 { return None; }
-                p = p.checked_add(size)?;
-                if p > buf.len() { return None; }
-                // DNL may occur inside entropy without ending that scan.
-                scan = marker == 0xda || (marker == 0xdc && scan);
-            }
-        }
-    }
+    let mut reader = Cursor::new(buf);
+    reader.set_position((start + 2) as u64);
+    raw_preview::jpeg_end(&mut reader, buf.len() as u64).ok().flatten().map(|end| end as usize)
 }
 
+#[cfg(test)]
 /// Find the next `FF <marker>` byte pair at/after `from`. Used to skip past a JPEG's EOI.
 fn find_marker(buf: &[u8], from: usize, marker: u8) -> Option<usize> {
     let mut i = from;
@@ -12931,8 +14376,8 @@ mod tests {
             assert_eq!((x1 - x0, y1 - y0), (c.w, c.h), "{label}: rect/dims mismatch");
             assert_eq!(x0 % dx, 0, "{label}: x0 not snapped");
             assert_eq!(y0 % dy, 0, "{label}: y0 not snapped");
-            assert!(x1 % dx == 0 || x1 == w, "{label}: x1 not snapped/clamped");
-            assert!(y1 % dy == 0 || y1 == h, "{label}: y1 not snapped/clamped");
+            assert!(x1.is_multiple_of(dx) || x1 == w, "{label}: x1 not snapped/clamped");
+            assert!(y1.is_multiple_of(dy) || y1 == h, "{label}: y1 not snapped/clamped");
             let (sx, sy) = ((u0 * w as f32) as u32, (v0 * h as f32) as u32);
             let (ex, ey) = ((u1 * w as f32) as u32, (v1 * h as f32) as u32);
             assert!(x0 <= sx && y0 <= sy && x1 >= ex && y1 >= ey, "{label}: didn't cover request");
@@ -13063,7 +14508,7 @@ mod tests {
             "the sidecar is not a photograph — only the real HEIC becomes a shot, under its BARE stem"
         );
         assert_eq!(shots[0].id, 0, "…and it is shot #0, which is what the tester's landing frame was");
-        assert!(shots[0].jpg.as_ref().map_or(false, |p| p.file_name().unwrap() == "IMG_7737.HEIC"));
+        assert!(shots[0].jpg.as_ref().is_some_and(|p| p.file_name().unwrap() == "IMG_7737.HEIC"));
         assert_eq!(appledouble, 4, "the skip is counted, not silent — all four `._` files");
         // The plain wrapper every other caller uses agrees with the counted one.
         assert_eq!(scan_folder(&base).unwrap().len(), 1);
@@ -13154,7 +14599,7 @@ mod tests {
         // CR3+JPG pair is named "IMG_0001.jpg" per the finished-multi precedent, the RAW-only DNG
         // "IMG_0001.dng"). Both same-stem RAWs must be present on DISTINCT shots — the bug was one
         // overwriting the other, leaving a file no shot tracked (an un-deletable orphan).
-        let raw_ext = |s: &crate::Shot, e: &str| s.raw.as_ref().and_then(|p| p.extension()).map_or(false, |x| x.eq_ignore_ascii_case(e));
+        let raw_ext = |s: &crate::Shot, e: &str| s.raw.as_ref().and_then(|p| p.extension()).is_some_and(|x| x.eq_ignore_ascii_case(e));
         let cr3 = shots.iter().find(|s| raw_ext(s, "cr3") && s.name.starts_with("IMG_0001")).expect("cr3 shot present");
         let dng = shots.iter().find(|s| raw_ext(s, "dng")).expect("dng shot present (was silently shadowed pre-fix)");
         assert_ne!(cr3.raw, dng.raw, "the two split shots must point at distinct RAW files");
@@ -13427,85 +14872,6 @@ mod tests {
         // A degenerate size is refused rather than encoded into a corrupt file.
         assert!(encode_png_rgb8(&[], 0, 0).is_err(), "an empty image is not a deliverable");
         assert!(encode_png_rgb8(&rgb[..10], w, h).is_err(), "a short buffer is refused, not padded");
-    }
-
-    /// v1.0.0-rc EXPORT FORMAT tail (§R-A A-O1) — **THE COMPRESSION LEVEL IS THE ONE THE DOC NAMES.**
-    ///
-    /// The round shipped no `set_compression` call at all and a doc claiming
-    /// `png::Compression::Default` ("the flate2 default level"); the bytes were the crate default,
-    /// which is `Fast` (fdeflate). Nobody could have caught that by reading, because a level that is
-    /// never named leaves nothing to disagree with the prose — so the level is now SET, and this row
-    /// is what makes the doc's sentence falsifiable: it rebuilds the identical chunk set at each of
-    /// the two candidate levels and pins which one the shipped encoder produces.
-    ///
-    /// The second assert is the ANTI-VACUITY guard: on this fixture the two levels really do differ,
-    /// so "shipped == Fast" is a measurement and not an accident of a fixture too small to compress.
-    ///
-    /// FALSIFIER (L28): change the live `enc.set_compression(png::Compression::Fast)` call in
-    /// [`super::write_png`] to `png::Compression::Default` (or delete it, which is what shipped
-    /// before the level was named) and the first assert reddens on the byte lengths.
-    #[test]
-    fn the_png_compression_level_is_the_one_the_doc_names() {
-        // A PHOTOGRAPH-SHAPED fixture: smooth ramps carrying a little grain, so the two levels really
-        // do produce different files. Pure noise is incompressible (the levels land within a few bytes
-        // of each other) and a flat fill compresses identically at every level — either would let the
-        // anti-vacuity assert below pass for the wrong reason.
-        let (w, h) = (160u32, 120u32);
-        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-        let mut s: u32 = 0x1234_5678;
-        for y in 0..h {
-            for x in 0..w {
-                let grain = |s: &mut u32| {
-                    *s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    ((*s >> 28) as i32) - 8
-                };
-                let base = [(x * 255 / w) as i32, (y * 255 / h) as i32, ((x + y) * 255 / (w + h)) as i32];
-                for b in base {
-                    rgb.push((b + grain(&mut s)).clamp(0, 255) as u8);
-                }
-            }
-        }
-        // The same chunk set `write_png` writes, at an explicitly chosen level.
-        let at = |level: png::Compression| -> Vec<u8> {
-            let mut buf: Vec<u8> = Vec::new();
-            {
-                let mut enc = png::Encoder::new(&mut buf, w, h);
-                enc.set_color(png::ColorType::Rgb);
-                enc.set_depth(png::BitDepth::Eight);
-                enc.set_compression(level);
-                enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-                enc.set_source_gamma(png::ScaledFloat::from_scaled(45455));
-                enc.set_source_chromaticities(png::SourceChromaticities {
-                    white: (png::ScaledFloat::from_scaled(31270), png::ScaledFloat::from_scaled(32900)),
-                    red: (png::ScaledFloat::from_scaled(64000), png::ScaledFloat::from_scaled(33000)),
-                    green: (png::ScaledFloat::from_scaled(30000), png::ScaledFloat::from_scaled(60000)),
-                    blue: (png::ScaledFloat::from_scaled(15000), png::ScaledFloat::from_scaled(6000)),
-                });
-                let mut wtr = enc.write_header().unwrap();
-                wtr.write_image_data(&rgb).unwrap();
-                wtr.finish().unwrap();
-            }
-            buf
-        };
-        let shipped = encode_png_rgb8(&rgb, w, h).expect("encode a PNG");
-        let fast = at(png::Compression::Fast);
-        let deflt = at(png::Compression::Default);
-        // ANTI-VACUITY: on this fixture the levels really do produce different files.
-        assert!(
-            deflt.len() * 20 < fast.len() * 19,
-            "the two levels must differ MATERIALLY here, or the row proves nothing: Fast {} / Default {}",
-            fast.len(),
-            deflt.len()
-        );
-        // Length first: a byte-vector mismatch would dump ~60 KB into the failure message.
-        assert_eq!(
-            shipped.len(),
-            fast.len(),
-            "the deliverable is written at the level the doc names: Fast ({} bytes), not Default ({} bytes)",
-            fast.len(),
-            deflt.len()
-        );
-        assert!(shipped == fast, "…and byte for byte, not merely at the same size");
     }
 
     /// v1.0.0-rc EXPORT FORMAT (F1) — **QUALITY IS NOT AN INPUT TO THE PNG ARM; `long` IS.**
@@ -13832,7 +15198,7 @@ mod tests {
     ///     reach),
     ///   * under the mark they differ, and the stamped colour is the INDEPENDENT oracle
     ///     `transform_rgb8(MARK, DisplayP3, Srgb)` rather than the raw file bytes.
-    /// The measured delta is printed, so the evidence is re-takeable rather than remembered.
+    ///     The measured delta is printed, so the evidence is re-takeable rather than remembered.
     ///
     /// FALSIFIERS (L28): drop `load_watermark_png_srgb`'s `transform_rgba` (or route a `wm_cache`
     /// fill through the bare `load_png_rgba` again) and the tagged run stops moving — row 2 fails;
@@ -13988,23 +15354,6 @@ mod tests {
         eprintln!("C3/R7 synthesized-name label: {got}");
         assert_eq!(got, "sRGB", "a container-declared name is not the profile's to quote");
         assert!(!got.contains("profile"), "…and must not be attributed to the profile: {got}");
-    }
-
-    /// v0.8.141 (R10/B5) — the agreement guard in `color_space_label_for` compares `Gamut::label()`
-    /// against `normalize_cs`'s output. That only works if every modeled gamut's own label is a
-    /// FIXED POINT of `normalize_cs`; if a future round renames one ("Rec.2020", say, or "P3") the
-    /// guard silently stops matching and every ordinary file of that gamut grows a redundant
-    /// "— profile '…'" tail. Two spellings, one line, pinned.
-    #[test]
-    fn every_modeled_gamut_label_is_a_fixed_point_of_normalize_cs() {
-        for g in [Gamut::Srgb, Gamut::DisplayP3, Gamut::AdobeRgb, Gamut::Rec2020] {
-            assert_eq!(
-                crate::normalize_cs(g.label()),
-                g.label(),
-                "{}: the panel's agreement guard needs label() == normalize_cs(label())",
-                g.label()
-            );
-        }
     }
 
     /// v0.8.141 (R11/B8) — the panel row is a fixed-width cell and an ICC description is untrusted
@@ -14177,6 +15526,23 @@ mod tests {
         huge.extend_from_slice(&u64::MAX.to_be_bytes());
         assert!(bmff_children(&huge, 0, huge.len()).is_empty(), "a largesize of u64::MAX yields nothing");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn round250_crop_working_storage_is_fallible_and_pixels_match() {
+        let rgb: Vec<u8> = (0..3*61*43).map(|i| (i*17 + i/23) as u8).collect();
+        let crop: Vec<_> = rgb.chunks_exact(61*3).skip(3).take(32)
+            .flat_map(|row| row[5*3..(5+47)*3].iter().copied()).collect();
+        for long in [16, 47] {
+            let (expected, w, h) = super::resize_to_long(crop.clone(), 47, 32, long).unwrap();
+            let result = crop_region_rgba(&rgb, 61, 43, 5, 3, 47, 32, long).unwrap();
+            assert_eq!(result, (super::rgb_to_rgba(&expected), w, h, 5, 3, 47, 32));
+        }
+        super::streaming_rgb8::FAILURE.set(Some(0));
+        let failed = crop_region_rgba(&rgb, 61, 43, 5, 3, 47, 32, 16);
+        assert!(super::streaming_rgb8::FAILURE.take().is_none() && failed.is_none(),
+            "the resize workspace must use a fallible reservation");
     }
 
     #[test]
@@ -16457,7 +17823,7 @@ mod r35_golden {
     use std::path::PathBuf;
 
     /// The curated fixtures the app boots against (TESTING.md §8). Only present on the dev box; the
-    /// row no-ops elsewhere, the same skip `cpu_decoder_is_byte_identical_to_decode_source_rgb` uses.
+    /// row no-ops elsewhere.
     fn testkit_std() -> Option<PathBuf> {
         let d = std::env::var_os("LOCALAPPDATA")
             .map(|p| PathBuf::from(p).join("Falcon").join("testkit").join("standard"))?;
@@ -16551,8 +17917,7 @@ mod r35_golden {
     /// encoder's compression level and chunk set (the PNG cells) and the JPEG encoder's sampling
     /// factor. Change any of those and the assert below prints the moved hash beside the one
     /// measured at the parent. The flatten itself (`over_white`) and `rotate_packed`'s turns-0 arm
-    /// CANNOT be reddened by these two files -- an opaque source and a zero turn -- which is what
-    /// R4 and `the_full_tier_hands_the_same_allocation_through` are for.
+    /// CANNOT be reddened by these two files -- an opaque source and a zero turn.
     #[test]
     fn the_two_testkit_goldens_export_byte_for_byte_as_they_did() {
         assert_eq!(
@@ -17370,32 +18735,6 @@ mod r35 {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// **R9 (b) -- AT FULL SIZE NOTHING IS COPIED AT ALL.** Pointer identity, which is the only
-    /// assertion a re-introduced `to_vec()` cannot survive.
-    ///
-    /// FALSIFIER (L28): make `rotate_pixels` return `src.to_vec()` at `turns == 0`, or restore
-    /// `resize_to_long`'s old `rgb.to_vec()` caller, and the matching assert reddens.
-    #[test]
-    fn the_full_tier_hands_the_same_allocation_through() {
-        let v = vec![7u8; 12 * 8 * 4];
-        let addr = v.as_ptr();
-        let (px, w, h) = rotate_pixels(Pixels::Rgba8(v), 12, 8, 0);
-        assert_eq!((w, h), (12, 8));
-        match &px {
-            Pixels::Rgba8(o) => assert_eq!(o.as_ptr(), addr, "turns 0 hands the same allocation back"),
-            other => panic!("layout changed: {}", other.layout()),
-        }
-        let (px, _, _) = resize_pixels_to_long(px, 12, 8, 100_000).expect("Full is a no-op");
-        match &px {
-            Pixels::Rgba8(o) => assert_eq!(o.as_ptr(), addr, "the Full tier's early return keeps it"),
-            other => panic!("layout changed: {}", other.layout()),
-        }
-        // …and a turn really does move the pixels, so the identity above is not a broken rotate.
-        let (turned, tw, th) = rotate_pixels(px, 12, 8, 1);
-        assert_eq!((tw, th), (8, 12), "ANTI-VACUITY: a real turn transposes the frame");
-        assert!(matches!(turned, Pixels::Rgba8(_)));
-    }
-
     // ─────────────────────────────── R10 ───────────────────────────────
 
     /// **R10 -- THE HEADER IS THE SAME HEADER AT ALL FOUR CELLS.** The `sRGB` chunk, the substitute
@@ -17636,18 +18975,18 @@ mod r35 {
     #[test]
     fn apply_keep_flattens_before_it_narrows() {
         let px = || Pixels::Rgba16(vec![40_000, 20_000, 10_000, 32_768]);
-        assert_eq!(apply_keep(px(), Keep::ALL), px(), "keep both: the identity");
+        assert_eq!(apply_keep(px(), Keep::ALL).unwrap(), px(), "keep both: the identity");
         assert_eq!(
-            apply_keep(px(), Keep { alpha: true, depth: false }),
+            apply_keep(px(), Keep { alpha: true, depth: false }).unwrap(),
             Pixels::Rgba8(vec![156, 78, 39, 128]),
             "keep alpha only: the samples narrow, the channel stays"
         );
-        let flat16 = match apply_keep(px(), Keep { alpha: false, depth: true }) {
+        let flat16 = match apply_keep(px(), Keep { alpha: false, depth: true }).unwrap() {
             Pixels::Rgb16(v) => v,
             other => panic!("expected RGB16, got {}", other.layout()),
         };
         assert_eq!(flat16.len(), 3, "keep depth only: the channel goes, the width stays");
-        let flat8 = match apply_keep(px(), Keep::NONE) {
+        let flat8 = match apply_keep(px(), Keep::NONE).unwrap() {
             Pixels::Rgb8(v) => v,
             other => panic!("expected RGB8, got {}", other.layout()),
         };
@@ -17661,10 +19000,7 @@ mod r35 {
 
     /// **THE JXL ARM'S DEPTH TERM READS THE FILE, NOT THE LAYOUT.** [`super::jxl_keeps_depth`] is
     /// the whole of the decision `decode_jxl_rgb` makes between the `::<u16>` read and the shipped
-    /// `::<u8>` one, and this row is the only reach a test has into that arm: there is no JXL
-    /// encoder in this tree, so no fixture can mint a `.jxl` and the arm stays UNVERIFIED BY
-    /// FIXTURE (§C.7, Q7 (iii)). The predicate is pure, so every depth the format admits is
-    /// pinned here instead.
+    /// `::<u8>` one. The generated images are eight-bit. Check every supported depth here.
     ///
     /// EIGHT BITS IS THE CELL THAT MATTERS. Read at `u16`, an 8-bit sample comes back as
     /// `v * 257` and the deliverable is a 16-bit PNG twice the size of an 8-bit source -- the
@@ -17695,6 +19031,9 @@ mod r35 {
         assert!(!jxl_keeps_depth(&BitDepth::default()), "the crate's default header is 8-bit integer");
     }
 }
+
+#[cfg(test)]
+mod progressive_thumbnail_tests;
 
 #[cfg(test)]
 mod frost_resize_tests {

@@ -49,22 +49,49 @@ fn writable_sidecar(path: &Path) -> Result<(), RotationFailure> {
         Err(e) => Err(at(path, e)),
     }
 }
-fn jpeg_route(path: &Path, expected: u8, target: u8) -> Result<JpegRoute, RotationFailure> {
-    let mut file = File::open(path).map_err(|e| at(path, e))?;
+fn jpeg_value(path: &Path, mut file: File) -> Result<Result<u16, LocateErr>, RotationFailure> {
     let cap = JPEG_LOCATE_CAP.min(file.metadata().map_err(|e| at(path, e))?.len() as usize);
     let mut bytes = vec![0; cap];
     read_full(&mut file, &mut bytes).map_err(|e| at(path, e))?;
     let loc = match locate_jpeg_orientation(&bytes) {
         Ok(loc) => loc,
-        Err(error) => return Ok(JpegRoute::Sidecar(PatchErr::Locate(error))),
+        Err(error) => return Ok(Err(error)),
     };
     file.seek(SeekFrom::Start(loc.value_offset)).map_err(|e| at(path, e))?;
     let mut value = [0; 2];
     read_full(&mut file, &mut value).map_err(|e| at(path, e))?;
-    let found = loc.endian.u16(&value);
-    Ok(if found == target as u16 { JpegRoute::AlreadyTarget }
+    Ok(Ok(loc.endian.u16(&value)))
+}
+
+fn classify(found: Result<u16, LocateErr>, expected: u8, target: u8) -> JpegRoute {
+    let found = match found {
+        Ok(value) => value,
+        Err(error) => return JpegRoute::Sidecar(PatchErr::Locate(error)),
+    };
+    if found == target as u16 { JpegRoute::AlreadyTarget }
         else if found == expected as u16 { JpegRoute::Patch }
-        else { JpegRoute::Sidecar(PatchErr::Cas { expected, target, found }) })
+        else { JpegRoute::Sidecar(PatchErr::Cas { expected, target, found }) }
+}
+
+fn jpeg_route(path: &Path, expected: u8, target: u8) -> Result<JpegRoute, RotationFailure> {
+    let file = File::open(path).map_err(|e| at(path, e))?;
+    Ok(classify(jpeg_value(path, file)?, expected, target))
+}
+
+pub(super) fn preview_jpeg(path: &Path, file: File, sidecar: Option<u8>, delta: u8)
+    -> Result<(u8, JpegRotationTarget), RotationFailure>
+{
+    let value = jpeg_value(path, file)?;
+    let embedded = value.as_ref().ok().copied().filter(|v| (1..=8).contains(v)).map(|v| v as u8);
+    let base = turns_of(sidecar.or(embedded).unwrap_or(1));
+    let expected = turns_to_orientation(base);
+    let target = compose_exif_orientation(expected, delta);
+    let route = match classify(value, expected, target) {
+        JpegRoute::Patch => JpegRotationTarget::File,
+        JpegRoute::AlreadyTarget => JpegRotationTarget::AlreadyTarget,
+        JpegRoute::Sidecar(_) => JpegRotationTarget::Sidecar,
+    };
+    Ok((base, route))
 }
 pub(super) fn check_rotation_write_access(plan: &RotApplyPlan) -> Result<Option<JpegRoute>, RotationFailure> {
     let mut route = None;

@@ -4,12 +4,13 @@
 //! swapped for odd turns and every pixel placed exactly where `falcon_decode::rotate_rgba` (the
 //! CPU convention the ROI mapping + thumbs share) puts it. Self-skips without a GPU adapter.
 //!
-//! Colour stays out of scope here (src == dst ⇒ the gamut arm is off; cm_parity.rs owns the CM
-//! maths) — luma-only pixels make the placement assertion byte-exact despite chroma filtering.
+//! Rotation uses luma-only pixels with the gamut arm off. The colour row uses the same
+//! readback with no rotation to check the shared shader's two P3 curves against the CPU.
 
 #[path = "../../test-support/hw_child.rs"]
 mod hw_child;
 
+use falcon_color::{Gamut, transform_rgb8};
 use falcon_gpu::{YuvConvert, YuvPlanes};
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
@@ -67,6 +68,28 @@ fn read_texture(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture,
     }
     buf.unmap();
     out
+}
+
+// Routing both P3 outputs through the sRGB curve would leave grey 20 at 20 on both.
+#[test]
+fn p3_gamma_22_shader_matches_cpu_in_the_shadows() {
+    if !hw_child::run_here(module_path!(), "p3_gamma_22_shader_matches_cpu_in_the_shadows") { return; }
+    let Some((device, queue)) = device() else {
+        eprintln!("skip: no GPU adapter");
+        return;
+    };
+    let conv = YuvConvert::new(&device).expect("yuv pipeline");
+    let y = [4, 10, 20, 64, 128, 200, 255];
+    let w = y.len() as u32;
+    let neutral = [128; 7];
+    let planes = YuvPlanes { y: &y, cb: &neutral, cr: &neutral, w, h: 1, cw: w, ch: 1 };
+    for dst in [Gamut::DisplayP3, Gamut::P3Gamma22] {
+        let tex = conv.convert(&device, &queue, &planes, Gamut::Srgb, dst, 0).unwrap();
+        let pixels = read_texture(&device, &queue, &tex, w, 1);
+        for (grey, pixel) in y.into_iter().zip(pixels.chunks_exact(4)) {
+            assert_eq!(&pixel[..3], transform_rgb8([grey; 3], Gamut::Srgb, dst), "{dst:?} grey {grey}");
+        }
+    }
 }
 
 #[test]
@@ -204,4 +227,39 @@ fn the_fused_convert_refuses_rather_than_panics() {
         .convert(&device, &queue, &ok, falcon_color::Gamut::Srgb, falcon_color::Gamut::Srgb, 0)
         .expect("a well-formed frame must still convert after two refusals");
     assert_eq!((tex.width(), tex.height()), (w, h));
+}
+
+/// The lost-device fix (18 November 2026, the crash on the owner's laptop): after `device.destroy()` (what wgpu does
+/// to the whole device when the driver answers "out of memory" to one request), the fused YUV pass makes its uniform
+/// and records its pass with no panic, colour-managed and turned. Red at BASE 19eb7d1: `YuvConvert::finish` made its
+/// uniform with `create_buffer_init`, whose mapping of an invalid buffer panics. Fails again if it goes back to a
+/// buffer mapped at creation. Self-skips without a GPU adapter.
+#[test]
+fn a_lost_device_never_panics_the_yuv_pass() {
+    if !hw_child::run_here(module_path!(), "a_lost_device_never_panics_the_yuv_pass") { return; }
+    let Some((device, queue)) = device() else {
+        eprintln!("skip: no GPU adapter");
+        return;
+    };
+    // As the app's handler (`native/src/main.rs`, `on_uncaptured_error`): counted, never a panic.
+    let errors = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = errors.clone();
+    device.on_uncaptured_error(std::sync::Arc::new(move |_e: wgpu::Error| {
+        seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }));
+    let conv = YuvConvert::new(&device).expect("yuv pipeline");
+    let (w, h) = (64u32, 32u32);
+    let y = vec![128u8; (w * h) as usize];
+    let chroma = vec![128u8; (w.div_ceil(2) * h.div_ceil(2)) as usize];
+    let planes = YuvPlanes { y: &y, cb: &chroma, cr: &chroma, w, h, cw: w.div_ceil(2), ch: h.div_ceil(2) };
+    let p3 = falcon_color::Gamut::DisplayP3;
+    let srgb = falcon_color::Gamut::Srgb;
+    conv.convert(&device, &queue, &planes, p3, srgb, 0).expect("a healthy pass first");
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    assert_eq!(errors.load(std::sync::atomic::Ordering::Relaxed), 0, "no error before the loss");
+    device.destroy();
+    let _ = conv.convert(&device, &queue, &planes, p3, srgb, 0);
+    let _ = conv.convert(&device, &queue, &planes, srgb, srgb, 1);
+    let _ = device.poll(wgpu::PollType::Poll);
+    eprintln!("after the loss: no panic; {} uncaptured errors", errors.load(std::sync::atomic::Ordering::Relaxed));
 }

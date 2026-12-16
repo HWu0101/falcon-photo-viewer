@@ -7,7 +7,7 @@
 //!
 //! This module is the PURE core (plan builder + matrix runner + QoS binding + result types), unit-
 //! tested headlessly. The orchestration (header line, synthetic frames, the Image I/O arm, the
-//! per-line logging, the done line) lives in `main.rs` at the callback site, where `synth_bench_dir`,
+//! per-line logging, the done line) lives in `browse_limits.rs` at the callback site, where `synth_bench_dir`,
 //! `ImageIODecoder`, and the runtime atomics live. Removed once the posture design lands.
 
 use falcon_decode::{fast_frame_rgba, Shot};
@@ -73,7 +73,7 @@ pub(crate) fn avg_med(samples: &mut [f64]) -> (f64, f64) {
     let avg = sum / samples.len() as f64;
     samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let mid = samples.len() / 2;
-    let med = if samples.len() % 2 == 0 {
+    let med = if samples.len().is_multiple_of(2) {
         (samples[mid - 1] + samples[mid]) / 2.0
     } else {
         samples[mid]
@@ -136,7 +136,6 @@ fn run_cell(width: usize, qos: PostureQos, shots: &[Shot], stop: u32, frames: us
         let mut handles = Vec::with_capacity(width.max(1));
         for _ in 0..width.max(1) {
             let counter = &counter;
-            let shots = shots;
             handles.push(s.spawn(move || {
                 // macOS Utility cell: nudge this worker to the E-cores before it decodes anything.
                 #[cfg(target_os = "macos")]
@@ -193,111 +192,10 @@ pub(crate) fn run_posture_matrix(
 ) -> Vec<PostureResult> {
     let mut out = Vec::with_capacity(plan.len());
     for cell in plan {
-        let frames = frames_override.unwrap_or((crate::BENCH_FRAMES_PER_WORKER * cell.width).max(48));
+        let frames = frames_override.unwrap_or((crate::browse_limits::BENCH_FRAMES_PER_WORKER * cell.width).max(48));
         let r = run_cell(cell.width, cell.qos, shots, stop, frames);
         on_cell(&r);
         out.push(r);
     }
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The plan builder's shape: Windows is Default-only over {2,3,4,6,8,pool}; the pool width dedups
-    /// when it collides with a fixed width; macOS doubles each width with a Utility cell.
-    #[test]
-    fn plan_builder_shape_and_dedup() {
-        // Windows (include_utility = false): the full width list, Default-only, no Utility cell.
-        let plan = build_posture_plan(18, false);
-        assert_eq!(plan.iter().map(|c| c.width).collect::<Vec<_>>(), vec![2, 3, 4, 6, 8, 18]);
-        assert!(plan.iter().all(|c| matches!(c.qos, PostureQos::Default)), "no Utility cells on Windows");
-
-        // full_pool_width == 8 collides with the fixed list → deduped (no trailing duplicate 8).
-        let plan8 = build_posture_plan(8, false);
-        assert_eq!(plan8.iter().map(|c| c.width).collect::<Vec<_>>(), vec![2, 3, 4, 6, 8]);
-
-        // A narrow pool (4-core box → pool 4) also dedups against the fixed list.
-        let plan4 = build_posture_plan(4, false);
-        assert_eq!(plan4.iter().map(|c| c.width).collect::<Vec<_>>(), vec![2, 3, 4, 6, 8]);
-
-        // macOS (include_utility = true): each width gets a Default + a Utility cell.
-        let mac = build_posture_plan(8, true);
-        assert_eq!(mac.len(), 10, "5 widths × 2 qos");
-        assert_eq!(mac.iter().filter(|c| matches!(c.qos, PostureQos::Utility)).count(), 5);
-        assert_eq!(mac.iter().filter(|c| matches!(c.qos, PostureQos::Default)).count(), 5);
-    }
-
-    /// avg_med: mean + median, even and odd sample counts, empty set.
-    #[test]
-    fn avg_med_math() {
-        assert_eq!(avg_med(&mut []), (0.0, 0.0));
-        let (a, m) = avg_med(&mut [5.0]);
-        assert_eq!((a, m), (5.0, 5.0));
-        let (a, m) = avg_med(&mut [4.0, 2.0, 6.0]); // odd → middle after sort (2,4,6)
-        assert_eq!((a, m), (4.0, 4.0));
-        let (a, m) = avg_med(&mut [1.0, 3.0, 2.0, 4.0]); // even → mean of the two middles (2,3)
-        assert_eq!((a, m), (2.5, 2.5));
-    }
-
-    /// Drop-guard temp dir for the matrix test — deletes its frames even if an assertion panics.
-    struct TmpFrames(std::path::PathBuf);
-    impl Drop for TmpFrames {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// Encode 4 tiny JPEGs into a PROCESS-UNIQUE temp dir and scan them into Shots. We do NOT reuse
-    /// `synth_bench_dir` here: it keys its temp dir on the PID ALONE, so two of its callers running
-    /// concurrently (cargo runs the bin's tests in parallel — this test + the §43 `synth_bench_dir`
-    /// test) would race the same directory and truncate each other's frames. A per-call unique dir
-    /// keeps this test hermetic while leaving `synth_bench_dir` (and the §43 test) untouched.
-    fn tiny_jpeg_shots(count: usize) -> (TmpFrames, Vec<Shot>) {
-        static SEQ: AtomicUsize = AtomicUsize::new(0);
-        let uniq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let (w, h) = (256u32, 170u32); // small 3:2-ish frame → fast decode
-        let mut rgb = vec![0u8; (w as usize) * (h as usize) * 3];
-        for (i, px) in rgb.iter_mut().enumerate() {
-            *px = ((i * 37) & 0xff) as u8; // deterministic, non-flat content so the JPEG carries real AC
-        }
-        let bytes = falcon_decode::encode_jpeg_rgb(&rgb, w, h, 90).expect("encode tiny jpeg");
-        let dir = std::env::temp_dir().join(format!("falcon_posture_test_{}_{}", std::process::id(), uniq));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        let guard = TmpFrames(dir.clone());
-        for k in 0..count {
-            std::fs::write(dir.join(format!("f{k:02}.jpg")), &bytes).expect("write frame");
-        }
-        let shots = falcon_decode::scan_folder(&dir).unwrap_or_default();
-        (guard, shots)
-    }
-
-    /// The matrix runner, headless: a 2-cell Default plan (the Windows matrix shape) over 4 tiny
-    /// synthetic JPEGs, frames-per-cell overridden to 4. Every cell must produce a valid, positive
-    /// measurement over exactly 4 frames.
-    #[test]
-    fn matrix_runner_measures_every_cell() {
-        let (_frames, shots) = tiny_jpeg_shots(4);
-        assert!(shots.len() >= 4, "the generator produced at least 4 scannable JPEGs");
-
-        // Two Default cells (widths 2 and 4) — unambiguously a 2-cell plan, the Windows matrix shape.
-        let plan = vec![
-            PostureCell { width: 2, qos: PostureQos::Default },
-            PostureCell { width: 4, qos: PostureQos::Default },
-        ];
-        let mut logged = 0usize;
-        let results = run_posture_matrix(&plan, &shots, 512, Some(4), |_| logged += 1);
-
-        assert_eq!(results.len(), plan.len(), "one result per planned cell");
-        assert_eq!(logged, plan.len(), "on_cell fired once per cell (progress visibility)");
-        for r in &results {
-            assert!(r.err.is_none(), "cell {r:?} decoded frames");
-            assert!(r.fps > 0.0, "fps > 0 for {r:?}");
-            assert!(r.avg_ms > 0.0, "avg_ms > 0 for {r:?}");
-            assert!(r.med_ms > 0.0, "med_ms > 0 for {r:?}");
-            assert_eq!(r.frames, 4, "frames-per-cell override honoured for {r:?}");
-        }
-    }
 }

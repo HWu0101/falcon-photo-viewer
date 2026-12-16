@@ -16,6 +16,8 @@ struct Params {
     image_blur_filter_sigma: f32,
     image_blur_filter_direction: vec2<f32>,
     image_blur_filter_coeff: vec3<f32>,
+    // Falcon patch (A10, R2): SHADER_TYPE_RoundRect's corner radii (top left, top right, bottom right, bottom left).
+    rrect_radii: vec4<f32>,
 }
 
 const SHADER_TYPE_FillGradient: i32 = 0;
@@ -28,6 +30,7 @@ const SHADER_TYPE_TextureCopyUnclipped: i32 = 6;
 const SHADER_TYPE_FillColorUnclipped: i32 = 7;
 const SHADER_TYPE_FillGradientConic: i32 = 8;
 const SHADER_TYPE_FillImageGradientConic: i32 = 9;
+const SHADER_TYPE_RoundRect: i32 = 10;
 
 const TAU: f32 = 6.28318530717958647692528676655900577;
 
@@ -101,7 +104,7 @@ fn fs_main(vertex: VertexOutput) -> @location(0) vec4<f32> {
     let shader_type_int: i32 = i32(params.shader_type);
 
     var strokeAlpha: f32 = 1.0;
-    if (shader_type_int != SHADER_TYPE_TextureCopyUnclipped && shader_type_int != SHADER_TYPE_FillColorUnclipped && shader_type_int != SHADER_TYPE_FilterImage) {
+    if (shader_type_int != SHADER_TYPE_TextureCopyUnclipped && shader_type_int != SHADER_TYPE_FillColorUnclipped && shader_type_int != SHADER_TYPE_FilterImage && shader_type_int != SHADER_TYPE_RoundRect) {
         strokeAlpha = strokeMask(vertex, params);
         if (strokeAlpha < params.stroke_thr) {
             discard;
@@ -149,6 +152,21 @@ fn fs_main(vertex: VertexOutput) -> @location(0) vec4<f32> {
             let d = conicAngleFraction(vertex, params);
             return textureSample(image_texture, image_sampler, vec2<f32>(d, 0.0));
         }
+        case SHADER_TYPE_RoundRect: {
+            // Falcon patch (A10, R2): the rounded rectangle's exact coverage. `paint_mat` maps the pixel's centre to the
+            // rectangle's own space (its centre at the origin), `extent` is its half size, `feather` its border's width;
+            // the border is the CSS one (inside the edge, the inner corners' radii less the border's width). The fill
+            // shows inside the border; the border ring is the border over the fill (an opaque border hides it).
+            let p: vec2<f32> = (params.paint_mat * vec3<f32>(vertex.fpos, 1.0)).xy;
+            let bw: f32 = params.feather;
+            let cov_out: f32 = rrCover(p, params.extent, params.rrect_radii);
+            var cov_in: f32 = cov_out;
+            if (bw > 0.0) {
+                cov_in = rrCover(p, params.extent - vec2<f32>(bw, bw), max(params.rrect_radii - vec4<f32>(bw), vec4<f32>(0.0)));
+            }
+            let ring: f32 = max(cov_out - cov_in, 0.0);
+            result = params.inner_col * cov_in + (params.outer_col + params.inner_col * (1.0 - params.outer_col.a)) * ring;
+        }
         default: {
             result = vec4<f32>(0.0, 0.0, 1.0, 1.0);
         }
@@ -181,6 +199,61 @@ fn fs_main(vertex: VertexOutput) -> @location(0) vec4<f32> {
 fn conicAngleFraction(vertex: VertexOutput, params: Params) -> f32 {
     let pt: vec2<f32> = (params.paint_mat * vec3<f32>(vertex.fpos, 1.0)).xy;
     return (-atan2(pt.x,pt.y) / TAU) + 0.5;
+}
+
+// Falcon patch (A10, R2): the coverage of the pixel centred at `p` by the rounded rectangle of half size `ext` centred at
+// the origin with corner radii `r4` (top left, top right, bottom right, bottom left; y down). The distance to the edge and
+// the edge's normal there (the arc's own normal in a corner) give the exact share of a one-pixel square on the inner side
+// of the edge's tangent line: exact for every straight edge at any angle, and within a few thousandths on an arc.
+fn rrCorner(p: vec2<f32>, r4: vec4<f32>) -> f32 {
+    if (p.x < 0.0) {
+        if (p.y < 0.0) { return r4.x; }
+        return r4.w;
+    }
+    if (p.y < 0.0) { return r4.y; }
+    return r4.z;
+}
+
+fn halfPlaneCover(t: f32, n: vec2<f32>) -> f32 {
+    // t: the pixel centre's distance INSIDE the edge (negative outside); n: the edge's unit normal, as absolute values.
+    let a: f32 = max(n.x, n.y);
+    let b: f32 = min(n.x, n.y);
+    let u0: f32 = 0.5 * (a - b);
+    let u1: f32 = 0.5 * (a + b);
+    let at: f32 = abs(t);
+    var c: f32 = 1.0;
+    if (at <= u0) {
+        c = 0.5 + at / a;
+    } else if (at < u1) {
+        let e: f32 = u1 - at;
+        c = 1.0 - e * e / (2.0 * a * b);
+    }
+    return select(1.0 - c, c, t >= 0.0);
+}
+
+fn rrCover(p: vec2<f32>, ext: vec2<f32>, r4: vec4<f32>) -> f32 {
+    if (ext.x <= 0.0 || ext.y <= 0.0) {
+        return 0.0;
+    }
+    let r: f32 = clamp(rrCorner(p, r4), 0.0, min(ext.x, ext.y));
+    if (r < 0.5) {
+        // a square corner (or one rounded by less than half a pixel): the product of its two edges' coverages, exact for
+        // a corner square to the pixels (an arc's tangent would round it by the pixel's own size)
+        let o: vec2<f32> = abs(p) - ext;
+        return clamp(0.5 - o.x, 0.0, 1.0) * clamp(0.5 - o.y, 0.0, 1.0);
+    }
+    let q: vec2<f32> = abs(p) - ext + vec2<f32>(r, r);
+    var d: f32;
+    var n: vec2<f32>;
+    if (q.x > 0.0 && q.y > 0.0) {
+        let l: f32 = length(q);
+        d = l - r;
+        n = q / max(l, 1e-6);
+    } else {
+        d = max(q.x, q.y) - r;
+        n = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), q.x > q.y);
+    }
+    return halfPlaneCover(-d, n);
 }
 
 fn sdroundrect(pt: vec2<f32>, ext: vec2<f32>, rad: f32) -> f32 {
@@ -246,7 +319,10 @@ fn renderPlainTextureCopy(vertex: VertexOutput, params: Params) -> vec4<f32> {
 }
 
 fn renderFilteredImage(vertex: VertexOutput, params: Params) -> vec4<f32> {
-    let sampleCount: f32 = ceil(1.5 * params.image_blur_filter_sigma);
+    // Falcon (FALCON-CHANGES.md, "the blur filter's whole bell"; wgpu.rs hands the whole sigma): the taps go out to
+    // 3 sigma, at most 96 a side. Upstream's count is ceil(1.5 sigma) with the sigma capped at 8, at most 12.
+    let sampleCount: f32 = ceil(3.0 * params.image_blur_filter_sigma) + 1.0;
+    let sampleLimit: f32 = 96.0;
 
     var gaussian_coeff: vec3<f32> = params.image_blur_filter_coeff;
 
@@ -255,9 +331,9 @@ fn renderFilteredImage(vertex: VertexOutput, params: Params) -> vec4<f32> {
     gaussian_coeff.x *= gaussian_coeff.y;
     gaussian_coeff.y *= gaussian_coeff.z;
 
-    for (var i: f32 = 1.0; i <= 12.0; i += 1.) {
+    for (var i: f32 = 1.0; i <= sampleLimit; i += 1.) {
         // Work around GLES 2.0 limitation of only allowing constant loop indices
-        // by breaking here. Sigma has an upper bound of 8, imposed on the Rust side.
+        // by breaking here (upstream's form, kept; the loop's limit is `sampleLimit`).
         if (i >= sampleCount) {
             break;
         }

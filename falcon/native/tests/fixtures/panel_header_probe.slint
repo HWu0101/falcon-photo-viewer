@@ -1,0 +1,52 @@
+// Test-only probe (the clean-up, step 1.4 g, 23 November 2026): one production `PanelHeader` (ui/panels.slint), 300 px
+// wide and 28 px tall at the window's top left, with one extra button of the host's in its `@children` (a pin's place)
+// and its declared options driven from the test (`panel_header_tests.rs`). A fixture built in falcon-native carries no
+// element debug info, so the probe hands out what the rows read: the row's `hot` and `lead-hover`, a count of each
+// callback, the sum of what `drag-by` said, and the width of the heading in each tier's font (where a lead that
+// hugs its text ends). Like the floating panel, the probe moves the row by what `drag-by` said.
+import { PanelHeader, HeaderLead, HeaderTier } from "../../ui/panels.slint";
+import { IconBtn } from "../../ui/controls.slint";
+import { Theme } from "../../ui/theme.slint";
+
+export component PanelHeaderProbe inherits Window {
+    in property <HeaderLead> lead: HeaderLead.plain;
+    in property <HeaderTier> tier: HeaderTier.title;
+    in property <bool> hugs: true;
+    in property <bool> live: true;
+    in property <bool> dismiss-live: true;
+    in property <string> heading: "Generated title";
+    out property <bool> hot: h.hot;
+    out property <bool> lead-hover: h.lead-hover;
+    out property <int> clicks: 0;
+    out property <int> dismisses: 0;
+    out property <int> presses: 0;
+    out property <int> releases: 0;
+    out property <length> dragged-x: 0px;
+    out property <length> dragged-y: 0px;
+    // The heading in the `title` tier's font and in the `chip` tier's (the probe's own `title` would be the window's).
+    out property <length> title-w: tw.preferred-width;
+    out property <length> chip-w: cw.preferred-width;
+    tw := Text { visible: false; text: root.heading; font-size: Theme.title-size; font-weight: 600; }
+    cw := Text { visible: false; text: root.heading; font-size: Theme.font-sm; font-weight: 400; }
+    h := PanelHeader {
+        x: root.dragged-x;
+        y: root.dragged-y;
+        width: 300px;
+        height: 28px;
+        title: root.heading;
+        lead: root.lead;
+        tier: root.tier;
+        lead-hugs: root.hugs;
+        lead-live: root.live;
+        dismiss-live: root.dismiss-live;
+        lead-clicked => { root.clicks += 1; }
+        dismiss => { root.dismisses += 1; }
+        drag-pressed => { root.presses += 1; }
+        drag-by(dx, dy) => {
+            root.dragged-x += dx;
+            root.dragged-y += dy;
+        }
+        drag-released => { root.releases += 1; }
+        IconBtn { width: 28px; height: 28px; }
+    }
+}

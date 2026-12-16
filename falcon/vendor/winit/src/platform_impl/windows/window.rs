@@ -152,8 +152,15 @@ impl Window {
     pub fn request_redraw(&self) {
         // NOTE: mark that we requested a redraw to handle requests during `WM_PAINT` handling.
         self.window_state.lock().unwrap().redraw_requested = true;
-        unsafe {
-            RedrawWindow(self.hwnd(), ptr::null(), 0, RDW_INTERNALPAINT);
+        if crate::falcon_pump::yields() {
+            let window = self.window;
+            self.thread_executor.execute_in_thread(move || unsafe {
+                crate::falcon_pump::request_redraw(window);
+            });
+        } else {
+            unsafe {
+                RedrawWindow(self.hwnd(), ptr::null(), 0, RDW_INTERNALPAINT);
+            }
         }
     }
 

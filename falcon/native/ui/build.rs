@@ -3,10 +3,12 @@
 //! (build-time round, 11 November 2026); what they do is unchanged.
 
 #[path = "../build_translations.rs"]
-#[allow(dead_code)] // the `packs.rs` half is the app's (`native/build.rs`)
+#[expect(dead_code, reason = "the `packs.rs` half is the app's (`native/build.rs`)")]
 mod build_translations;
 
 fn main() {
+    // The badge sheet attaches its Slint components to an offscreen window adapter.
+    println!("cargo:rustc-env=SLINT_ENABLE_EXPERIMENTAL_FEATURES=1");
     guard_slint_scale_factor();
     let manifest = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let native = manifest.parent().expect("the interface crate sits in falcon/native/ui");

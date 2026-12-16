@@ -22,7 +22,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 #[path = "src/i18n_rules.rs"]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "the build scripts read the plural table's .po half; the app reads its rules")]
 mod i18n_rules;
 
 /// Slint looks each `@tr` up under this context; every marked message names it explicitly so one
@@ -41,7 +41,7 @@ struct Lang {
 /// folder; a change anywhere in it reruns the calling build script.
 fn languages(dir: &Path) -> Vec<Lang> {
     let profile = std::env::var("PROFILE").unwrap_or_default();
-    println!("cargo:rerun-if-changed={}", dir.display());
+    println!("cargo:rerun-if-changed={}", watched_path(dir).display());
     let mut langs = read_language_list(&dir.join("languages.json"));
     for l in &langs {
         assert!(l.pack_path.is_file(), "translations/languages.json lists {} but translations/{}.json is missing", l.code, l.code);
@@ -56,6 +56,23 @@ fn languages(dir: &Path) -> Vec<Lang> {
         });
     }
     langs
+}
+
+/// `dir` as Cargo must be told to watch it: relative to the package being built. Cargo resolves a
+/// relative watched path against that package's own folder at every build, but keeps an absolute
+/// path outside the package as written. The interface crate's packs lie outside it
+/// (`../translations`), so an absolute path named ONE checkout, and a build folder shared by two
+/// checkouts of this workspace went on watching the other checkout's packs: a changed pack did not
+/// rerun the script, and the build bundled the old catalogue.
+fn watched_path(dir: &Path) -> PathBuf {
+    let package = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    if let Ok(inside) = dir.strip_prefix(&package) {
+        return inside.to_path_buf();
+    }
+    match package.parent().and_then(|above| dir.strip_prefix(above).ok()) {
+        Some(beside) => Path::new("..").join(beside),
+        None => dir.to_path_buf(),
+    }
 }
 
 /// For the interface crate: validate every pack and write the `.po` catalogues the `slint!` macro

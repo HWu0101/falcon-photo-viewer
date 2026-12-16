@@ -8,3 +8,6 @@ license.workspace = true
 # Parallel per-pixel transform — a 45 MP sRGB→P3 convert is ~300 ms single-threaded (it runs on every
 # on-stop detail frame when the output gamut differs from the source), ~40 ms across the pool.
 rayon = "1"
+
+[lints]
+workspace = true

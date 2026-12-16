@@ -1,4 +1,6 @@
-//! Mac full04 toolbar host; optional retained diagnostic variants, no delegate replacement.
+//! The Mac-only side of `mac_experiment.rs`: the host of the separate bar (the diagnostic mode `candidate`) and of the
+//! retained probe variants, with no delegate replacement, and the launch check's Mac side for both bars. A normal
+//! build takes the bar inside its window and makes nothing of the host (`start`).
 //! A second, deliberately small Slint/winit/FemtoVG-wgpu surface supplies the accessory
 //! pixels. The opt-in winit extension retains its typed view independently of the hidden
 //! donor's contentView. Event identity stays on the donor; coordinates/scale use the real
@@ -27,6 +29,8 @@ type OpenFile = std::rc::Rc<dyn Fn(std::path::PathBuf)>;
 thread_local! {
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
     static TIMER: slint::Timer = slint::Timer::default();
+    /// The launch check's own timer for the bar inside the window (`start_window_bar_launch_check`).
+    static WINDOW_SMOKE: slint::Timer = slint::Timer::default();
     static OPEN_FILE: RefCell<Option<OpenFile>> = const { RefCell::new(None) };
     static CREATING_DONOR: Cell<bool> = const { Cell::new(false) };
 }
@@ -401,31 +405,46 @@ fn copy_theme(app: &MainWindow, bar: &crate::ui::MacToolbarWindow) {
     token!(get_well_hover, set_well_hover);
     token!(get_block_hover, set_block_hover);
     token!(get_badge_bg, set_badge_bg);
+    token!(get_photo_badge, set_photo_badge);
     token!(get_scrim, set_scrim);
     token!(get_scrim_heavy, set_scrim_heavy);
     token!(get_scrim_light, set_scrim_light);
     token!(get_scrim_edge, set_scrim_edge);
     token!(get_scrim_edge_clear, set_scrim_edge_clear);
-    token!(get_border, set_border);
+    token!(get_no_line, set_no_line);
     token!(get_border_strong, set_border_strong);
     token!(get_border_lift, set_border_lift);
     token!(get_border_select, set_border_select);
     token!(get_glow_select, set_glow_select);
     token!(get_glow_select_hi, set_glow_select_hi);
+    token!(get_glow_new, set_glow_new);
     token!(get_divider, set_divider);
     token!(get_text, set_text);
     token!(get_text_dim, set_text_dim);
     token!(get_text_mute, set_text_mute);
     token!(get_text_on_accent, set_text_on_accent);
     token!(get_text_on_star, set_text_on_star);
+    token!(get_icon, set_icon);
+    token!(get_icon_hot, set_icon_hot);
+    token!(get_icon_glass, set_icon_glass);
+    token!(get_star_empty, set_star_empty);
+    token!(get_dark_glass, set_dark_glass);
+    token!(get_dark_glass_rim, set_dark_glass_rim);
+    token!(get_edge_thumb, set_edge_thumb);
+    token!(get_edge_thumb_hot, set_edge_thumb_hot);
+    token!(get_bar_rim, set_bar_rim);
+    token!(get_edge_track, set_edge_track);
     token!(get_accent, set_accent);
     token!(get_accent_soft, set_accent_soft);
     token!(get_accent_soft_hover, set_accent_soft_hover);
+    token!(get_accent_hover_glass, set_accent_hover_glass);
+    token!(get_accent_title_bar, set_accent_title_bar);
     token!(get_accent_web, set_accent_web);
     token!(get_accent_web_soft, set_accent_web_soft);
     token!(get_danger, set_danger);
     token!(get_danger_soft, set_danger_soft);
     token!(get_danger_soft_hover, set_danger_soft_hover);
+    token!(get_danger_hover_glass, set_danger_hover_glass);
     token!(get_star, set_star);
     token!(get_warn, set_warn);
     token!(get_warn_soft, set_warn_soft);
@@ -440,8 +459,12 @@ fn copy_theme(app: &MainWindow, bar: &crate::ui::MacToolbarWindow) {
     token!(get_danger_soft_flat, set_danger_soft_flat);
     token!(get_wash_rest, set_wash_rest);
     token!(get_shadow_control, set_shadow_control);
-    token!(get_shadow_panel, set_shadow_panel);
     token!(get_shadow_lift, set_shadow_lift);
+    // A2b (the review's finding 3): the line icons' scale is the BAR's own window's, not copied from the main window's
+    // `Theme` (the two windows can be on different displays for a moment). Without it the bar's `Theme.device-scale`
+    // stayed 1.0 and every title-bar icon drew its 100 % drawing on a Retina display. The bar's rendering notifier keeps
+    // it current before each of its frames.
+    crate::sync_theme_device_scale(&to, bar.window().scale_factor());
 }
 
 fn sync_bar_state(host: &mut Host, app: &MainWindow) {
@@ -642,6 +665,7 @@ impl Host {
         self.layout(); // Attachment precedes the initial layout; no first-frame narrow bar.
         self.attached_frame_baseline = self.bar_frames.get();
         if let Some(bar) = &self.bar {
+            let _caller = i_slint_renderer_femtovg::frame_trace::caller(bar.window(), i_slint_renderer_femtovg::frame_trace::Cause::Falcon);
             bar.window().request_redraw();
         }
         focus_photo(app);
@@ -729,6 +753,12 @@ impl Host {
                     _ => None,
                 };
                 bar.window().set_rendering_notifier(move |state, _| {
+                    // A2b (finding 3): before each of the bar's frames, its line icons' scale from its own window.
+                    if matches!(state, slint::RenderingState::BeforeRendering) {
+                        if let Some(b) = colour_bar.as_ref().and_then(|b| b.upgrade()) {
+                            crate::sync_theme_device_scale(&b.global::<Theme>(), b.window().scale_factor());
+                        }
+                    }
                     if matches!(state, slint::RenderingState::AfterRendering) {
                         frames.set(frames.get().saturating_add(1));
                         if let (Some(a), Some(b)) = (colour_app.upgrade(), colour_bar.as_ref().and_then(|b| b.upgrade())) {
@@ -748,10 +778,14 @@ impl Host {
                 record("Slint accessory first render submitted (visual presence still needs Mac observation)");
             }
         })?;
-                bar.window().on_winit_window_event(|_, event| {
+                let held_buttons = std::cell::Cell::new(0);
+                bar.window().on_winit_window_event(move |_, event| {
+                    let held = held_buttons.get();
+                    crate::hands_clock::window_input(event, held);
+                    held_buttons.set(crate::glass_trial::judge_input_event(event, held, false).0);
                     use i_slint_backend_winit::{winit::event::WindowEvent as W, EventResult};
                     if !matches!(event, W::RedrawRequested) {
-                        crate::note_menu_activity();
+                        crate::frame_control::note_menu_activity();
                     }
                     if let W::DroppedFile(path) = event {
                         let path = path.clone();
@@ -1286,7 +1320,9 @@ pub(crate) fn apply(immersive: bool) {
 }
 
 /// Called only after the failed Host has been dropped/restored. Switch routing
-/// first, then install the former toolbar's native handling immediately.
+/// first, then install the native handling of the bar inside the window immediately: what a normal
+/// start sets from its first frame (`main.rs`: `mac-experiment-host` false before the window exists,
+/// the window-button pass and the full-screen observers after show).
 fn restore_inline_toolbar_after_failure(app: &MainWindow) {
     super::mark_toolbar_failed();
     app.set_mac_experiment_host(false);
@@ -1301,11 +1337,88 @@ fn restore_inline_toolbar_after_failure(app: &MainWindow) {
     }
 }
 
+/// What a start shows about the bar inside the window, for the launch report.
+fn window_launch_bar(app: &MainWindow) -> super::LaunchBar {
+    let mouse_down_moves_window = crate::mac_ns_view_of(app.window()).map(|view| unsafe {
+        let moves: Bool = msg_send![view.cast::<AnyObject>(), mouseDownCanMoveWindow];
+        moves.as_bool()
+    });
+    super::LaunchBar::Window {
+        mounted: app.get_tb_bar_shown(),
+        buttons: crate::support::mac_window_buttons_verdict(),
+        mouse_down_moves_window,
+    }
+}
+
+/// The launch check of the bar inside the window (`FALCON_MAC_PROBE_SMOKE_OUT` only; nothing otherwise). Once two
+/// seconds have passed and the photo is shown (the separate bar's own gate), it presses Grid through the main
+/// window's `toolbar-action`, the handler its mounted bar's buttons call, sees the grid flip, presses again, sees it
+/// flip back (`super::smoke_round_trip`), and writes the report. No pointer event is made: like the separate bar's
+/// check, this proves the action's path, not that AppKit delivers a click in the title-bar strip to Slint.
+fn start_window_bar_launch_check(app: &MainWindow) {
+    if !super::ci_smoke() {
+        return;
+    }
+    let weak = app.as_weak();
+    let started = Instant::now();
+    let phase = Cell::new(0u8);
+    let original_grid = Cell::new(false);
+    let first_press = Cell::new(None::<Instant>);
+    WINDOW_SMOKE.with(|timer| {
+        timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let now = Instant::now();
+            if now.duration_since(started) < Duration::from_secs(2) || app.get_photo().size().width == 0 {
+                return;
+            }
+            let delivered = SMOKE_PRESSES.with(Cell::get);
+            let waited_ms = first_press.get().map_or(0, |t| now.duration_since(t).as_millis());
+            match super::smoke_round_trip(phase.get(), delivered, app.get_grid_open(), original_grid.get(), waited_ms) {
+                super::SmokeStep::Wait => {}
+                super::SmokeStep::Press(next) => {
+                    let before = app.get_grid_open();
+                    if phase.get() == 0 {
+                        original_grid.set(before);
+                        first_press.set(Some(now));
+                    }
+                    phase.set(next);
+                    app.invoke_toolbar_action("grid".into(), 0.0, 0.0);
+                    SMOKE_PRESSES.with(|n| n.set(n.get() + 1));
+                    record(format!("smoke: window bar Grid press {next} ran; grid open {before} -> {}", app.get_grid_open()));
+                }
+                super::SmokeStep::Finish(ok) => {
+                    record(format!(
+                        "smoke: window bar round trip {} after {waited_ms} ms (presses {delivered}; grid open {}, originally {})",
+                        if ok { "passed" } else { "FAILED" },
+                        app.get_grid_open(), original_grid.get()
+                    ));
+                    app.set_mac_smoke_toolbar_ok(ok);
+                    WINDOW_SMOKE.with(slint::Timer::stop);
+                    finish_smoke(&app, true, window_launch_bar(&app));
+                }
+            }
+        })
+    });
+}
+
 pub(crate) fn start(app: &MainWindow) {
     #[cfg(feature = "mac-chrome-experiment")]
     record("FALCON_MAC_CHROME_EXPERIMENT_04 starting");
     #[cfg(not(feature = "mac-chrome-experiment"))]
-    record("FALCON_MAC_NATIVE_TOOLBAR_01 starting");
+    record("FALCON_MAC_WINDOW_TOOLBAR_01 starting");
+    // The bar inside the window (a normal build, and the diagnostic mode `control`) has its own launch check.
+    if !super::native_host() {
+        start_window_bar_launch_check(app);
+    }
+    // A normal build has no mode, and its bar is the main window's own from the first frame: `main.rs` sets
+    // `mac-experiment-host` false before the window exists, and runs the window-button pass and installs the
+    // full-screen observers after show (`support::apply_mac_window_chrome`, `install_mac_fullscreen_observers`).
+    // Nothing of the host is made: no hidden toolbar window, no notification observer of its own, no timer.
+    if super::mode().is_none() {
+        return;
+    }
     app.set_mac_experiment_status("Starting the title-bar toolbar…".into());
     let log_path = (super::active() || super::ci_smoke())
         .then(crate::support::log_path)
@@ -1345,7 +1458,7 @@ pub(crate) fn start(app: &MainWindow) {
                         app.get_assoc_prompt_open(),
                         app.get_immersive()
                     );
-                    let ok = crate::copy_text_to_clipboard(&report);
+                    let ok = crate::clipboard::copy_text_to_clipboard(&report);
                     record(format!("copy diagnostics success={ok}"));
                 }
                 "focus" | "f" => {
@@ -1404,7 +1517,7 @@ pub(crate) fn start(app: &MainWindow) {
                                     "TITLE-BAR TOOLBAR FAILED: {e}; normal toolbar and window state restored, no retry"
                                 ));
                                 TIMER.with(slint::Timer::stop);
-                                finish_smoke(&app, false, (None, None, None));
+                                finish_smoke(&app, false, window_launch_bar(&app));
                                 return;
                             }
                         }
@@ -1423,7 +1536,7 @@ pub(crate) fn start(app: &MainWindow) {
                                 app.set_mac_experiment_status(format!("TITLE-BAR TOOLBAR FAILED, normal toolbar in use: {e}").into());
                                 record(format!("TITLE-BAR TOOLBAR FAILED: {e}; normal toolbar and window state restored"));
                                 TIMER.with(slint::Timer::stop);
-                                finish_smoke(&app, false, (None, None, None));
+                                finish_smoke(&app, false, window_launch_bar(&app));
                                 return;
                             }
                         }
@@ -1516,15 +1629,22 @@ pub(crate) fn start(app: &MainWindow) {
                         let fs: usize = unsafe { msg_send![&*host.window, styleMask] };
                         app.set_mac_experiment_status(format!("Title-bar toolbar ready · Mac full screen: {} · Falcon immersive: {}", if fs & (1 << 14) != 0 { "yes" } else { "no" }, if app.get_immersive() { "yes" } else { "no" }).into());
                     }
-                    if host.initialized && now.duration_since(started) >= Duration::from_secs(2)
+                    // The title-bar slot's launch check. The bar inside the window (`control`) has its own
+                    // (`start_window_bar_launch_check`), so this one never writes its report.
+                    if super::native_host() && host.initialized && now.duration_since(started) >= Duration::from_secs(2)
                         && app.get_photo().size().width > 0 && hosted_frame {
                         // Drawn is not visible: the report carries whether AppKit cut the toolbar off.
-                        let geometry = unsafe {
-                            let native_mouse_down = host.donor_view.as_ref().map(|view| {
+                        let slot_bar = unsafe {
+                            let mouse_down_moves_window = host.donor_view.as_ref().map(|view| {
                                 let moves: Bool = msg_send![&**view, mouseDownCanMoveWindow];
                                 moves.as_bool()
                             });
-                            (host.clip_state(), host.bar_h, native_mouse_down)
+                            super::LaunchBar::Slot {
+                                full: super::full_toolbar(),
+                                clipped: host.clip_state(),
+                                titlebar_height: host.bar_h,
+                                mouse_down_moves_window,
+                            }
                         };
                         if super::full_toolbar() && std::env::var_os("FALCON_MAC_PROBE_SMOKE_OUT").is_some() {
                             // Each step waits for its queued press to have run, never for the
@@ -1549,10 +1669,10 @@ pub(crate) fn start(app: &MainWindow) {
                                         host.smoke_phase, app.get_grid_open(), host.smoke_original_grid
                                     ));
                                     app.set_mac_smoke_toolbar_ok(ok);
-                                    finish_smoke(&app, ok && !app.get_welcome_open() && !app.get_assoc_prompt_open(), geometry);
+                                    finish_smoke(&app, true, slot_bar);
                                 }
                             }
-                        } else { finish_smoke(&app, !app.get_welcome_open() && !app.get_assoc_prompt_open(), geometry); }
+                        } else { finish_smoke(&app, true, slot_bar); }
                     }
                     TIMER.with(|timer| timer.set_interval(if now < host.hot_until {
                         Duration::from_millis(16)
@@ -1616,12 +1736,10 @@ fn smoke_toggle_grid() {
     }
 }
 
-/// `geometry`: (whether AppKit shows less of the toolbar than its height, the measured title-bar
-/// height, whether AppKit can also move the window for the toolbar's mouseDown).
-/// A cut-off toolbar or duplicated native title-bar handling fails the launch check.
-fn finish_smoke(app: &MainWindow, ready: bool, geometry: (Option<bool>, Option<f64>, Option<bool>)) {
-    let (clipped, titlebar_height, native_mouse_down) = geometry;
-    let ready = ready && clipped == Some(false) && native_mouse_down == Some(false);
+/// Write the launch check's report and end the run. `started`: the start reached its bar (false after a failed
+/// attachment to the title-bar slot). `bar`: what the start showed about the bar in use. The report's content and
+/// its verdict are `super::launch_report`'s (compiled and tested on every platform); this only gathers and writes.
+fn finish_smoke(app: &MainWindow, started: bool, bar: super::LaunchBar) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some(path) = std::env::var_os("FALCON_MAC_PROBE_SMOKE_OUT").map(std::path::PathBuf::from)
     else {
@@ -1634,14 +1752,18 @@ fn finish_smoke(app: &MainWindow, ready: bool, geometry: (Option<bool>, Option<f
         return;
     }
     // Explicit CI-only mode. The wrapper enforces timeout and checks this result + exit status.
-    let report = serde_json::json!({
-        "build": super::build_label(), "ready": ready, "status": app.get_mac_experiment_status().as_str(),
-        "welcome": app.get_welcome_open(), "association": app.get_assoc_prompt_open(),
-        "photo_width": app.get_photo().size().width,
-        "full_toolbar": super::full_toolbar(), "toolbar_roundtrip": app.get_mac_smoke_toolbar_ok(),
-        "toolbar_clipped": clipped, "titlebar_height": titlebar_height,
-        "toolbar_mouse_down_can_move_window": native_mouse_down,
-        "log": crate::support::log_path().map(|p| p.display().to_string())
+    let (build, status) = (super::build_label(), app.get_mac_experiment_status());
+    let log = crate::support::log_path().map(|p| p.display().to_string());
+    let report = super::launch_report(&super::LaunchFacts {
+        build: &build,
+        status: status.as_str(),
+        started,
+        welcome: app.get_welcome_open(),
+        association: app.get_assoc_prompt_open(),
+        photo_width: app.get_photo().size().width,
+        roundtrip: app.get_mac_smoke_toolbar_ok(),
+        bar,
+        log: log.as_deref(),
     });
     if let Err(e) = std::fs::OpenOptions::new()
         .write(true)
@@ -1657,6 +1779,7 @@ fn finish_smoke(app: &MainWindow, ready: bool, geometry: (Option<bool>, Option<f
 pub(crate) fn shutdown() {
     OPEN_FILE.with(|slot| slot.borrow_mut().take());
     TIMER.with(slint::Timer::stop);
+    WINDOW_SMOKE.with(slint::Timer::stop);
     HOST.with(|h| {
         h.borrow_mut().take();
     });

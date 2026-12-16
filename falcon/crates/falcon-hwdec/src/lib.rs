@@ -1,28 +1,6 @@
-//! v0.8.146 — **E3 milestone 1: the DXVA marshalling, retired as a risk.**
-//!
-//! The hardware-decode epic's plan (July 2026) names
-//! route B′ — direct D3D11VA through `ID3D11VideoDevice` — as the product backend, and names
-//! "DXVA marshalling complexity" as one of the risks it carries. Stage 0 measured everything AROUND
-//! that risk and could not touch the risk itself: it proved the profile is exposed, that
-//! `CreateVideoDecoder` costs 2–5.5 ms, and that the per-picture API round trip costs 0.09 ms — but
-//! its own note says the picture-parameter and slice-control payloads "are NOT marshalled (that is
-//! E3's job), so this is the API round-trip FLOOR, not a decode". The investigation's carried-forward
-//! item #4 asked for exactly one thing next: *"one tile decoded correctly through
-//! `ID3D11VideoDevice`, byte-compared against NVDEC"*.
-//!
-//! This crate is that, and only that. It decodes ONE HEVC Main Still Picture tile at a time, from
-//! the byte ranges E1 (`falcon_decode::heif_grid`) reports, through a decoder session of our own on
-//! a dedicated D3D11 device, and hands back NV12 — the exact input E2's kernel takes. It does not
-//! composite the grid, does not crop, does not rotate, does not downsample, and does not convert
-//! colour. Those are the rest of E3.
-//!
-//! # INERT
-//!
-//! Nothing that ships depends on this crate. `falcon-native` does not list it; there is no
-//! environment flag, because there is nothing to switch on. It is a workspace member so that
-//! `cargo test --workspace` gates it, and its tests run for real on hardware that has a video
-//! device and SKIP WITH A NAMED REASON on hardware that does not — never `cfg`'d out, because a
-//! test that cannot fail is not a gate.
+//! Windows hardware HEIC decoding. Plan the primary from its descriptions, validate
+//! the shared HEVC parameters and let the caller check room before reading the tiles.
+//! The native router supplies the session pool and falls back to WIC on a decline.
 //!
 //! # Where every number comes from
 //!
@@ -43,7 +21,6 @@
 //! nothing says so. The matched fixture pair IMG_1826 (defaults) / IMG_3258 (explicit) exists for
 //! this and both are pinned.
 
-#![cfg_attr(not(windows), allow(dead_code))]
 
 pub mod hevc;
 
@@ -70,6 +47,8 @@ use std::path::Path;
 /// Every way this stage can decline. All of them are declines: none is a panic, and none is a guess.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HwDecError {
+    /// A temporary allocation failed after preflight.
+    NoRoom,
     /// The bytes are not the HEVC syntax they claim to be. The string names WHICH read failed.
     Bitstream(&'static str),
     /// A syntax branch this stage deliberately does not model, NAMED rather than approximated.
@@ -109,6 +88,7 @@ impl std::fmt::Display for HwDecError {
         match self {
             HwDecError::Bitstream(w) => write!(f, "bitstream: {w}"),
             HwDecError::Unsupported(w) => write!(f, "unsupported: {w}"),
+            HwDecError::NoRoom => write!(f, "HEIC allocation failed"),
             HwDecError::NoVideoDevice => write!(f, "no D3D11 device with video support"),
             HwDecError::NoHevcProfile => write!(f, "driver does not decode HEVC Main to NV12"),
             HwDecError::Api { call, hr } => write!(f, "{call} failed (hr 0x{:08X})", *hr as u32),
@@ -261,76 +241,197 @@ fn sps_depth(minus8: u32) -> u8 {
 /// that they do on every file in the corpus, and a file that split its parameter sets would need
 /// per-tile decoder state this milestone does not build.
 pub fn tile_source(path: &Path) -> Result<TileSource, HwDecError> {
-    let bytes = std::fs::read(path).map_err(|e| HwDecError::Container(e.to_string()))?;
-    let plan = falcon_decode::parse_heif_grid(&bytes)
-        .map_err(|e| HwDecError::Container(e.to_string()))?;
-    let hvcc = plan
-        .hvcc
-        .as_deref()
-        .ok_or(HwDecError::Unsupported("the file's tiles do not share one hvcC"))?;
-    // v0.8.149 (F7): E1's `pixi` FIRST — before a single NAL is parsed, let alone marshalled. A
-    // Main10-primary HEIC must never reach `CreateVideoDecoder(HEVC_VLD_MAIN)`, and the container
-    // has already said what it is.
-    if let Some(bits) = plan.bit_depth {
-        if bits != 8 {
-            return Err(HwDecError::BitDepth { source: "container's pixi", bits });
+    let input = TileInput::open(path)?;
+    let _room = falcon_decode::admission::heic_claim(input.payload.bytes)
+        .map_err(|_| HwDecError::NoRoom)?;
+    input.load()
+}
+
+/// A tile can be in Annex B form beside the original, plus NAL positions and two
+/// copies of the short slice controls. A NAL has at least its length and two header bytes.
+#[cfg(windows)]
+pub fn tile_scratch(bytes: u64, length_size: u8) -> Option<u64> {
+    let nals = (bytes / (u64::from(length_size) + 2)).min(hevc::MAX_TILE_NALS as u64);
+    let per = 2 * core::mem::size_of::<hevc::ItemNal>() + 2 * core::mem::size_of::<dxva::DxvaSliceHevcShort>();
+    // NAL positions grow geometrically. Start codes can expand short length fields.
+    let table = nals.max(4).next_power_of_two() * (per as u64 + 2);
+    bytes.checked_add(table)?.checked_add(dxva::BITSTREAM_ALIGN as u64)
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Payload {
+    pub bytes: u64,
+    pub largest: u64,
+}
+
+impl Payload {
+    pub fn from_lengths(lengths: impl Iterator<Item = u64>) -> Result<Self, HwDecError> {
+        let mut payload = Self::default();
+        for len in lengths {
+            if len == 0 || len > isize::MAX as u64 {
+                return Err(HwDecError::Unsupported("unaddressable tile"));
+            }
+            payload.bytes = payload.bytes.checked_add(len).ok_or(HwDecError::Unsupported("tile sum overflow"))?;
+            payload.largest = payload.largest.max(len);
+        }
+        Ok(payload)
+    }
+}
+
+fn tile_bytes(tile: &falcon_decode::HeifTile) -> Result<u64, HwDecError> {
+    tile.extents
+        .iter()
+        .try_fold(0u64, |n, e| n.checked_add(e.len))
+        .ok_or(HwDecError::Unsupported("tile length overflow"))
+}
+
+fn input_error(e: std::io::Error) -> HwDecError {
+    HwDecError::Container(e.to_string())
+}
+
+/// Holds the same handle whose length bounded all the extents. No media has been
+/// copied yet. The header can be used for geometry, VUI and session checks.
+pub struct TileInput<R = std::fs::File> {
+    reader: R,
+    tiles: Vec<falcon_decode::HeifTile>,
+    header: TileSource,
+    payload: Payload,
+}
+
+impl TileInput {
+    pub fn open(path: &Path) -> Result<Self, HwDecError> {
+        let file = std::fs::File::open(path).map_err(input_error)?;
+        let len = file.metadata().map_err(input_error)?.len();
+        Self::plan(file, len)
+    }
+}
+
+impl<R: std::io::Read + std::io::Seek> TileInput<R> {
+    pub fn header(&self) -> &TileSource {
+        &self.header
+    }
+    pub fn payload(&self) -> Payload {
+        self.payload
+    }
+    pub fn plan(mut reader: R, len: u64) -> Result<Self, HwDecError> {
+        let plan =
+            falcon_decode::read_heif_grid(&mut reader, len).map_err(|e| HwDecError::Container(e.to_string()))?;
+        let hvcc =
+            plan.hvcc.as_deref().ok_or(HwDecError::Unsupported("the file's tiles do not share one hvcC"))?;
+        // v0.8.149 (F7): E1's `pixi` FIRST — before a single NAL is parsed, let alone marshalled. A
+        // Main10-primary HEIC must never reach `CreateVideoDecoder(HEVC_VLD_MAIN)`, and the container
+        // has already said what it is.
+        if let Some(bits) = plan.bit_depth {
+            if bits != 8 {
+                return Err(HwDecError::BitDepth { source: "container's pixi", bits });
+            }
+        }
+        let params = hevc::parse_hvcc(hvcc)?;
+        // v0.8.152 (R3-M1) — **THE PARSER'S OWN SELF-CHECK, CONSULTED.**
+        //
+        // [`hevc`]'s header sells `tail_verified` as the load-bearing safety property: "a parser that
+        // mis-reads one `ue(v)` in the middle almost always desynchronises the tail, so this one check
+        // catches the class of error that would otherwise be invisible until the pixels came back
+        // subtly wrong". Until this line it was COMPUTED AND NEVER READ — no reader anywhere in `src/`
+        // — so a parameter set this parser had already declared desynchronised was marshalled into
+        // `DXVA_PicParams_HEVC` and handed to the driver, which returns a plausible picture from wrong
+        // parameters with no error, no decline and no fall-soft to WIC. That is precisely the failure
+        // this crate says it exists to disarm (see the crate header: "or the picture is wrong and
+        // nothing says so").
+        //
+        // It costs nothing on real files: `dxva_marshalling.rs` asserts both flags true on both corpus
+        // fixtures, and the whole 34-test crate suite — including every hardware byte-identity test —
+        // is green with the gate in. It is proven to bite by inverting it: with both flags forced false
+        // the corpus DECLINES on `tile_source` before a single NAL reaches the driver.
+        if !params.sps.tail_verified || !params.pps.tail_verified {
+            return Err(HwDecError::Bitstream("parameter set did not end at rbsp_trailing_bits"));
+        }
+        // …and then the two declarations that come out of the bitstream itself, which is what the
+        // hardware will actually see. See [`bit_depth_gate`] for why all three are asked.
+        bit_depth_gate(
+            plan.bit_depth,
+            params.record_bit_depth_luma,
+            params.record_bit_depth_chroma,
+            sps_depth(params.sps.bit_depth_luma_minus8),
+            sps_depth(params.sps.bit_depth_chroma_minus8),
+        )?;
+        if params.sps.width != plan.tile_w || params.sps.height != plan.tile_h {
+            return Err(HwDecError::Bitstream("the SPS and the tile ispe disagree about the tile size"));
+        }
+        let payload = Payload::from_lengths(plan.tiles.iter().map(|t| tile_bytes(t).unwrap_or(u64::MAX)))?;
+        let header = TileSource {
+            params,
+            tile_w: plan.tile_w,
+            tile_h: plan.tile_h,
+            rows: plan.rows,
+            cols: plan.cols,
+            tiles: Vec::new(),
+            mosaic: plan.mosaic,
+            crop: plan.crop,
+            irot: plan.irot,
+            imir: plan.imir,
+            display: plan.display,
+        };
+        Ok(Self { reader, tiles: plan.tiles, header, payload })
+    }
+
+    pub fn load(mut self) -> Result<TileSource, HwDecError> {
+        let no_room = |_| HwDecError::NoRoom;
+        self.header.tiles.try_reserve_exact(self.tiles.len()).map_err(no_room)?;
+        for t in self.tiles {
+            let mut item = Vec::new();
+            item.try_reserve_exact(tile_bytes(&t)? as usize).map_err(no_room)?;
+            for e in t.extents {
+                self.reader.seek(std::io::SeekFrom::Start(e.offset)).map_err(input_error)?;
+                let mut remaining = e.len;
+                while remaining != 0 {
+                    if falcon_decode::admission::heic_stopped() {
+                        return Err(HwDecError::Unsupported("HEIC read stopped"));
+                    }
+                    let n = remaining.min(1 << 20) as usize;
+                    let start = item.len();
+                    item.resize(start + n, 0);
+                    self.reader.read_exact(&mut item[start..]).map_err(input_error)?;
+                    remaining -= n as u64;
+                }
+            }
+            self.header.tiles.push(item);
+        }
+        Ok(self.header)
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use std::io::{Read, Seek, SeekFrom};
+
+    struct Counted(std::fs::File, u64);
+
+    impl Read for Counted {
+        fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(dst)?;
+            self.1 += n as u64;
+            Ok(n)
         }
     }
-    let params = hevc::parse_hvcc(hvcc)?;
-    // v0.8.152 (R3-M1) — **THE PARSER'S OWN SELF-CHECK, CONSULTED.**
-    //
-    // [`hevc`]'s header sells `tail_verified` as the load-bearing safety property: "a parser that
-    // mis-reads one `ue(v)` in the middle almost always desynchronises the tail, so this one check
-    // catches the class of error that would otherwise be invisible until the pixels came back
-    // subtly wrong". Until this line it was COMPUTED AND NEVER READ — no reader anywhere in `src/`
-    // — so a parameter set this parser had already declared desynchronised was marshalled into
-    // `DXVA_PicParams_HEVC` and handed to the driver, which returns a plausible picture from wrong
-    // parameters with no error, no decline and no fall-soft to WIC. That is precisely the failure
-    // this crate says it exists to disarm (see the crate header: "or the picture is wrong and
-    // nothing says so").
-    //
-    // It costs nothing on real files: `dxva_marshalling.rs` asserts both flags true on both corpus
-    // fixtures, and the whole 34-test crate suite — including every hardware byte-identity test —
-    // is green with the gate in. It is proven to bite by inverting it: with both flags forced false
-    // the corpus DECLINES on `tile_source` before a single NAL reaches the driver.
-    if !params.sps.tail_verified || !params.pps.tail_verified {
-        return Err(HwDecError::Bitstream("parameter set did not end at rbsp_trailing_bits"));
-    }
-    // …and then the two declarations that come out of the bitstream itself, which is what the
-    // hardware will actually see. See [`bit_depth_gate`] for why all three are asked.
-    bit_depth_gate(
-        plan.bit_depth,
-        params.record_bit_depth_luma,
-        params.record_bit_depth_chroma,
-        sps_depth(params.sps.bit_depth_luma_minus8),
-        sps_depth(params.sps.bit_depth_chroma_minus8),
-    )?;
-    if params.sps.width != plan.tile_w || params.sps.height != plan.tile_h {
-        return Err(HwDecError::Bitstream("the SPS and the tile ispe disagree about the tile size"));
-    }
-    let mut tiles = Vec::with_capacity(plan.tiles.len());
-    for t in &plan.tiles {
-        let mut item = Vec::new();
-        for e in &t.extents {
-            let (start, end) = (e.offset as usize, e.end() as usize);
-            let slice = bytes
-                .get(start..end)
-                .ok_or(HwDecError::Container("tile extent outside the file".into()))?;
-            item.extend_from_slice(slice);
+    impl Seek for Counted {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(pos)
         }
-        tiles.push(item);
     }
-    Ok(TileSource {
-        params,
-        tile_w: plan.tile_w,
-        tile_h: plan.tile_h,
-        rows: plan.rows,
-        cols: plan.cols,
-        tiles,
-        mosaic: plan.mosaic,
-        crop: plan.crop,
-        irot: plan.irot,
-        imir: plan.imir,
-        display: plan.display,
-    })
+
+    #[test]
+    fn round277_skip_sparse_non_grid_before_bulk_read() {
+        let path = std::env::temp_dir().join(format!("skip-277-{}.heic", std::process::id()));
+        let len = (256 << 20) + 1;
+        let mut file = std::fs::File::create(&path).unwrap();
+        std::io::Write::write_all(&mut file, b"\0\0\0\0free").unwrap();
+        file.set_len(len).unwrap();
+        drop(file);
+        let mut counted = Counted(std::fs::File::open(&path).unwrap(), 0);
+        let result = super::TileInput::plan(&mut counted, len);
+        std::fs::remove_file(path).unwrap();
+        assert!(result.is_err());
+        assert!(counted.1 <= 16, "read {} bytes", counted.1);
+    }
 }

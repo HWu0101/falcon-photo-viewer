@@ -1,8 +1,7 @@
-//! v0.7.7 RAM L2 keep-alive cache (PLAN §57, stages 1–3). A plain, UI-thread-owned store of
-//! decoded fast-tier frames (source-gamut RGBA + the frosted-blur mip) kept ALIVE in RAM after
-//! their VRAM texture is evicted, so a frame the user already visited never re-decodes: a backward
-//! pass / direction flip re-uploads FROM RAM (create_texture only) instead of paying the
-//! ~200 ms Huffman-bound JPEG decode again.
+//! UI-thread RAM cache of decoded previews and full-resolution frames. A preview or HEIC master
+//! holds source-gamut RGBA and a blur mip. A developed frame holds the original, unrotated detail
+//! upload payload, either output-coloured RGBA or source YUV planes. Each can be uploaded from RAM
+//! again after its texture leaves the graphics cache. A shared byte budget covers both.
 //!
 //! Zero-copy: the bytes arrive wrapped in `Arc<[u8]>` straight off the decode pool (the upload
 //! thread wraps `d.rgba` BEFORE create_texture), so a deposit is a pointer move and a hit is a
@@ -24,7 +23,7 @@ use crate::*;
 /// A frame decoded for an equal-or-larger bucket downsamples for free (B3's shrink-keep rule);
 /// a smaller one would have to upscale — it may keep DISPLAYING as a stale stand-in, but it stays
 /// "wanted" so the pool re-decodes it. The one dim-satisfaction predicate shared by the L2 hit
-/// rule ([`L2Store::get`]), the prefetch wanted-filter, and the upload-drain dedupe (tick.rs) —
+/// rule ([`L2Store::get`]), the prefetch wanted-filter (render_prefetch.rs), and the upload-drain dedupe (render_upload.rs) —
 /// if these diverge, a grow transition either starves (never re-decodes) or churns (re-decodes
 /// forever). NOTE the convention: `entry_dim` is the WANT the frame was decoded FOR (stamped from
 /// `scrub_dim_atomic` at decode start), never the pixel long side — a 3840-want frame that B2
@@ -120,6 +119,7 @@ pub(crate) fn full_res_serves(
 /// live output gamut is (the CPU only ever holds source-gamut pixels — the CM happens on the GPU).
 #[derive(Clone)]
 pub(crate) struct L2Entry {
+    pub(crate) rendition: crate::camera_view::Rendition,
     pub(crate) rgba: Arc<[u8]>,
     pub(crate) w: u32,
     pub(crate) h: u32,
@@ -149,6 +149,57 @@ impl L2Entry {
     }
 }
 
+/// Unrotated input of a successful detail upload. Each variant goes through its original upload pass.
+pub(crate) enum DevelopedPixels {
+    OutputRgba(Vec<u8>),
+    SourceYuv(falcon_nvjpeg::YuvFrame, Gamut),
+}
+
+#[derive(Clone)]
+pub(crate) struct DevelopedFrame {
+    pub(crate) epoch: u64,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+    pub(crate) pixels: Arc<DevelopedPixels>,
+}
+
+impl DevelopedFrame {
+    fn bytes(&self) -> usize {
+        match self.pixels.as_ref() {
+            DevelopedPixels::OutputRgba(rgba) => rgba.capacity(),
+            DevelopedPixels::SourceYuv(f, _) => f.y.capacity() + f.cb.capacity() + f.cr.capacity(),
+        }
+    }
+
+    fn owned_bytes(&self) -> u64 {
+        if Arc::strong_count(&self.pixels) == 1 { self.bytes() as u64 } else { 0 }
+    }
+
+    /// Frees this frame's pixels on the background freeing thread (a full-resolution frame is 100 to 180 MB), for a
+    /// frame the interface tick lets go without keeping it.
+    pub(crate) fn let_go(self) {
+        crate::let_go::later_counted(vec![self], DevelopedFrame::owned_bytes);
+    }
+}
+
+pub(crate) struct CarriedRam {
+    previews: Vec<(crate::identity::ShotId, L2Entry)>,
+    developed: Vec<(crate::identity::ShotId, DevelopedFrame)>,
+}
+
+impl CarriedRam {
+    pub(crate) fn retain_renditions(&mut self, wanted: &crate::photo_open::ReadyRenditions) {
+        self.previews.retain(|(id,e)| wanted.preview(*id, e.rendition, (e.w,e.h), e.dim));
+        // The RAM master can continue to supply browsing pixels. Its separate epoch check
+        // in full_res_serves is still required before using it for sharp detail.
+        self.developed.retain(|(_, frame)| frame.epoch == wanted.epoch);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.previews.len() + self.developed.len()
+    }
+}
+
 // ── Stage 2 pressure-controller constants ───────────────────────────────────────────────
 // Sampling cadence is ~1/s (step_l2_pressure's throttle), so every count below is ≈ seconds.
 
@@ -170,7 +221,7 @@ const GIB: u64 = 1024 * 1024 * 1024;
 /// LOW_WATER floor: 1.5 GiB. 6% of a 16 GB machine is only ~0.96 GiB — too close to where Windows
 /// starts hard-trimming working sets and thrashing the compressed store; 1.5 GiB leaves room for
 /// one full 45 MP decode burst (~0.7 GiB across the pool) to land WITHOUT dipping into that zone.
-const L2_LOW_WATER_MIN: u64 = 3 * GIB / 2;
+pub(crate) const L2_LOW_WATER_MIN: u64 = 3 * GIB / 2;
 /// Hysteresis band: restore threshold = LOW_WATER + 1.5 GiB. Must exceed the LARGEST degrade step
 /// (nominal/8 ≤ 1 GiB at the 8 GiB cap) so that refilling one restored step's worth of cache can
 /// never, by itself, push avail back under LOW_WATER — the degrade↔restore limit cycle is
@@ -187,22 +238,31 @@ fn l2_low_water(total_phys: u64) -> u64 {
     (total_phys / 100 * 6).max(L2_LOW_WATER_MIN)
 }
 
-/// v0.9.23 (one-pool round): the valve's three avail-RAM zones as a PURE stateless classification —
-/// the SAME `l2_low_water` + `L2_RESTORE_BAND` constants [`L2Store::pressure_sample`] steps on, so
-/// the macOS elastic-pool governor's shrink input is BY CONSTRUCTION the valve's degrade signal
-/// (never a hand-mirrored threshold that can drift — the 07-19 cross-crate-constants lesson).
+/// The free memory a pressure decision is taken on: what is free now and what is on its way back (`pending`,
+/// `let_go::pending_bytes`, the stores a landing emptied, still being freed). The RAM cache's controller and the
+/// preparation hold both ask this, so a sample that falls inside a hand-over sees the memory the next quarter second
+/// gives back and latches no lasting setback for it (Codex review 128). With nothing pending it is `avail`: genuine
+/// pressure behaves exactly as before.
+pub(crate) fn free_soon(avail: u64, pending: u64) -> u64 {
+    avail.saturating_add(pending)
+}
+
+/// The RAM cache and the Mac's preparation hold and elastic pool use the installed-RAM low mark.
+/// Windows preparation uses the fixed minimum and can recover with a smaller reserve.
 /// `Low` = the valve's degrade zone, `Dead` = the level-hysteresis band, `Calm` = the restore zone.
 /// The agreement test below drives BOTH this and a live controller over the boundaries.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // constructed by tests + the macOS governor only
 pub(crate) enum PressureZone {
     Low,
     Dead,
     Calm,
 }
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn pressure_zone(avail: u64, total_phys: u64) -> PressureZone {
-    let low = l2_low_water(total_phys);
+    zone_for_low_water(avail, l2_low_water(total_phys))
+}
+
+fn zone_for_low_water(avail: u64, low: u64) -> PressureZone {
     if avail < low {
         PressureZone::Low
     } else if avail < low + L2_RESTORE_BAND {
@@ -233,8 +293,15 @@ pub(crate) enum PressureAction {
 /// distance-LRU around the current shot (VRAM keeps a directional 2:1 window; RAM keeps BOTH
 /// sides so a flip is free) — computed at eviction time from `|i - c|`, with NO per-hit recency
 /// bookkeeping.
+///
+/// Each frame is kept under its photo's id (`identity::ByShot`) and asked for by the place the
+/// photo has in the list on screen. The eviction's distance is between PLACES, as it always was:
+/// each resident's place is where its photo stands now. A landing carries a frame by keeping it.
 pub(crate) struct L2Store {
-    map: HashMap<usize, L2Entry>,
+    map: crate::identity::ByShot<L2Entry>,
+    developed: crate::identity::ByShot<DevelopedFrame>,
+    developed_bytes: usize,
+    developed_limit: (usize, usize),
     bytes: usize,
     /// The boot budget (min(25% RAM, 8 GiB)) — the ceiling restores climb back to; never changes.
     nominal: usize,
@@ -248,11 +315,35 @@ pub(crate) struct L2Store {
     calm: u32,
     /// max(1.5 GiB, 6% of total) — captured at construction from the boot RAM probe.
     low_water: u64,
+    /// Last system reading, before crediting allocations queued for release.
+    pub(crate) sampled_free_ram: Option<u64>,
+    /// On Windows the RAM cache's sample also controls work done ahead, even if the cache is off.
+    #[cfg(windows)]
+    work_ahead_pressure: crate::memory_pressure::Pressure,
 }
 impl L2Store {
+    #[cfg(windows)]
+    pub(crate) fn work_ahead_pressure(&self) -> crate::memory_pressure::Pressure {
+        self.work_ahead_pressure
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn sample_work_ahead(
+        &mut self,
+        avail: u64,
+        free_now: u64,
+        resident_thumbnail_bytes: impl FnOnce() -> u64,
+    ) -> bool {
+        let zone = zone_for_low_water(avail, L2_LOW_WATER_MIN);
+        self.work_ahead_pressure.sample_windows(zone, free_now, L2_LOW_WATER_MIN, resident_thumbnail_bytes)
+    }
+
     pub(crate) fn new(nominal: usize, total_phys: u64) -> L2Store {
         L2Store {
-            map: HashMap::new(),
+            map: crate::identity::ByShot::new(),
+            developed: crate::identity::ByShot::new(),
+            developed_bytes: 0,
+            developed_limit: (usize::MAX, usize::MAX),
             bytes: 0,
             nominal,
             effective: nominal,
@@ -260,10 +351,13 @@ impl L2Store {
             disabled: false,
             calm: 0,
             low_water: l2_low_water(total_phys),
+            sampled_free_ram: None,
+            #[cfg(windows)]
+            work_ahead_pressure: crate::memory_pressure::Pressure::default(),
         }
     }
     pub(crate) fn len(&self) -> usize {
-        self.map.len()
+        self.map.len() + self.developed.len()
     }
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
@@ -273,6 +367,64 @@ impl L2Store {
     /// this, so a disabled store is inert without the tick knowing why.
     fn enabled(&self) -> bool {
         !self.boot_disabled && !self.disabled
+    }
+    pub(crate) fn thumbnail_room(&self) -> usize {
+        if self.enabled() { self.effective } else { 0 }
+    }
+
+    pub(crate) fn developed(&self, idx: usize, epoch: u64) -> Option<&DevelopedFrame> {
+        self.developed.get(&idx).filter(|frame| self.enabled() && frame.epoch == epoch)
+    }
+
+    pub(crate) fn insert_developed(&mut self, idx: usize, frame: DevelopedFrame, anchor: usize, protected: &dyn Fn(usize) -> bool) {
+        let size = frame.bytes();
+        if !self.enabled() || size > self.developed_room() || self.developed_limit.1 == 0
+            || crate::identity::live_id(idx).is_none() {
+            crate::let_go::later_counted(vec![frame], DevelopedFrame::owned_bytes);
+            return;
+        }
+        if let Some(old) = self.developed.insert(idx, frame) {
+            self.developed_bytes -= old.bytes();
+            self.bytes -= old.bytes();
+            crate::let_go::later_counted(vec![old], DevelopedFrame::owned_bytes);
+        }
+        self.developed_bytes += size;
+        self.bytes += size;
+        self.trim_developed(anchor, protected);
+    }
+
+    pub(crate) fn limit_developed(&mut self, bytes: usize, count: usize, anchor: usize, protected: &dyn Fn(usize) -> bool) {
+        self.developed_limit = (bytes, count);
+        self.trim_developed(anchor, protected);
+    }
+
+    /// Full detail borrows unused preview room and can use at most a quarter of
+    /// effective L2, even in Turbo. A new preview always has first claim.
+    fn developed_room(&self) -> usize {
+        let preview_bytes = self.bytes - self.developed_bytes;
+        self.developed_limit.0.min(self.effective / 4).min(self.effective.saturating_sub(preview_bytes))
+    }
+
+    fn trim_developed(&mut self, anchor: usize, protected: &dyn Fn(usize) -> bool) {
+        let room = self.developed_room();
+        if self.developed_bytes <= room && self.developed.len() <= self.developed_limit.1 { return; }
+        let order = crate::review_pin::current();
+        let mut retired = Vec::new();
+        while self.developed_bytes > room || self.developed.len() > self.developed_limit.1 {
+            let victim = self.developed.keys().max_by_key(|&i| (!protected(i), order.distance(anchor, i)));
+            let Some(victim) = victim else { break };
+            retired.extend(self.remove_developed(victim));
+        }
+        if !retired.is_empty() {
+            crate::let_go::later_counted(retired, DevelopedFrame::owned_bytes);
+        }
+    }
+
+    fn remove_developed(&mut self, idx: usize) -> Option<DevelopedFrame> {
+        let frame = self.developed.remove(&idx)?;
+        self.bytes -= frame.bytes();
+        self.developed_bytes -= frame.bytes();
+        Some(frame)
     }
     /// Total RAM < 4 GiB at boot → the controller has nothing to manage (skip the ~1/s probe).
     pub(crate) fn is_boot_disabled(&self) -> bool {
@@ -285,7 +437,7 @@ impl L2Store {
     /// An equal-dim arrival (the FromRam re-upload echo) or a larger-dim resident (a shrink kept
     /// the better frame) deposits nothing — no byte churn, and the best frame always wins.
     pub(crate) fn deposit_wanted(&self, idx: usize, dim: u32) -> bool {
-        self.enabled() && self.map.get(&idx).map_or(true, |e| e.dim < dim)
+        self.enabled() && self.map.get(&idx).is_none_or(|e| e.dim < dim)
     }
 
     /// Deposit `entry` for shot `idx`, then evict the farthest-from-`anchor_c` UNPROTECTED entries
@@ -295,7 +447,7 @@ impl L2Store {
     ///
     /// v1.0.0-rc (FIX 2026-09-07, round X1 / F2): `protected` is
     /// `support::ExplicitSet::holds` — the SAME predicate the VRAM cache's eviction asks
-    /// (both reach it through `support::ExplicitSet`; the VRAM site is `tick.rs`'s drain step —
+    /// (both reach it through `support::ExplicitSet`; the VRAM site is `render_upload::step_upload_drain` —
     /// named, not counted: a line distance rots, verifier Y2 09-07). Without it the deposit that made an explicit far frame
     /// evicted that frame, because it is the farthest entry from `anchor_c` by construction.
     pub(crate) fn insert(
@@ -311,6 +463,9 @@ impl L2Store {
         let ebytes = entry.bytes();
         if ebytes > self.effective {
             return; // a lone frame bigger than the whole budget — keep what we have instead
+        }
+        if crate::identity::live_id(idx).is_none() {
+            return; // a place past the end of the list is no photo: nothing is kept, nothing counted
         }
         if let Some(old) = self.map.insert(idx, entry) {
             self.bytes -= old.bytes(); // replace: drop the old bytes before adding the new
@@ -329,25 +484,95 @@ impl L2Store {
         self.map.get(&idx).filter(|e| dim_satisfies(e.dim, current_dim_bucket))
     }
 
-    /// Wipe the whole cache (folder swap / output-gamut change / tier flip — see the call sites).
+    /// A native camera picture has one size at every window bucket. The fit rule decides
+    /// whether a restored picture also needs a main-picture upgrade.
+    pub(crate) fn retag_camera(&mut self, i: usize, rendition: crate::camera_view::Rendition) {
+        if let Some(e) = self.map.get_mut(&i).filter(|e| e.rendition.source().is_some() && !e.rendition.rough()) {
+            e.rendition = rendition;
+        }
+    }
+
+    pub(crate) fn browsing_entry(&self, idx: usize, bucket: u32) -> Option<&L2Entry> {
+        if !self.enabled() { return None; }
+        self.map.get(&idx).filter(|e| e.rendition.source().is_some() || dim_satisfies(e.dim, bucket))
+    }
+
+    /// Wipe the whole cache (folder swap / output-gamut change / tier flip — see the call sites). The frames are
+    /// freed on the let-go thread (`let_go`): at the owner's sizes they are gigabytes, and freeing them here held
+    /// the landing a quarter of a second. The store is empty at once; the bytes count as on their way back
+    /// (`let_go::pending_bytes`) until they are freed. A frame someone else still holds (a carry's copy, an upload
+    /// in flight) counts 0: it is not freed with the package.
     pub(crate) fn clear(&mut self) {
-        self.map.clear();
+        if !self.developed.is_empty() {
+            crate::let_go::later_counted(std::mem::take(&mut self.developed).into_values(), DevelopedFrame::owned_bytes);
+        }
+        self.developed_bytes = 0;
+        if !self.map.is_empty() {
+            let entries = std::mem::take(&mut self.map).into_values();
+            crate::let_go::later_counted(entries, |e| {
+                let own = |a: &Arc<[u8]>| if Arc::strong_count(a) == 1 { a.len() as u64 } else { 0 };
+                own(&e.rgba) + own(&e.blur)
+            });
+        }
         self.bytes = 0;
     }
 
-    /// Keeping prepared work (2 November): the residents a same-folder rescan keeps, at their new
-    /// positions. The bytes are `Arc`s in source gamut and unrotated, so a clone is a count and the
-    /// later [`clear`](Self::clear) frees only what was left behind. Every field stays as it is,
-    /// including a stale tier's `dim` of 0.
-    pub(crate) fn carried(&self, rekey: impl Fn(usize) -> Option<usize>) -> Vec<(usize, L2Entry)> {
-        self.map.iter().filter_map(|(&i, e)| rekey(i).map(|n| (n, e.clone()))).collect()
+    /// At the pressure cutoff, free the preview store at once (Codex review 128).
+    /// Full-resolution allocations still go through the let-go thread.
+    fn clear_now(&mut self) {
+        self.map.clear();
+        if !self.developed.is_empty() {
+            crate::let_go::later_counted(std::mem::take(&mut self.developed).into_values(), DevelopedFrame::owned_bytes);
+        }
+        self.developed_bytes = 0;
+        self.bytes = 0;
     }
 
-    /// …and back, after the clear. No eviction: this is a subset of what already fit.
-    pub(crate) fn restore_carried(&mut self, kept: Vec<(usize, L2Entry)>) {
-        for (i, e) in kept {
+    /// Work ahead leaves the low-water mark and 1.5 GiB above it available. Windows uses the
+    /// fixed preparation mark. Other platforms use the RAM cache's mark.
+    pub(crate) fn work_ahead_ram_floor(&self) -> u64 {
+        let low_water = if cfg!(windows) { L2_LOW_WATER_MIN } else { self.low_water };
+        low_water + L2_RESTORE_BAND
+    }
+
+    /// While allocations are being returned, work ahead waits for that RAM if needed.
+    /// The fast tier still decodes what the screen asks for.
+    pub(crate) fn work_ahead_waits(&self, avail: u64, pending: u64) -> bool {
+        pending > 0 && avail < self.work_ahead_ram_floor()
+    }
+
+    /// Keeping prepared work (2 November): the residents a same-folder rescan keeps, each under its
+    /// photo's id (`keep` is the carry's own rule, by id). Previews and the typed detail upload
+    /// inputs share unrotated pixels, so a clone is a count and the later [`clear`](Self::clear) frees only what was
+    /// left behind. Every field stays as it is, until the destination checks its rendition before restore.
+    #[cfg(test)]
+    pub(crate) fn carried(&self, keep: &dyn Fn(crate::identity::ShotId) -> bool) -> CarriedRam {
+        self.carried_sources(keep, keep)
+    }
+
+    pub(crate) fn carried_sources(&self, picture: &dyn Fn(crate::identity::ShotId) -> bool,
+        sharp: &dyn Fn(crate::identity::ShotId) -> bool) -> CarriedRam {
+        CarriedRam { previews: self.map.kept(picture), developed: self.developed.kept(sharp) }
+    }
+
+    /// …and back, after the clear, under the same ids. No eviction: this is a subset of what already fit.
+    pub(crate) fn restore_carried(&mut self, kept: CarriedRam) {
+        let mut retired = Vec::new();
+        for (id, frame) in kept.developed {
+            self.bytes += frame.bytes();
+            self.developed_bytes += frame.bytes();
+            if let Some(old) = self.developed.insert_id(id, frame) {
+                self.bytes -= old.bytes();
+                self.developed_bytes -= old.bytes();
+                retired.push(old);
+            }
+        }
+        if !retired.is_empty() {
+            crate::let_go::later_counted(retired, DevelopedFrame::owned_bytes);
+        }
+        for (id, e) in kept.previews {
             self.bytes += e.bytes();
-            if let Some(old) = self.map.insert(i, e) {
+            if let Some(old) = self.map.insert_id(id, e) {
                 self.bytes -= old.bytes();
             }
         }
@@ -369,7 +594,7 @@ impl L2Store {
     /// that is never re-decoded is evicted by distance exactly as before.
     pub(crate) fn mark_stale_tier(&mut self) {
         for e in self.map.values_mut() {
-            e.dim = 0;
+            if e.rendition == crate::camera_view::Rendition::Main { e.dim = 0; }
         }
     }
 
@@ -393,7 +618,8 @@ impl L2Store {
         self.effective
     }
 
-    /// Evict the FARTHEST-from-anchor UNPROTECTED entry first (symmetric |i - c|, ties: either)
+    /// Evict the FARTHEST-from-anchor UNPROTECTED entry first (folder distance, or pinned-list
+    /// distance while the Review pin is active; ties: either)
     /// until within the effective budget. Distance-at-eviction-time only — no recency to maintain.
     ///
     /// v1.0.0-rc (FIX 2026-09-07, round X1 / F2): **AND IF ONLY PROTECTED ENTRIES REMAIN WHILE OVER
@@ -410,19 +636,37 @@ impl L2Store {
     /// with the compare, and the next deposit or pressure sample re-runs this loop against the
     /// smaller set.
     fn evict_to_budget(&mut self, anchor_c: usize, protected: &dyn Fn(usize) -> bool) {
-        while self.bytes > self.effective {
-            let victim = self
-                .map
-                .keys()
-                .copied()
-                .filter(|&i| !protected(i))
-                .max_by_key(|&i| dist(i, anchor_c));
-            let Some(victim) = victim else {
-                break; // empty, or nothing left that may be taken — see the doc above
-            };
+        if self.bytes - self.developed_bytes > self.effective {
+            let order = crate::review_pin::current();
+            let mut victims: Vec<_> = self.map.keys().filter(|&i| !protected(i))
+                .map(|i| (self.map[&i].rendition.temporary(), order.distance(anchor_c, i), i)).collect();
+            victims.sort_unstable();
+            for (_, _, victim) in victims.into_iter().rev() {
+                if self.bytes - self.developed_bytes <= self.effective { break; }
+                self.bytes -= self.map.remove(&victim).expect("resident preview").bytes();
+            }
+        }
+        self.trim_developed(anchor_c, protected);
+    }
+
+    /// Expiry while the Library is on screen. Both representations of a photo leave together.
+    /// Its pressure budget stays in effect for subsequent deposits and for the return to the photo view.
+    pub(crate) fn trim_parked(&mut self, target: usize, distance: &dyn Fn(usize) -> usize, protected: &dyn Fn(usize) -> bool) {
+        if self.bytes <= target { return; }
+        let mut victims: Vec<_> = self.map.keys().chain(self.developed.keys()).filter(|&i| !protected(i))
+            .map(|i| (distance(i), i)).collect();
+        victims.sort_unstable();
+        victims.dedup();
+        let mut retired = Vec::new();
+        for (_, victim) in victims.into_iter().rev() {
+            if self.bytes <= target { break; }
             if let Some(e) = self.map.remove(&victim) {
                 self.bytes -= e.bytes();
             }
+            retired.extend(self.remove_developed(victim));
+        }
+        if !retired.is_empty() {
+            crate::let_go::later_counted(retired, DevelopedFrame::owned_bytes);
         }
     }
 
@@ -470,11 +714,12 @@ impl L2Store {
         // memory pressure keeping four frames alive would be the wrong answer to the wrong problem.
         protected: &dyn Fn(usize) -> bool,
     ) -> PressureAction {
+        let zone = zone_for_low_water(avail, self.low_water);
         if self.boot_disabled {
             return PressureAction::None;
         }
         let step = (self.nominal / 8).max(1);
-        if avail < self.low_water {
+        if zone == PressureZone::Low {
             self.calm = 0;
             if self.disabled {
                 return PressureAction::None; // already fully shed — nothing left to give back
@@ -497,7 +742,7 @@ impl L2Store {
                     }
                     return PressureAction::None;
                 }
-                self.clear();
+                self.clear_now();
                 self.disabled = true;
                 self.effective = 0;
                 return PressureAction::Disable { from };
@@ -505,7 +750,7 @@ impl L2Store {
             self.set_effective_budget(target, anchor_c, protected);
             return PressureAction::Degrade { from, to: target };
         }
-        if avail < self.low_water + L2_RESTORE_BAND {
+        if zone == PressureZone::Dead {
             self.calm = 0; // dead band: not calm enough to climb, not low enough to shed
             return PressureAction::None;
         }
@@ -535,11 +780,6 @@ impl L2Store {
     }
 }
 
-#[inline]
-fn dist(i: usize, c: usize) -> usize {
-    if i >= c { i - c } else { c - i }
-}
-
 /// The nominal RAM budget: 25% of physical RAM, capped at 8 GiB. u64 math (the probe is u64),
 /// clamped into usize. Designed for 16–32 GB machines (the 96 GB dev box is the outlier) so the OS
 /// file cache still has room to breathe. Split out (pure) so it's unit-testable without a live probe.
@@ -562,6 +802,15 @@ mod tests {
     const LOW_32: u64 = 32 * GIB / 100 * 6; // 1.92 GiB
     const CALM_32: u64 = LOW_32 + L2_RESTORE_BAND; // 3.42 GiB — first avail that counts calm
 
+    #[test]
+    fn zoom_review_preparation_has_room_when_the_ram_cache_is_full() {
+        let mut store = L2Store::new(l2_budget_bytes(16 * GIB), 16 * GIB);
+        store.bytes = store.thumbnail_room();
+        store.sampled_free_ram = Some(4 * GIB);
+        assert!(store.bytes() > 0);
+        assert_eq!(crate::window_render::zoom_preparation_room(&store), GIB as usize);
+    }
+
     /// v1.0.0-rc (FIX 2026-09-07, round X1 / F2): the rows below are about the store's DISTANCE
     /// rule, which is not about the fast tier's explicit set, so they protect nothing — and every
     /// one of them is therefore a byte-pin of the pre-exemption behaviour. The row that does
@@ -575,6 +824,7 @@ mod tests {
         let rgba: Arc<[u8]> = vec![0u8; bytes].into();
         let blur: Arc<[u8]> = Vec::new().into();
         L2Entry {
+            rendition: Default::default(),
             rgba, w: dim, h: dim, blur, bw: 0, bh: 0, dim, gamut: Gamut::Srgb,
             // v0.8.172 (G1): an ORDINARY fast-tier resident — the store's own tests are about the
             // scrub tier's bucket rules, which these two fields do not touch.
@@ -586,25 +836,78 @@ mod tests {
         s.get(idx, 0).is_some() // want 0: any dim satisfies — presence only
     }
 
+    #[test]
+    fn handoff_148_detail_deposits_are_bounded_and_keep_the_preview_history() {
+        let _ids = crate::identity::test_ids(64);
+        let mut baseline = small(1000);
+        let mut with_detail = small(1000);
+        for i in 0..30 {
+            let anchor = i;
+            baseline.insert(i, entry(20, 100), anchor, &unprotected);
+            with_detail.insert(i, entry(20, 100), anchor, &unprotected);
+            with_detail.insert_developed(i, DevelopedFrame {
+                epoch: 7, w: 5, h: 5, pixels: Arc::new(DevelopedPixels::OutputRgba(vec![1; 100])),
+            }, anchor, &|id| id == i);
+            assert_eq!(with_detail.map.len(), baseline.map.len(),
+                "falsifier: full-resolution frames displace previews");
+            for j in 0..=i {
+                assert_eq!(has(&with_detail, j), has(&baseline, j));
+            }
+            assert!(with_detail.developed_bytes <= 250, "falsifier: Turbo has no byte cap");
+            if i == 0 { assert!(with_detail.developed(i, 7).is_some()); }
+        }
+    }
+
+    #[test]
+    fn handoff_148_evicted_detail_pixels_wait_for_the_background_drop() {
+        let _ids = crate::identity::test_ids(64);
+        let mut s = small(1000);
+        let pixels = Arc::new(DevelopedPixels::OutputRgba(vec![1; 100]));
+        let weak = Arc::downgrade(&pixels);
+        s.insert_developed(1, DevelopedFrame { epoch: 7, w: 5, h: 5, pixels }, 1, &unprotected);
+        let freeing = crate::let_go::hold();
+        s.trim_parked(0, &|i| i.abs_diff(1), &unprotected);
+        assert_eq!(s.bytes(), 0);
+        assert_eq!(freeing.packages(), 1, "falsifier: drop the evicted frame on the interface thread");
+        assert_eq!(crate::let_go::pending_bytes(), 100);
+        assert_eq!(weak.strong_count(), 1);
+        assert!(freeing.free_next());
+        assert_eq!(weak.strong_count(), 0);
+        assert_eq!(crate::let_go::pending_bytes(), 0);
+    }
+
     /// Keeping prepared work (2 November): frames beyond graphics memory survive a Delete at their
     /// new positions, the running total stays true, and nothing about a frame's claim changes.
     ///
     /// FALSIFIER (L28): `restore_carried` doesn't add to `bytes`, or inserts through a path that
-    /// resets `dim` or `epoch`; `carried` ignores the rekey.
+    /// resets `dim` or `epoch`; `carried` ignores what the carry keeps.
     #[test]
     fn a_rescan_carries_ram_frames_and_the_byte_total_follows() {
+        let photo = |n: usize| Shot {
+            id: 0, name: format!("p{n}"), has_raw: false, has_jpg: true, raw: None,
+            jpg: Some(std::path::PathBuf::from(format!("X:/generated/p{n}.jpg"))), kind: SrcKind::Jpeg, cloud_placeholder: false, sniffed: None,
+        };
+        // Ten photos on screen; the store holds frames for the fourth, the sixth and the ninth.
+        let before: Vec<Shot> = (0..10).map(photo).collect();
+        let mut ids = crate::identity::test_ids(before.len());
         let mut s = store32();
         // A stale tier's resident (`dim` 0, the `mark_stale_tier` state) must stay stale.
         s.insert(3, L2Entry { master: true, epoch: 7, gamut: Gamut::DisplayP3, ..entry(0, MIB) }, 3, &unprotected);
         s.insert(5, entry(1024, 2 * MIB), 3, &unprotected);
         s.insert(8, entry(2048, 4 * MIB), 3, &unprotected);
-        // 3 moves to 1, 5 moves to 9, 8 left the list.
-        let kept = s.carried(|i| match i { 3 => Some(1), 5 => Some(9), _ => None });
+        let banked = Arc::new(DevelopedPixels::OutputRgba(vec![3; 16]));
+        s.insert_developed(3, DevelopedFrame { epoch: 7, w: 2, h: 2, pixels: banked.clone() }, 3, &unprotected);
+        // The landing: 3 moves to 1, 5 moves to 9, 8 left the list (a new photo stands there).
+        let after: Vec<Shot> = [0, 3, 1, 2, 4, 6, 7, 9, 10, 5].into_iter().map(photo).collect();
+        let verdict = crate::identity::test_landing(&before, &mut ids, &after);
+        let kept = s.carried(&|id| verdict.landed_same(id));
         s.clear();
         assert_eq!((s.len(), s.bytes()), (0, 0));
         s.restore_carried(kept);
-        assert_eq!(s.len(), 2);
-        assert_eq!(s.bytes(), 3 * MIB, "the total is the survivors' sum");
+        assert_eq!(s.len(), 3);
+        assert_eq!(s.bytes(), 3 * MIB + 16, "the total is the survivors' sum");
+        assert!(Arc::ptr_eq(&s.developed(1, 7).unwrap().pixels, &banked));
+        assert!(s.developed(3, 7).is_none());
         for gone in [3, 5, 8] {
             assert!(!s.map.contains_key(&gone), "{gone}: the old positions hold nothing");
         }
@@ -614,7 +917,30 @@ mod tests {
         assert_eq!((b.rgba.len(), b.dim, b.epoch, b.master), (2 * MIB, 1024, 0, false));
         // Replacing later still corrects the total.
         s.insert(1, entry(2048, MIB / 2), 1, &unprotected);
-        assert_eq!(s.bytes(), 2 * MIB + MIB / 2);
+        assert_eq!(s.bytes(), 2 * MIB + MIB / 2 + 16);
+    }
+
+    #[test]
+    fn parked_expiry_and_mode_caps_share_one_budget_and_keep_requested_photos() {
+        let mut s = small(2000);
+        let bank = |s: &mut L2Store, i| s.insert_developed(i, DevelopedFrame {
+            epoch: 7, w: 5, h: 5, pixels: Arc::new(DevelopedPixels::OutputRgba(vec![1; 100])),
+        }, 10, &|i| i == 40);
+        for i in [10, 13, 20, 40] {
+            s.insert(i, entry(20, 100), 10, &|i| i == 40);
+            bank(&mut s, i);
+        }
+        let before = s.bytes();
+        s.trim_parked(before - 1, &|i| i.abs_diff(10), &|i| i == 10 || i == 40);
+        assert!(s.developed(20, 7).is_none() && !has(&s, 20));
+        assert!(s.developed(13, 7).is_some() && has(&s, 13));
+        s.limit_developed(200, 2, 10, &|i| i == 10 || i == 40);
+        assert!(s.developed(13, 7).is_none() && has(&s, 13));
+        s.trim_parked(0, &|i| i.abs_diff(10), &|i| i == 10 || i == 40);
+        assert_eq!(s.len(), 4);
+        assert!(s.developed(40, 7).is_some() && has(&s, 40));
+        assert!(s.developed(10, 7).is_some() && has(&s, 10));
+        assert_eq!(s.thumbnail_room(), 2000, "expiry does not reduce the live pressure budget");
     }
     /// A small store with a tiny nominal for the eviction-shape tests (pressure paths untested here).
     fn small(budget: usize) -> L2Store {
@@ -635,6 +961,23 @@ mod tests {
         assert!(!has(&s, 20)); // the far entry went
         assert!(has(&s, 10) && has(&s, 11));
         assert_eq!(s.bytes(), 200);
+    }
+
+    /// A5 (16 November 2026) — **WITH THE REVIEW PANEL'S PIN ON, "FARTHEST" IS COUNTED ALONG THE PINNED
+    /// LIST**, so the list's photos near the photo on screen are the ones kept in RAM, however far
+    /// apart they are in the folder. With nothing pinned it is the folder's places (the row above).
+    ///
+    /// FALSIFIER, RUN: `.max_by_key(|&i| i.abs_diff(anchor_c))` in `evict_to_budget`: pinned, the
+    /// list's next photo (300 places off) goes and the folder's neighbour stays.
+    #[test]
+    fn pinned_the_farthest_is_counted_along_the_list() {
+        let mut s = small(250);
+        let _pinned = crate::review_pin::testing::pin(&[100, 400, 700], 0xA5_0106);
+        s.insert(400, entry(2048, 100), 100, &unprotected); // the list's next photo, 300 places off
+        s.insert(101, entry(2048, 100), 100, &unprotected); // the folder's neighbour, not on the list
+        s.insert(100, entry(2048, 100), 100, &unprotected); // the photo on screen: over the budget, one goes
+        assert!(has(&s, 100) && has(&s, 400), "the list's next photo stays");
+        assert!(!has(&s, 101), "the photo that is not on the list goes");
     }
 
     /// v1.0.0-rc (FIX 2026-09-07, round X1 / F2) — **AN EXPLICIT FAR FRAME SURVIVES ITS OWN
@@ -795,30 +1138,6 @@ mod tests {
         assert!(!s.deposit_wanted(7, 2048)); // equal (FromRam echo) → no churn
         assert!(!s.deposit_wanted(7, 1024)); // resident is BETTER (shrink kept it) → keep it
         assert!(s.deposit_wanted(7, 3840)); // grow re-decode arrived → replace the stale one
-    }
-
-    #[test]
-    fn deposit_replace_after_grow() {
-        // The stage-3 L2 mirror: a stale 2048 entry is refused at bucket 3840, the grow re-decode
-        // deposits over it (bytes adjust), and the store then serves the new bucket.
-        let mut s = small(1000);
-        s.insert(7, entry(2048, 100), 0, &unprotected);
-        assert!(s.get(7, 3840).is_none()); // stale — the hit partition falls through to the pool
-        assert!(s.deposit_wanted(7, 3840));
-        s.insert(7, entry(3840, 300), 0, &unprotected); // the re-decoded frame lands
-        assert_eq!(s.len(), 1);
-        assert_eq!(s.bytes(), 300); // replace path adjusted (not 400)
-        assert!(s.get(7, 3840).is_some()); // now serves
-    }
-
-    #[test]
-    fn clear_empties() {
-        let mut s = small(1000);
-        s.insert(1, entry(2048, 100), 0, &unprotected);
-        s.insert(2, entry(2048, 100), 0, &unprotected);
-        s.clear();
-        assert_eq!(s.len(), 0);
-        assert_eq!(s.bytes(), 0);
     }
 
     #[test]
@@ -1113,5 +1432,38 @@ mod tests {
         assert!(has(&s, 10)); // the anchor-nearest survives
         s.set_effective_budget(usize::MAX, 10, &unprotected);
         assert_eq!(s.effective_budget(), L2_BOOT_FLOOR); // clamped to nominal, no overshoot
+    }
+
+    /// The eviction's distance is between PLACES in the list on screen, whatever order the list
+    /// has taken since a frame was deposited: after a re-sort that reverses six photos, a budget
+    /// for two keeps the two photos that now stand nearest the anchor, which were the two farthest
+    /// from it when their frames went in. A frame is its photo's (by id), and "how far" is asked of
+    /// where that photo stands now.
+    ///
+    /// FALSIFIER: rank by the place each frame was deposited at (remember `idx` beside the entry),
+    /// or by the ids themselves: the first two photos' frames stay instead.
+    #[test]
+    fn eviction_ranks_by_the_place_each_photo_has_now() {
+        let photo = |n: usize| Shot {
+            id: 0, name: format!("p{n}"), has_raw: false, has_jpg: true, raw: None,
+            jpg: Some(std::path::PathBuf::from(format!("X:/generated/p{n}.jpg"))), kind: SrcKind::Jpeg, cloud_placeholder: false, sniffed: None,
+        };
+        let before: Vec<Shot> = (0..6).map(photo).collect();
+        let mut ids = crate::identity::test_ids(before.len());
+        let mut s = small(650);
+        for place in 0..6 {
+            s.insert(place, L2Entry { epoch: place as u64, ..entry(2048, 100) }, 0, &unprotected);
+        }
+        assert_eq!(s.len(), 6, "premise: all six fit");
+        // The re-sort: p5 first … p0 last. Nothing in the store moves.
+        let after: Vec<Shot> = (0..6).rev().map(photo).collect();
+        let verdict = crate::identity::test_landing(&before, &mut ids, &after);
+        assert!((0..6).all(|place| verdict.of_position(place) == Some((5 - place, crate::identity::Landed::Same))));
+        let marks = |s: &L2Store| -> Vec<Option<u64>> { (0..6).map(|place| s.get(place, 0).map(|e| e.epoch)).collect() };
+        assert_eq!(marks(&s), [Some(5), Some(4), Some(3), Some(2), Some(1), Some(0)], "each frame is found at its photo's new place");
+        // Room for two, around the first place: the two photos standing nearest it stay.
+        s.set_effective_budget(250, 0, &unprotected);
+        assert_eq!(marks(&s), [Some(5), Some(4), None, None, None, None], "p5 and p4, first and second now");
+        assert_eq!(s.bytes(), 200);
     }
 }

@@ -231,7 +231,7 @@ impl PhotoDecoder {
 
     /// v0.8.171 (HEIC SPEED PRIORITY) — [`Self::decode`] that may STOP EARLY.
     ///
-    /// `superseded` is asked between tile chunks (see [`DecodeSession::decode_tiles_streaming`]) and
+    /// `superseded` is asked between tiles (see [`DecodeSession::decode_tiles_streaming`]) and
     /// a `true` abandons the photo: the session is checked back in clean, the canvas is dropped, and
     /// nothing downstream of the assembly runs at all — no NV12→RGB pass over the mosaic, no crop,
     /// no rotate, no resample, no readback. The caller gets [`PhotoRun::Superseded`], which is NOT a
@@ -356,6 +356,24 @@ impl PhotoDecoder {
         out: FinishOut,
         superseded: &mut dyn FnMut() -> bool,
     ) -> Result<PhotoRun<PhotoRgb>, HwDecError> {
+        let asm = self.asm.clone();
+        let result = falcon_gpu::heic::checked_assembly(asm.device(), || {
+            self.decode_on_device(src, scale_to, how, fault, out, superseded)
+        });
+        result.map_err(|e| {
+            if falcon_decode::is_oom(&e) { HwDecError::NoRoom } else { HwDecError::Assembly(e.to_string()) }
+        })?
+    }
+
+    fn decode_on_device(
+        &mut self,
+        src: &TileSource,
+        scale_to: Option<u32>,
+        how: Submission,
+        fault: AssemblyFault,
+        out: FinishOut,
+        superseded: &mut dyn FnMut() -> bool,
+    ) -> Result<PhotoRun<PhotoRgb>, HwDecError> {
         let mut geom = geometry(src)?;
         if fault == AssemblyFault::DropRotation {
             geom.rot_quarters = 0;
@@ -390,19 +408,18 @@ impl PhotoDecoder {
             };
             match how {
                 Submission::Pipelined => {
-                    // v0.8.171: an ABORT returns from here with the canvas still a local. Dropping
-                    // it is the whole of the cleanup — it is created per call (never cached, never
-                    // shared, nothing outside this frame can observe it), so a partially written
-                    // mosaic costs its own VRAM until the assembly device's next poll and costs
-                    // correctness nothing. What the early return SKIPS is the expensive half:
-                    // `finish_out`'s NV12→RGB kernel over the whole mosaic, the crop, the rotate,
-                    // the resample, and the banded readback across the bus.
-                    match self.session.decode_tiles_streaming(
+                    // Submit queued texture writes even on an early return. Otherwise
+                    // their staging memory can outlive this job until the next photo.
+                    let run = self.session.decode_tiles_streaming(
                         &src.params,
                         &src.tiles,
                         place,
                         superseded,
-                    )? {
+                    );
+                    if !matches!(run, Ok(TileRun::Complete)) {
+                        asm.queue().submit([]);
+                    }
+                    match run? {
                         TileRun::Complete => {}
                         TileRun::Aborted { done, total } => {
                             return Ok(PhotoRun::Superseded { done, total })
@@ -428,7 +445,9 @@ impl PhotoDecoder {
         let (rgb, w, h) = self
             .asm
             .finish_out(&canvas, params.siting, params.coeffs(), ow, oh, out)
-            .map_err(|e| HwDecError::Assembly(e.to_string()))?;
+            .map_err(|e| {
+                if falcon_decode::is_oom(&e) { HwDecError::NoRoom } else { HwDecError::Assembly(e.to_string()) }
+            })?;
         self.last_split = (decode_ms, t1.elapsed().as_secs_f64() * 1e3);
         Ok(PhotoRun::Done(PhotoRgb { rgb, w, h }))
     }

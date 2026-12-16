@@ -1,17 +1,19 @@
-// v0.9.5 (ui.rs extraction series): the right-click context-menu pieces (MenuItem,
-// MenuSep) extracted VERBATIM from the slint! macro in src/ui.rs. `export` added —
-// they were macro-file-local.
+// The right-click context-menu pieces (MenuItem, MenuSep, the menu's subject header).
 
 import { Theme } from "theme.slint";
-import { Chip } from "widgets.slint";
-import { AaHairline, RotateGlyph, RotateGlyphCCW } from "glyphs.slint";
+import { Chip, ChipRole } from "widgets.slint";
+import { AaHairline, MenuGlyph, OrderLanesGlyph, OrderMergedGlyph, PhotoViewGlyph, LibraryViewGlyph } from "glyphs.slint";
 
     // A single row in the right-click context menu (hover-highlit, design-system styled).
     export component MenuItem inherits Rectangle {
         in property <bool> edge-to-edge: false;
         in property <string> text;
         in property <bool> enabled: true;   // false → dimmed + inert (e.g. Copy RAW with no RAW)
-        in property <int> icon: 0;          // v0.8.1: 0 none / 1 rotate CW / 2 rotate CCW — vector, left of the label (Path-icon grammar)
+        in property <int> icon: 0;          // v0.8.1: 0 none / 1 rotate CW / 2 rotate CCW — vector, left of the label (Path-icon grammar). IC2 (14 November 2026): `MenuGlyph`'s kinds (glyphs.slint lists them)
+        // IC3 (the owner, 14 November 2026: "always use with icons version"): the photo and Review-tile menus keep
+        // the icon column on every row, so every label starts at the same place (x 35); a row with no drawing yet
+        // passes `icon-slot: true` and leaves the column empty. Menus with no drawn icons (sort, language, Open)
+        // keep today's rows.
         in property <string> shortcut;      // v0.8.28: OPTIONAL trailing shortcut-peek chip label ("Del", "Shift+R", …); "" → no chip (mirrors the leading-icon slot)
         in property <bool> checked: false;  // v0.8.49: marks the ACTIVE sort method/direction — accent label, geometry untouched (a leading glyph would shift the label; colour-only keeps the no-shift contract)
         // v0.8.163 (§7 item 3, OWNER RULING): "when multiple images are selected, the context menu
@@ -20,8 +22,40 @@ import { AaHairline, RotateGlyph, RotateGlyphCCW } from "glyphs.slint";
         // the h-stretch:1 cell, so a wider glyph run absorbs into the slack, and the 200px budget
         // in this 224px menu holds "Un-reject 9999" at 700 with room over).
         in property <bool> bold: false;
+        // THE NEW GLASS'S TIGHTER ROWS (the owner: "rows 26 high, 2 px apart; the name row and the rating row 30";
+        // `menu_glass.py`, TIGHTER): true = 26 px, false (legacy blur) = 30 px. It follows the look
+        // (`Theme.new-glass`), so a menu's rows pass nothing; a host passes it only to hold a row to one look (a test
+        // fixture; the Mac probe's popup). The same for `MenuSep` and `MenuHeader` below.
+        in property <bool> tight: Theme.new-glass;
+        // IC13 (14 November 2026): the row's icon takes the icon white with the new glass's rows (`tight`), the icon
+        // grey otherwise, unless a host says otherwise.
+        in property <bool> on-glass: root.tight;
+        // CL3 (14 November 2026, "35 % everywhere"): a switched-off row draws its label and icon at 35 % of their
+        // usual inks (was the third grey).
+        // The Flag row (the owner, 14 November 2026, "Blue and filled"): while the photo is flagged the row's icon is
+        // blue with its pennant filled, matching the blue word (`checked`). False = the row's icon ink, unfilled.
+        in property <bool> icon-on: false;
+        // MN7 B (the owner, 15 November 2026): the Reject row while the photo is rejected: a red word and a red filled
+        // icon, drawn as board 12's option B (the lid filled, the body in lines, no handle). False = as before.
+        in property <bool> danger-on: false;
+        property <color> icon-ink: root.danger-on ? Theme.danger : root.icon-on ? Theme.accent : root.on-glass ? Theme.icon-glass : Theme.icon;
+        out property <color> row-icon: root.enabled ? root.icon-ink : root.icon-ink.with-alpha(0.35);
+        out property <brush> row-icon-fill: root.icon-on || root.danger-on ? root.row-icon : transparent;
+        out property <color> label-ink: root.danger-on ? Theme.danger : root.checked ? Theme.accent : (root.enabled ? Theme.text : Theme.text.with-alpha(0.35));
+        in property <bool> icon-slot: root.icon > 0;
+        // B3 (18 November 2026; the owner's menu A1): the Sort menu's two order rows draw the order's icon in the icon
+        // column (14 px at x 13, the words at x 35) in the words' own ink (`label-ink`, so the marked row's icon is
+        // marked with its words): 1 folder by folder, 2 merged. 0 (every other row): nothing, as before.
+        in property <int> order-icon: 0;
+        // The folder menu's two views share a chip where a shortcut stands: `Chip`'s `view` role holding the
+        // title bar's icon at 0.8 of its own size and stroke, in the accent.
+        in property <bool> photo-chip: false;
+        in property <bool> library-chip: false;
         callback clicked;
-        height: 30px;
+        // A right click on the row (the list behind the folder row's "…": a right click on a folder copies its path, as
+        // on its name in the row). Nothing listens on the other menus' rows.
+        callback right-clicked;
+        height: root.tight ? 26px : 30px;
         // v0.8.40 (FIX 1): the wash is the FULL item cell again and the menu BODY's padding drops to 3px
         // — the user-annotated rule ("3px all sides, not a huge spacing"): glass-edge -> wash = 3px on
         // every side AND wash -> wash = 3px (the body's 3px item spacing). The v0.8.29 inner 3px-inset
@@ -35,8 +69,29 @@ import { AaHairline, RotateGlyph, RotateGlyphCCW } from "glyphs.slint";
         // USER-FLAGGED: revert to `Theme.radius - 3px` if arithmetic wins the feel test.
         // Label/glyph/chip layout + the full-cell TouchArea untouched (the v0.8.1 no-shift contract).
         border-radius: root.edge-to-edge ? 0px : Theme.radius-ctrl;
-        background: (root.enabled && ta.has-hover) ? Theme.hover : transparent;
-        animate background { duration: Theme.anim; easing: ease; }
+        // An enabled row lights up immediately under the pointer (Theme.menu-appear).
+        // Its highlight fades over 30 ms on exit or disable (Theme.menu-fade).
+        // The Rating row's stars keep their own animation.
+        // THE ANIMATION IS ON THE ROW'S OWN PROPERTY `light`, NEVER ON `background` ITSELF: an `animate` on a property
+        // this component inherits (`background` is `Rectangle`'s), written on the component's top element, makes the
+        // interface compiler paste a whole copy of the component into every place that uses it (Slint 1.17,
+        // `component_requires_inlining`). Until 16 December 2026 that was 27 copies of this row and about 2.7 MB of
+        // the Windows program (pitfalls: "An animation on a component's top element copied the component").
+        // A row kept made while its menu is hidden (`kept`: the title bar's folder menu's action rows, `MenuPanel`'s
+        // footer; lag12, 2 December 2026) draws its wash on a part made at each showing (`live`: the menu shows), so a
+        // wash under the pointer at a closing never shows at the next opening: each time the menu opens, a new wash
+        // reads the current hover state and carries no colour from the previous opening. Every other row: the row's
+        // own background, as always.
+        in property <bool> kept: false;
+        in property <bool> live: true;
+        property <color> light: (!root.kept && root.enabled && ta.has-hover) ? Theme.hover : transparent;
+        animate light { duration: (root.enabled && ta.has-hover) ? Theme.menu-appear : Theme.menu-fade; easing: ease; }
+        background: root.light;
+        if root.kept && root.live : wash := Rectangle {
+            border-radius: root.border-radius;
+            background: (root.enabled && ta.has-hover) ? Theme.hover : transparent;
+            animate background { duration: (root.enabled && ta.has-hover) ? Theme.menu-appear : Theme.menu-fade; easing: ease; }
+        }
         // v0.8.95 (v0.8.94-audit V1/V5/V6): the row's RENDERED enabled state, made observable. A
         // MenuItem's `enabled` is otherwise only visible as a text colour, which no test can read —
         // so "this command is greyed on the surface that owns it" was an unpinnable claim, and C21
@@ -62,12 +117,13 @@ import { AaHairline, RotateGlyph, RotateGlyphCCW } from "glyphs.slint";
             // v0.8.1: optional leading glyph (rotate CW / CCW). A false `if` contributes NO child,
             // so with icon==0 the layout has a single child and its spacing never applies → the
             // label stays at padding-left 10px, identical to every text-only entry (no shift).
-            if root.icon == 1 : VerticalLayout { alignment: center; RotateGlyph {
-                tint: root.enabled ? Theme.text-dim : Theme.text-mute; width: 14px; height: 14px; } }
-            if root.icon == 2 : VerticalLayout { alignment: center; RotateGlyphCCW {
-                tint: root.enabled ? Theme.text-dim : Theme.text-mute; width: 14px; height: 14px; } }
+            // IC2 / IC4 (14 November 2026): the row's icon, 14 px (rotate: option 1, an open arc with an open head).
+            if root.icon-slot : VerticalLayout { alignment: center; MenuGlyph {
+                kind: root.icon; tint: root.row-icon; fill-tint: root.row-icon-fill; filled: root.icon-on || root.danger-on; width: 14px; height: 14px; } }
+            if root.order-icon == 1 : VerticalLayout { alignment: center; OrderLanesGlyph { tint: root.label-ink; } }
+            if root.order-icon == 2 : VerticalLayout { alignment: center; OrderMergedGlyph { tint: root.label-ink; } }
             Text {
-                text: root.text; color: root.checked ? Theme.accent : (root.enabled ? Theme.text : Theme.text-mute); font-size: Theme.font-md;
+                text: root.text; color: root.label-ink; font-size: Theme.font-md;
                 font-weight: root.bold ? 700 : 400; // v0.8.163 (§7 item 3): the plural rows only
                 vertical-alignment: center; horizontal-stretch: 1;
             }
@@ -80,8 +136,28 @@ import { AaHairline, RotateGlyph, RotateGlyphCCW } from "glyphs.slint";
                 // hand-rolled pill (18px well + hairline, text-mute font-sm/600, hug+12px).
                 Chip { text: root.shortcut; }
             }
+            if root.photo-chip || root.library-chip : VerticalLayout { alignment: center;
+                Chip {
+                    role: ChipRole.view;
+                    if root.photo-chip : PhotoViewGlyph {
+                        width: 14.4px; height: 14.4px; line: Theme.icon-stroke * 0.8;
+                        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                        tint: Theme.accent;
+                    }
+                    if root.library-chip : LibraryViewGlyph {
+                        width: 17.6px; height: 17.6px; line: 0.8px;
+                        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                        tint: Theme.accent;
+                    }
+                }
+            }
         }
-        ta := TouchArea { clicked => { if (root.enabled) { root.clicked(); } } }
+        ta := TouchArea {
+            clicked => { if (root.enabled) { root.clicked(); } }
+            pointer-event(e) => {
+                if (root.enabled && e.button == PointerEventButton.right && e.kind == PointerEventKind.up && self.has-hover) { root.right-clicked(); }
+            }
+        }
     }
 
     // ── v0.8.191 (H8, the app-wide hairline sweep). ──────────────────────────────────
@@ -95,8 +171,14 @@ import { AaHairline, RotateGlyph, RotateGlyphCCW } from "glyphs.slint";
     // view. An anti-aliased stroke is the same drawing at every offset.
     export component MenuSep inherits Rectangle {
         in property <length> extra-inset: 0px;
-        height: 7px;
-        AaHairline { y: 3px; x: 4px + root.extra-inset; height: 1px; width: parent.width - 8px - 2 * root.extra-inset; tint: Theme.divider; }
+        // The new glass's rows (`tight`, from the look as `MenuItem`'s): the separator's slot is 6 px, the line at 2.5
+        // (A2, 5b row 9 C: every row stays on whole screen pixels at 150 %). False = 7 / 3.
+        in property <bool> tight: Theme.new-glass;
+        // Glass trial, stage 5c: HAIRLINE 30 on the menu's glass (the host passes its `GlassPanel`'s `rule-ink`,
+        // which is today's divider whenever the glass is not drawn). Unset = today's divider.
+        in property <brush> tint: Theme.divider;
+        height: root.tight ? 6px : 7px;
+        sepline := AaHairline { y: root.tight ? 2.5px : 3px; x: 4px + root.extra-inset; height: 1px; width: parent.width - 8px - 2 * root.extra-inset; tint: root.tint; }
     }
 
     // ── v0.8.158 (B1a, OWNER RULING Q31): THE MENU'S SUBJECT, AT THE TOP OF THE MENU. ────────────
@@ -110,11 +192,8 @@ import { AaHairline, RotateGlyph, RotateGlyphCCW } from "glyphs.slint";
     // slightly better visibility; and the EXIF panel's filename is CLICKABLE (copies the name) —
     // the menu header does the same."
     //
-    // SO THE v0.8.158 RATIONALE BELOW IS SUPERSEDED, and it is worth saying exactly how. It argued
-    // that a header which lights up under the pointer "promises a click it does not have"; the
-    // ruling gives it the click, so the promise is now kept and the hover feedback is the
-    // signifier for it. What survives from that note is the OTHER half — the PLURAL header
-    // ("[n] images") has no single name to copy, so it stays exactly what it was: no TouchArea, no
+    // THE SINGLE-PHOTO HEADER HAS THE CLICK, so its hover feedback is the signifier of a click it
+    // really has. The PLURAL header ("[n] images") has no single name to copy: no TouchArea, no
     // hover, no accessible role. `clickable` is that split, stated by the call site.
     //
     // THE CLICK IS THE EXIF PANEL'S, MIRRORED: the hit area hugs the RENDERED name (never the
@@ -127,10 +206,9 @@ import { AaHairline, RotateGlyph, RotateGlyphCCW } from "glyphs.slint";
     // surprise. L39 holds trivially: this arm INVOKES and does nothing else.
     //
     // GEOMETRY is the "Rating" label row's, verbatim (32px tall, 10px left / 8px right insets,
-    // Theme.space-1h spacing) — that row is what this one replaces at the top of both menus, so
-    // neither menu's rhythm moves. The TEXT tier is now the MENU BODY's (`Theme.font-md`, the size
-    // every MenuItem label renders at) at weight 700, per the ruling: consistency with the rows
-    // below it, and the bold carries the visibility the 15px title tier used to.
+    // Theme.space-1h spacing), so the menus' rhythm is one. The TEXT tier is the MENU BODY's
+    // (`Theme.font-md`, the size every MenuItem label renders at) at weight 700, per the ruling:
+    // consistency with the rows below it, and the bold carries the visibility.
     //
     // L5 (widest state): the menus are 224px wide, less 2x3px body padding, less this row's 10+8px
     // insets = 200px for the name. `overflow: elide` is the app's ONE elision convention for a
@@ -145,8 +223,13 @@ import { AaHairline, RotateGlyph, RotateGlyphCCW } from "glyphs.slint";
         // owns this predicate (it is the same `ctx-plural` the header STRING is composed from,
         // published by `on_ctx_populate`), so the words and the affordance cannot disagree.
         in property <bool> clickable: false;
+        // The new glass's rows (`tight`, from the look as `MenuItem`'s): the name row is 30 px, and the name sits centred between the menu's top edge and
+        // the first line (the owner's "old defect"). With the body's 2 px padding and gaps and the 5 px
+        // separator slot, that line's top is 2 + 30 + 2 + 2 = 36 px down, so the name's middle belongs at 18,
+        // one pixel below the row's own middle (2 + 15 = 17). False = 32 px, the name in the row's middle.
+        in property <bool> tight: Theme.new-glass;
         callback clicked;
-        height: 32px;
+        height: root.tight ? 30px : 32px;
         // …and it announces what it is, in MenuItem's own grammar (v0.8.95): the ROLE is constant
         // (Slint requires it — `accessible-role` must be a constant expression, which is exactly
         // why MenuItem states inertness through `accessible-enabled` rather than through the role)
@@ -160,7 +243,8 @@ import { AaHairline, RotateGlyph, RotateGlyphCCW } from "glyphs.slint";
             padding-left: Theme.space-2h + root.extra-inset; padding-right: 8px + root.extra-inset; spacing: Theme.space-1h;
             Rectangle {
                 horizontal-stretch: 1;
-                // The EXIF panel's `nmta`, verbatim: declared BEFORE the label so the label paints
+                // Modelled on the panel title row's lead area (`PanelHeader`'s `phlead` in panels.slint,
+                // once the EXIF panel's `nmta`): declared BEFORE the label so the label paints
                 // over it, and sized to the RENDERED name (capped at the cell) so the hit area is
                 // the words, not the row.
                 hta := TouchArea {
@@ -170,6 +254,7 @@ import { AaHairline, RotateGlyph, RotateGlyphCCW } from "glyphs.slint";
                     clicked => { root.clicked(); }
                 }
                 htxt := Text {
+                    y: root.tight ? 1px : 0px;
                     width: 100%; height: 100%;
                     text: root.text;
                     color: hta.has-hover ? Theme.accent : Theme.text;

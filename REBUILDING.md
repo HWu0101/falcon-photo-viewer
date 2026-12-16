@@ -23,12 +23,13 @@ CPU fallback remains available. The standard Rust toolchain and OS SDK are separ
 ## Modify and relink rawler
 
 1. Extract the matching source and dependency-source archives to a new directory. Keep the supplied
-   patched winit, zune-jpeg and femtovg sources and all licence files. Use a copy, not a shared
-   Cargo registry cache.
+   patched winit, jpeg-decoder, zune-jpeg, femtovg, i-slint-backend-winit, i-slint-renderer-femtovg and wgpu-hal sources and all licence files.
+   Use a copy, not a shared Cargo registry cache.
 2. Copy rawler's supplied source into a writable directory, for example third-party/rawler, and
    make your changes there. Keep its package version/API compatible initially.
 3. In falcon/Cargo.toml, add the following entry to the EXISTING [patch.crates-io] table. Retain
-   every existing entry (winit, zune-jpeg, femtovg). The path is relative to falcon/Cargo.toml:
+   every existing entry (winit, jpeg-decoder, zune-jpeg, femtovg, i-slint-backend-winit, i-slint-renderer-femtovg, wgpu-hal). The path is
+   relative to falcon/Cargo.toml:
 
 ```toml
 rawler = { path = "../third-party/rawler" }

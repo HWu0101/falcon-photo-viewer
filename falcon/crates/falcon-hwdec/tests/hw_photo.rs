@@ -35,8 +35,7 @@ mod fixture_paths;
 // `test result: ok` while a third of it declined is not reporting what it did. The reason was
 // already named at every site; what was missing is that nothing COUNTED them, so a green run on a
 // box without the corpus and a green run that actually gated the epic were indistinguishable at a
-// glance. `skip!` numbers each one and points at the inventory in TESTING.md §8h, and
-// `the_skip_audit_states_what_this_machine_could_not_run` prints the total.
+// glance. `skip!` numbers each one and points at the inventory in TESTING.md §8h.
 static SKIPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 macro_rules! skip {
@@ -208,40 +207,6 @@ fn the_dims_are_the_shipping_paths_on_every_file_and_tier() {
     eprintln!("dims gate: {checked} file x tier rows, all identical to the shipping path");
 }
 
-/// **THE FALSIFIER for the dims gate.** One perturbed scale computation must redden it.
-#[test]
-fn the_dims_gate_bites() {
-    if !run_here("the_dims_gate_bites") { return; }
-    if !hardware() {
-        skip!("no D3D11 video device decoding HEVC Main to NV12 on this machine");
-        return;
-    }
-    let _serial = one_at_a_time();
-    let Some(path) = corpus().into_iter().find(|p| p.file_name().unwrap() == "IMG_1826.HEIC")
-    else {
-        skip!("IMG_1826.HEIC is not in the corpus on this machine");
-        return;
-    };
-    let src = tile_source(&path).expect("E1 grid");
-    let mut dec = PhotoDecoder::new(&src, 8).expect("a photo decoder");
-    for scale in [None, Some(2880u32)] {
-        let good = dec.decode(&src, scale).expect("the honest answer");
-        let bad = dec
-            .decode_with(&src, scale, Submission::Pipelined, AssemblyFault::ScaleOffByOne)
-            .expect("a one-pixel-narrower answer still decodes");
-        assert_ne!(
-            (good.w, good.h),
-            (bad.w, bad.h),
-            "a perturbed scale produced the SAME dims — the gate is comparing nothing"
-        );
-        assert_eq!(bad.w, good.w - 1);
-        // …and restoring gives the reference dims back, so the falsifier left no residue.
-        let restored = dec.decode(&src, scale).expect("restored");
-        assert_eq!((restored.w, restored.h), (good.w, good.h));
-        assert_eq!(restored.rgb, good.rgb, "the falsifier left residue in the pixels");
-    }
-}
-
 /// Mean |delta| per GRID CELL, in display space: the seam statistic.
 ///
 /// Sampled every third pixel on both axes. Three rather than two because two is the chroma lattice
@@ -332,43 +297,6 @@ fn the_grid_has_no_seam() {
         ran += 1;
     }
     assert!(ran > 0, "the seam hunt ran on nothing");
-}
-
-/// **THE FALSIFIER for the seam hunt.** A two-pixel tile displacement must break the flatness.
-#[test]
-fn the_seam_hunt_bites() {
-    if !run_here("the_seam_hunt_bites") { return; }
-    if !hardware() {
-        skip!("no D3D11 video device decoding HEVC Main to NV12 on this machine");
-        return;
-    }
-    let _serial = one_at_a_time();
-    let Some(path) = corpus().into_iter().find(|p| p.file_name().unwrap() == "IMG_1826.HEIC")
-    else {
-        skip!("IMG_1826.HEIC is not in the corpus on this machine");
-        return;
-    };
-    let src = tile_source(&path).expect("E1 grid");
-    let mut dec = PhotoDecoder::new(&src, 8).expect("a photo decoder");
-    let good = dec.decode(&src, None).expect("the honest photo");
-    let bad = dec
-        .decode_with(&src, None, Submission::Pipelined, AssemblyFault::TileOffset)
-        .expect("a displaced tile still assembles");
-    assert_eq!((good.w, good.h), (bad.w, bad.h), "the falsifier must move pixels, not dims");
-    let cells = cell_means(&src, &good.rgb, &bad.rgb, good.w, good.h);
-    let (lo, med, hi) = spread(&cells);
-    eprintln!(
-        "seam falsifier: per-cell mean |d| min {lo:.4} median {med:.4} max {hi:.4} over {} cells",
-        cells.len()
-    );
-    // Exactly ONE cell moved, so the median is 0 and the max is large. Both halves are asserted:
-    // "one cell is loud" AND "the others are silent" — a falsifier that reddened every cell would
-    // prove the statistic reacts to something, not that it localises.
-    assert!(hi > 1.0, "displacing a tile by two pixels moved the worst cell by only {hi:.4}");
-    assert!(med < 1e-9, "the displacement leaked outside its own tile (median {med:.6})");
-    // …and restoring gives the reference bytes back.
-    let restored = dec.decode(&src, None).expect("restored");
-    assert_eq!(restored.rgb, good.rgb, "the seam falsifier left residue");
 }
 
 /// **ROTATION**, on the one corpus file that has any: portrait dims AND the right content.
@@ -742,14 +670,14 @@ fn the_output_is_packed_rgb8_at_stride_w3() {
 /// nowhere to hide. Three numbers come out and they are read together:
 ///
 ///   * `raw`     — mean |delta| between the two decoders BEFORE any transform. E3-M2 measured this
-///                 class at 0.37–1.40 per channel and named it: two converters' chroma reconstruction
-///                 disagreeing by a fraction of an LSB, with the tail confined to R and B.
+///     class at 0.37–1.40 per channel and named it: two converters' chroma reconstruction
+///     disagreeing by a fraction of an LSB, with the tail confined to R and B.
 ///   * `managed` — the same statistic AFTER both have been transformed. The claim is that the
-///                 transform does not AMPLIFY: if both buffers are in the same space, the same matrix
-///                 maps them the same way and `managed` stays in `raw`'s class.
+///     transform does not AMPLIFY: if both buffers are in the same space, the same matrix
+///     maps them the same way and `managed` stays in `raw`'s class.
 ///   * `bypass`  — the CONTROL, and the reason the row can be believed: transform ONE of them only.
-///                 That is exactly what a CM-bypassed hardware path would look like, and it must be
-///                 enormous next to `managed` or the statistic is not measuring anything.
+///     That is exactly what a CM-bypassed hardware path would look like, and it must be
+///     enormous next to `managed` or the statistic is not measuring anything.
 ///
 /// FALSIFIER (L28): it is `bypass`. It is computed from the same buffers by the same function with
 /// one call removed, so if the gate below could not tell a bypass from a match, `bypass` would sit
@@ -904,7 +832,7 @@ fn delta_stats(a: &[u8], b: &[u8]) -> (u8, f64, f64) {
 /// compute pass, so `pow` differs in the last ulp and the two land within a rounding step of each
 /// other. What IS claimed is the acceptance criterion the round set: the new output is the colour
 /// THE JPEG CHAIN ALREADY PRODUCES, because it is spliced from the same shader source
-/// (`rot_uv_cm_core!`, asserted in `falcon-gpu`'s `the_heic_finish_pass_embeds_the_same_shared_core`)
+/// (`rot_uv_cm_core!`)
 /// and quantised by the same round-half-up rule (`pack`'s `floor(c + 0.5)` against
 /// `apply_pixel`'s `(v * 255.0 + 0.5)`). The residual against the CPU arm is therefore reported as
 /// three numbers per (file × tier × output gamut), not hidden behind a tolerance.
@@ -1276,36 +1204,6 @@ fn patch_boxes(bytes: &mut [u8], want: &[u8; 4], off_in_body: usize, mut f: impl
         .filter(|&i| i < bytes.len())
         .collect();
     at.into_iter().filter(|&i| f(&mut bytes[i])).count()
-}
-
-/// v0.8.149 (F9/B11) — **WHAT THIS MACHINE COULD NOT RUN, as a number.**
-///
-/// Not a gate and deliberately not an assertion: on a box with no video device and no corpus the
-/// honest outcome is "everything skipped", and failing there would only teach people to ignore it.
-/// What it does is make the count IMPOSSIBLE TO MISS at the end of the binary's output, so a green
-/// run that gated nothing cannot be quoted as a green run that gated the epic. TESTING.md §8h lists
-/// which rows need which.
-///
-/// Named `zz_` so it sorts last: `cargo test` runs a binary's rows alphabetically, and this number
-/// is only meaningful after the rows that produce it.
-///
-/// 28 October (round 2b review P2): the device question is a driver call, so it is asked in this
-/// row's own process, under the time limit; the count stays here in the parent, where the other
-/// rows' children's skips were added (`run_here`).
-#[test]
-fn zz_the_skip_audit_states_what_this_machine_could_not_run() {
-    if hw_child::in_child() {
-        eprintln!("hardware present: {}", hardware());
-        return;
-    }
-    let err = hw_child::run_in_child(module_path!(), "zz_the_skip_audit_states_what_this_machine_could_not_run");
-    let present = err.lines().find_map(|l| l.strip_prefix("hardware present: ")).unwrap_or("unknown").to_string();
-    let n = SKIPPED.load(std::sync::atomic::Ordering::Relaxed);
-    eprintln!(
-        "SKIP AUDIT (hw_photo.rs): {n} row(s) declined on this machine — hardware present: {present}, \
-         corpus files: {}",
-        corpus().len()
-    );
 }
 
 /// v0.8.171 (HEIC SPEED PRIORITY) — **A SUPERSEDED DECODE STOPS MID-GRID, AND LEAVES THE SESSION

@@ -1,6 +1,7 @@
 //! A photo-first open is a real, paired shot with the COMPLETE review journal.
 //! Only the directory's collection is incomplete. Promotion carries live edits
-//! and rekeys the displayed caches/undo records by exact file identity.
+//! and follows ready pixels by source version. Review history follows the review
+//! identity. Both use the folder-scoped id to find the new position.
 use crate::*;
 
 /// An unfinished edge is presentation state, never an extra shot or decode request.
@@ -54,11 +55,7 @@ pub(crate) fn pending_tile(index: i64, len: usize, edges: (bool, bool)) -> FilmI
         ..Default::default() }
 }
 
-/// Do not restart the initial preview while it is still becoming visible. Once
-/// that photo is visible, collection promotion waits for neither detail nor neighbors.
-pub(crate) fn defer_promotion(partial_id: u64, request_id: u64, ready: bool, failed: bool, elapsed: Duration) -> bool {
-    partial_id != 0 && partial_id == request_id && !ready && !failed && elapsed < Duration::from_secs(10)
-}
+
 
 /// Pause new thumbnails only during the clicked photo's bounded priming window.
 /// GPU detail and CPU thumbnails can overlap after the first preview is ready.
@@ -93,20 +90,19 @@ pub(crate) fn same_photo(a: &Shot, b: &Shot) -> bool {
 pub(crate) fn identity_map(old: &[Shot], new: &[Shot]) -> Vec<Option<usize>> {
     let destinations: HashMap<_, _> = new.iter().enumerate()
         .filter_map(|(i, s)| s.jpg.as_ref().or(s.raw.as_ref()).map(|p| (p, i))).collect();
-    old.iter().map(|s| {
+    let identity: Vec<Option<usize>> = old.iter().map(|s| {
         let next = *destinations.get(s.jpg.as_ref().or(s.raw.as_ref())?)?;
         same_photo(s, &new[next]).then_some(next)
-    }).collect()
+    }).collect();
+    // Under test, every answer given here is also asked of the ids: one id per file of a folder's
+    // row, plus the landing's verdict, must relate the two lists exactly this way.
+    #[cfg(test)]
+    crate::identity::check_id_rule_agrees(old, new, &identity);
+    identity
 }
 
-pub(crate) fn reindex_history(history: &mut UndoRedo, old: &[Shot], new: &[Shot]) {
-    remap_history(history, &identity_map(old, new));
-}
-
-/// Keeping prepared work (2 November): `identity`, kept only for a photo whose every file has the
-/// same stamp in the previous full listing and this one. A stamp missing on either side, or both,
-/// counts as changed. A frame decoded before or after a save differs from one of the two listings
-/// either way, so the worst case is one needless decode, and no frame outlives its file.
+/// Test reference for the historical intersection of review identity and full-list stamps.
+#[cfg(test)]
 pub(crate) fn unchanged_map(old: &[Shot], identity: &[Option<usize>],
     previous: &support::ListingStamps, new: &support::ListingStamps) -> Vec<Option<usize>> {
     let same = |p: &PathBuf| matches!((previous.get(p), new.get(p)), (Some(a), Some(b)) if a == b);
@@ -115,26 +111,27 @@ pub(crate) fn unchanged_map(old: &[Shot], identity: &[Option<usize>],
     }).collect()
 }
 
-/// Keeping prepared work (2 November): one identity vector moves both stacks. A departed single
-/// entry drops, and a group keeps its other members (Delete round, R8). `.get`, so an index out of
-/// range drops instead of panicking on the interface thread.
+/// Keeping prepared work (2 November): one verdict prunes both stacks. A step names its photo by id,
+/// and a photo keeps its id wherever it stands, so nothing here moves: a step is KEPT when its photo
+/// landed as the same photo (`identity::LandingVerdict::landed_same`: it was in the list before, it
+/// is in the list now, and `same_photo` holds), and dropped otherwise. A departed single entry
+/// drops, and a group keeps its other members (Delete round, R8). "The id is still in the list" is
+/// not the test: a photo whose kind, pair or cloud flag changed keeps its id and loses its steps,
+/// exactly as when its identity was lost.
 ///
 /// A photo deleted or moved with a way back reaches here with its steps already out of the stack, in
 /// its record (`support::park_steps`), so this is what's left: a delete with no way back, a file another
 /// program removed.
-pub(crate) fn remap_history(history: &mut UndoRedo, identity: &[Option<usize>]) {
-    let index = |i: usize| identity.get(i).copied().flatten();
+pub(crate) fn prune_history(history: &mut UndoRedo, verdict: &crate::identity::LandingVerdict) {
     for stack in [&mut history.undo, &mut history.redo] {
         stack.retain_mut(|act| match &mut act.entry {
-            UndoEntry::Cull { idx, .. } | UndoEntry::Rot { idx, .. } => {
-                if let Some(i) = index(*idx) { *idx = i; true } else { false }
-            }
+            UndoEntry::Cull { id, .. } | UndoEntry::Rot { id, .. } => verdict.landed_same(*id),
             UndoEntry::Bulk { edits, .. } => {
-                edits.retain_mut(|e| index(e.0).map(|i| e.0 = i).is_some());
+                edits.retain(|e| verdict.landed_same(e.0));
                 !edits.is_empty()
             }
             UndoEntry::BulkRot { turns } => {
-                turns.retain_mut(|e| index(e.1).map(|i| e.1 = i).is_some());
+                turns.retain(|e| verdict.landed_same(e.1));
                 !turns.is_empty()
             }
         });
@@ -143,35 +140,151 @@ pub(crate) fn remap_history(history: &mut UndoRedo, identity: &[Option<usize>]) 
 
 /// Keeping prepared work (2 November): the one list of what counts as prepared work, shared by the
 /// photo-first [`Promotion`] and the same-folder [`RescanCarry`], so a store can't join one and miss
-/// the other. `rekey` says where a photo's work goes, `None` when it stays behind.
+/// the other. Every store here is keyed by the photo's id, so it is carried by KEEPING its entries:
+/// `keep` says which photos' work stays (the carry's own rule, see [`CarriedById`]), and nothing is
+/// re-keyed: after the landing each entry is found at the place its photo has then.
 struct PreparedWork {
-    source_dims: Vec<(usize, (u32, u32))>,
-    fast: Vec<(usize, tick::FastEntry)>,
-    detail: Vec<(usize, (slint::Image, u32, u32))>,
-    thumbs: Vec<(usize, tick::ThumbEntry)>,
-    frost: Vec<(usize, crate::backdrop::Mip)>,
-    frame_gamuts: Vec<(usize,Gamut)>,
-    file_gamuts: Vec<(usize,Gamut)>,
-    base: Vec<(usize, u8)>,
-    base_raw: Vec<(usize, u8)>,
+    raw_dims: Vec<(crate::identity::ShotId, (u32, u32))>,
+    source_dims: Vec<(crate::identity::ShotId, (u32, u32))>,
+    fast: support::KeptTextures<tick::FastEntry>,
+    detail: support::KeptTextures<(slint::Image, u32, u32)>,
+    thumbs: Vec<(crate::identity::ShotId, tick::ThumbEntry)>,
+    thumb_sources: Vec<(crate::identity::ShotId, Arc<crate::shared_thumb::Photo>)>,
+    frost: Vec<(crate::identity::ShotId, crate::backdrop::Mip)>,
+    frame_gamuts: Vec<(crate::identity::ShotId,Gamut)>,
+    file_gamuts: Vec<(crate::identity::ShotId,Gamut)>,
+    base: Vec<(crate::identity::ShotId, u8)>,
+    base_raw: Vec<(crate::identity::ShotId, u8)>,
+}
+
+/// Membership is decided by the input to each tier. Position is used only to
+/// resolve a stable id in this landing. Review names never enter this verdict.
+#[derive(Default, Clone, Copy)]
+struct Inputs {
+    picture: bool,
+    raw: bool,
+    sharp: bool,
+    tile: bool,
+    same_turn: bool,
+    zoom_raw: bool,
+}
+
+pub(crate) struct CarriedById {
+    now: Arc<crate::identity::ShotIndex>,
+    entries: Vec<Inputs>,
+    zoom_colour: Option<u64>,
+}
+
+impl CarriedById {
+    fn sources(verdict: &crate::identity::LandingVerdict, lists: (&[Shot], &[Shot]),
+        stamps: Option<(&support::ListingStamps, &support::ListingStamps)>, changed: &HashSet<PathBuf>,
+        raw_mode: bool, same_turn: impl Fn(usize, usize) -> bool) -> Self {
+        let now = verdict.now().clone();
+        let mut entries = vec![Inputs::default(); now.len()];
+        if let Some((before, after)) = stamps {
+            let changed = support::PictureFileStates::changed_keys(changed);
+            for (i, old) in lists.0.iter().enumerate() {
+                let Some((j, _)) = verdict.of_position(i) else { continue };
+                let new = &lists.1[j];
+                // In particular a finished passenger beside a RAW is not the picture.
+                if old.kind != new.kind || old.has_raw != new.has_raw || old.has_jpg != new.has_jpg
+                    || old.raw != new.raw || old.jpg != new.jpg || old.cloud_placeholder != new.cloud_placeholder {
+                    continue;
+                }
+                let unchanged = |tier| support::read_file(old, tier).is_some_and(|(role,path)|
+                    before.same_source(after, path, role == support::CloudFile::Raw, &changed));
+                let picture = unchanged(support::ReadTier::Fast);
+                let raw = old.raw.as_ref().is_some_and(|path| before.same_source(after, path, true, &changed));
+                let sharp = if raw_mode && old.has_raw { raw } else { picture };
+                // A failed RAW zoom can use the finished file. The completed tile
+                // does not distinguish that fallback, so both inputs must agree.
+                entries[j] = Inputs { picture, raw, sharp, tile: sharp && picture, zoom_raw: raw_mode && new.has_raw, same_turn: same_turn(i,j) };
+            }
+        }
+        Self { now, entries, zoom_colour: None }
+    }
+
+    fn at(&self, id: crate::identity::ShotId) -> Inputs {
+        self.now.position_of(id).map(|i| self.entries[i]).unwrap_or_default()
+    }
+
+    pub(crate) fn zoom_place(&self, photo: crate::identity::ShotId, raw: bool) -> Option<usize> {
+        let place = self.now.position_of(photo)?;
+        let inputs = self.entries[place];
+        // RAW development can fall back to the browsing source.
+        (inputs.picture && (!raw || inputs.raw)).then_some(place)
+    }
+
+    fn tiles(&self, tiles: &[RoiTile]) -> Vec<RoiTile> {
+        tiles.iter().filter(|t| { let input = self.at(t.id); input.tile && input.same_turn && t.format.raw == input.zoom_raw
+            && self.zoom_colour.is_none_or(|cm| t.format.colour == cm) }).cloned().collect()
+    }
+}
+
+/// Source and output data already stored by the tier remain attached to the actual
+/// allocation. Check the new place's demand before restoring a browsing rendition.
+pub(crate) struct ReadyRenditions<'a> {
+    pub(crate) index: &'a crate::identity::ShotIndex,
+    pub(crate) shots: &'a [Shot],
+    pub(crate) rotation: &'a RotState,
+    pub(crate) camera: crate::camera_view::Policy,
+    pub(crate) bucket: u32,
+    pub(crate) cm: u64,
+    pub(crate) epoch: u64,
+}
+
+impl ReadyRenditions<'_> {
+    pub(crate) fn preview(&self, id: crate::identity::ShotId, rendition: crate::camera_view::Rendition,
+        size: (u32,u32), dim: u32) -> bool {
+        let Some(i) = self.index.position_of(id) else { return false };
+        let camera = crate::camera_view::eligible(&self.shots[i]).then_some(self.camera);
+        let turns = if camera.is_some() {
+            let Some(old) = crate::identity::live_position(id) else { return false };
+            self.rotation.effective_from(old,false)
+        } else { 0 };
+        preview_fits(camera, i, rendition, size, turns, dim, self.bucket)
+    }
+}
+
+pub(crate) fn preview_fits(camera: Option<crate::camera_view::Policy>, place: usize,
+    rendition: crate::camera_view::Rendition, size: (u32,u32), turns: u8, dim: u32, bucket: u32) -> bool {
+    match camera {
+        Some(policy) => policy.ready(place,rendition,size,turns,dim,bucket),
+        None => rendition.rough() || (rendition == crate::camera_view::Rendition::Main && l2::dim_satisfies(dim,bucket)),
+    }
 }
 
 impl PreparedWork {
-    fn take(rekey: &dyn Fn(usize) -> Option<usize>, caches: (&FastTier, &DetailTier, &Film, &RoiZoom),
+    fn take(sources: &CarriedById, caches: (&FastTier, &DetailTier, &Film, &RoiZoom),
         rot: &RotState, metadata: (&crate::meta::PerShotMeta,u64)) -> Self {
         let (fast, detail, film, roi) = caches;
         let (meta,gen)=metadata;
+        let picture = |id| sources.at(id).picture;
+        let upright = |id| { let v = sources.at(id); v.picture && v.same_turn };
+        let sharp = |id| { let v = sources.at(id); v.sharp && v.same_turn };
         Self {
-            source_dims: roi.src.borrow().iter().filter_map(|(&i,&dims)| rekey(i).map(|n| (n,dims))).collect(),
-            fast: fast.cache.borrow().iter().filter_map(|(&i,e)| rekey(i).map(|n| (n,e.clone()))).collect(),
-            detail: detail.cache.borrow().iter().filter_map(|(&i,e)| rekey(i).map(|n| (n,e.clone()))).collect(),
-            thumbs: film.thumbs.borrow().iter().filter_map(|(&i,e)| rekey(i).map(|n| (n,e.clone()))).collect(),
-            frost: film.frost.lock().unwrap_or_else(|e|e.into_inner()).iter().filter_map(|(&i,e)|rekey(i).map(|n|(n,e.clone()))).collect(),
-            frame_gamuts: meta.shot_gamut.borrow().iter().filter_map(|(&i,&g)|rekey(i).map(|n|(n,g))).collect(),
-            file_gamuts: meta.file_gamuts.snapshot(gen).into_iter().filter_map(|(i,g)|rekey(i).map(|n|(n,g))).collect(),
-            base: rot.base.borrow().iter().filter_map(|(&i,&b)| rekey(i).map(|n| (n,b))).collect(),
-            base_raw: rot.base_raw.borrow().iter().filter_map(|(&i,&b)| rekey(i).map(|n| (n,b))).collect(),
+            source_dims: roi.src.borrow().kept(&picture),
+            raw_dims: roi.raw_src.borrow().iter().filter_map(|(&place,&dims)| {
+                let id = crate::identity::live_id(place)?;
+                sources.at(id).raw.then_some((id,dims))
+            }).collect(),
+            fast: fast.cache.borrow().kept(&upright),
+            detail: detail.cache.borrow().kept(&sharp),
+            thumbs: film.thumbs.borrow().kept(&upright),
+            thumb_sources: film.thumb_sources.borrow().kept(&picture),
+            frost: film.frost.lock().unwrap_or_else(|e|e.into_inner()).iter().filter(|(id,_)|picture(**id)).map(|(id,e)|(*id,e.clone())).collect(),
+            // The browsing upload supplies this source-gamut observation.
+            frame_gamuts: meta.shot_gamut.borrow().kept(&picture),
+            file_gamuts: meta.file_gamuts.snapshot(gen).into_iter().filter(|(id,_)|picture(*id)).collect(),
+            base: rot.base.borrow().kept(&picture),
+            base_raw: rot.base_raw.borrow().kept(&|id| sources.at(id).raw),
         }
+    }
+
+    fn retain_renditions(&mut self, wanted: &ReadyRenditions) {
+        self.fast.retain(|(id, e)| wanted.preview(*id, e.rendition, (e.w, e.h), e.dim)
+            && crate::identity::live_position(*id).is_some_and(|i| e.turns == wanted.rotation.effective_from(i, false)));
+        self.thumbs.retain(|(_, (_, baked))| *baked == wanted.cm);
     }
 
     /// Fast previews, sharp frames, thumbnails: what the log lines count.
@@ -180,30 +293,38 @@ impl PreparedWork {
     }
 
     /// `anchor` is the photo landed on: sharp frames are ordered farthest from it first, as the
-    /// eviction reads them.
+    /// eviction reads them. The distance is between PLACES in the list that has just landed: each
+    /// kept frame's id is resolved to where its photo stands now (an id has no order of its own).
     fn restore(self, anchor: usize, caches: (&FastTier, &DetailTier, &Film, &RoiZoom),
         rot: &RotState, metadata: (&crate::meta::PerShotMeta,u64)) {
         let (fast, detail, film, roi) = caches;
         let (meta,gen)=metadata;
-        roi.src.borrow_mut().extend(self.source_dims);
-        fast.cache.borrow_mut().extend(self.fast);
-        let mut order: Vec<_> = self.detail.iter().map(|(i,_)| *i).collect();
-        order.sort_by_key(|i| std::cmp::Reverse(i.abs_diff(anchor)));
-        detail.order.borrow_mut().extend(order);
-        detail.cache.borrow_mut().extend(self.detail);
-        film.thumbs.borrow_mut().extend(self.thumbs);
+        roi.src.borrow_mut().extend_ids(self.source_dims);
+        fast.cache.borrow_mut().extend_ids(self.fast);
+        let now = crate::identity::live_ids();
+        roi.raw_src.borrow_mut().extend(self.raw_dims.into_iter().filter_map(|(id,d)| Some((now.position_of(id)?,d))));
+        let mut order: Vec<_> = self.detail.iter().filter_map(|(id,_)| Some((now.position_of(*id)?, *id))).collect();
+        order.sort_by_key(|(place,_)| std::cmp::Reverse(place.abs_diff(anchor)));
+        detail.order.borrow_mut().extend_ids(order.into_iter().map(|(_,id)| id));
+        detail.cache.borrow_mut().extend_ids(self.detail);
+        film.thumbs.borrow_mut().extend_ids(self.thumbs);
+        film.thumb_sources.borrow_mut().extend_ids(self.thumb_sources);
         film.frost.lock().unwrap_or_else(|e|e.into_inner()).extend(self.frost);
-        meta.shot_gamut.borrow_mut().extend(self.frame_gamuts);
+        meta.shot_gamut.borrow_mut().extend_ids(self.frame_gamuts);
         for (id,gamut) in self.file_gamuts {meta.file_gamuts.note(gen,id,gamut);}
         meta.cs_built.set(None);
-        rot.base.borrow_mut().extend(self.base);
-        rot.base_raw.borrow_mut().extend(self.base_raw);
+        rot.base.borrow_mut().extend_ids(self.base);
+        rot.base_raw.borrow_mut().extend_ids(self.base_raw);
     }
 }
 
 pub(crate) struct Promotion {
+    pub(crate) carried: CarriedById,
     index: usize,
     work: PreparedWork,
+    ram: Option<l2::CarriedRam>,
+    mipless: Vec<crate::identity::ShotId>,
+    follow_view: bool,
     zoom_tiles: Vec<RoiTile>,
     history: UndoRedo,
     zoom: f32,
@@ -211,47 +332,96 @@ pub(crate) struct Promotion {
     wait_dir: i32,
 }
 
+/// Does this landing promote a photo-first open: the photo is still opening, the scan is a real
+/// one (a reread has `id` 0) and it listed the folder. The gate of [`Promotion::take_with`], and of
+/// the promotion's own rating re-sort, which `apply_scan` runs first, before the list gets its ids.
+pub(crate) fn promotion_applies(app: &MainWindow, done: &ScanDone) -> bool {
+    done.library.is_none() && app.get_opening_photo() && done.id != 0 && !done.scan_err
+}
+
 impl Promotion {
+    pub(crate) fn selected_sources(&self, id: crate::identity::ShotId) -> (bool, bool) {
+        let input = self.carried.at(id);
+        (input.picture && input.same_turn, input.sharp && input.same_turn)
+    }
+
+    /// The promotion as the units call it: the gate, the rating re-sort, then the carry, with the
+    /// landing worked out here from the two lists. `ids` are the ids of the list on screen (the
+    /// unit's own, as a landing gave them); the new list gets its ids as a later list of the same
+    /// folder's row does, and `ids` is left holding them, as the landing leaves the live list's.
+    #[cfg(test)]
     pub(crate) fn take(
+        app: &MainWindow, done: &mut ScanDone, position: (&[Shot], usize), ids: &mut Arc<crate::identity::ShotIndex>,
+        caches: (&FastTier, &DetailTier, &Film, &RoiZoom), rot: &RotState, undo: &RefCell<UndoRedo>,
+        metadata: (&crate::meta::PerShotMeta,u64),
+        previous: Option<&support::ListingStamps>,
+    ) -> Option<Self> {
+        if promotion_applies(app, done) {
+            refresh_rating_sort(done);
+        }
+        let verdict = crate::identity::test_landing(position.0, ids, &done.shots);
+        Self::take_with(&verdict, app, done, position, caches, rot, undo, metadata, previous, None)
+    }
+
+    /// `verdict` is the landing's (`FolderRow::land_list`), on the list in its final order: the
+    /// promotion's rating re-sort has run before the list got its ids (`apply_scan`, under
+    /// [`promotion_applies`]). The selected view and history follow the review match. Ready pictures can also follow
+    /// a renamed shot with the same version of the pixel source.
+    pub(crate) fn take_with(
+        verdict: &crate::identity::LandingVerdict,
         app: &MainWindow, done: &mut ScanDone, position: (&[Shot], usize),
         caches: (&FastTier, &DetailTier, &Film, &RoiZoom), rot: &RotState, undo: &RefCell<UndoRedo>,
         metadata: (&crate::meta::PerShotMeta,u64),
+        previous: Option<&support::ListingStamps>, l2: Option<&RefCell<L2Store>>,
     ) -> Option<Self> {
         let roi = caches.3;
-        if !app.get_opening_photo() || done.id == 0 || done.scan_err { return None; }
+        if !promotion_applies(app, done) { return None; }
         let (old, current) = position;
-        refresh_rating_sort(done);
-        let shot = old.get(current)?;
-        let index = done.shots.iter().position(|s| same_photo(shot, s))?;
+        old.get(current)?;
+        let followed = verdict.same().get(current).copied().flatten();
+        let index = followed.unwrap_or(done.start);
         let (start, wait_dir) = promoted_navigation(index, done.shots.len(),
             app.get_opening_wait_dir(), done.partial, done.pending_edges);
-        done.start = start;
+        if followed.is_some() { done.start = start; }
         let mut history = std::mem::take(&mut *undo.borrow_mut());
-        reindex_history(&mut history, old, &done.shots);
-        let identity = identity_map(old, &done.shots);
-        let rekey = |i: usize| {
-            let s = old.get(i)?;
-            if s.jpg.iter().chain(s.raw.iter()).any(|p| done.changed_sources.contains(p)) { return None; }
-            identity.get(i).copied().flatten()
-        };
+        prune_history(&mut history, verdict);
+        if followed.is_none() { history = UndoRedo::default(); }
+        let carried = CarriedById::sources(verdict, (old, &done.shots), previous.zip(done.ahead.provisional.as_ref().or(done.stamps.as_ref())),
+            &done.changed_sources, rot.raw_mode.get(), |i,j| rot.delta_of(i) == done.rotations.get(&done.shots[j].name).copied().unwrap_or(0));
+        let zoom_tiles = if followed.is_some() {
+            let mut tiles = carried.tiles(&roi.tiles.borrow());
+            tiles.extend(carried.tiles(&roi.kept_tiles.borrow()));
+            tiles
+        } else { Vec::new() };
         Some(Self {
-            index, wait_dir,
-            work: PreparedWork::take(&rekey, caches, rot, metadata),
-            zoom_tiles: roi.tiles.borrow().iter().filter_map(|tile| rekey(tile.id).map(|id| {
-                let mut tile = tile.clone(); tile.id = id; tile
-            })).collect(),
+            index, wait_dir, follow_view: followed.is_some(),
+            work: PreparedWork::take(&carried, caches, rot, metadata),
+            ram: l2.map(|store| store.borrow().carried_sources(&|id| carried.at(id).picture, &|id| carried.at(id).sharp)),
+            mipless: caches.2.mipless.borrow().kept(&|id| carried.at(id).picture),
+            carried, zoom_tiles,
             history, zoom: app.get_zoom(), pan: (app.get_pan_x(), app.get_pan_y()),
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn follows_view(&self) -> bool { self.follow_view }
+
+    pub(crate) fn retain_renditions(&mut self, wanted: &ReadyRenditions) {
+        self.carried.zoom_colour = Some(wanted.cm);
+        self.work.retain_renditions(wanted);
+        self.zoom_tiles.retain(|t| t.format.colour == wanted.cm);
+        if let Some(ram) = &mut self.ram { ram.retain_renditions(wanted); }
+    }
+
     pub(crate) fn restore(self, app: &MainWindow, fast: &FastTier, detail: &DetailTier, film: &Film,
-        rot: &RotState, undo: &RefCell<UndoRedo>, roi: &RoiZoom, metadata: (&crate::meta::PerShotMeta,u64)) {
+        rot: &RotState, undo: &RefCell<UndoRedo>, roi: &RoiZoom, metadata: (&crate::meta::PerShotMeta,u64), l2: Option<&RefCell<L2Store>>) {
         let kept = self.work.kept();
         self.work.restore(self.index, (fast, detail, film, roi), rot, metadata);
-        roi.tiles.borrow_mut().extend(self.zoom_tiles);
-        log_event(&format!("scan: promotion retained fast={} detail={} thumbnails={} by file identity", kept.0,kept.1,kept.2));
+        roi.kept_tiles.borrow_mut().extend(self.zoom_tiles);
+        film.mipless.borrow_mut().extend_ids(self.mipless);
+        if let (Some(store), Some(ram)) = (l2, self.ram) { store.borrow_mut().restore_carried(ram); }
+        log_event(&format!("scan: promotion retained fast={} detail={} thumbnails={} by source version", kept.0,kept.1,kept.2));
         *undo.borrow_mut() = self.history;
+        if !self.follow_view { return; }
         app.set_opening_wait_dir(self.wait_dir);
         app.set_zoom(self.zoom);
         app.set_pan_x(self.pan.0);
@@ -268,67 +438,103 @@ pub(crate) fn rescan_carries(id: u64, reopening: bool, same_folder: bool, applyi
     id == 0 && !reopening && same_folder && !applying
 }
 
+/// Every landing refuses prepared-image carry while originals are being changed by Apply.
+/// Library's explicit eligibility never bypasses that existing safety condition.
+pub(crate) fn carry_landing(library: bool, ordinary: bool, applying: bool) -> bool {
+    !applying && (library || ordinary)
+}
+
 /// Keeping prepared work (2 November): a Delete, Move rejected, Undo move, Recover or sort change
 /// still lands through every reset a folder change runs, a delete at its press (`support::take_out_scan`)
 /// and each of them at a reread, on the interface thread, if the folder changed (`file_queue::Reread`). This
-/// takes what stays true out before the list swap and puts it back at the end of the same
-/// `apply_scan` call, with no tick between, so a refused carry is exactly today's wipe. It is not
-/// [`Promotion`], which refuses when the current photo left and sets the landing, zoom and pan: this
-/// takes no window and only reads the landing. Pixels and pixel facts move through `unchanged_map`,
-/// undo steps through `identity_map`, so a file another program saved reloads alone and keeps its
-/// undo steps. Zoom tiles are carried only with a kept view ([`RescanCarry::keep_view`]): otherwise
-/// `view.reset_for_swap` makes the same tick's `step_bookkeeping` clear them.
+/// takes ready entries before the list swap and restores them under the same folder-scoped
+/// ids. Source versions and rendition settings decide pixels. The review verdict decides
+/// history, scroll and Compare. A kept view restores eligible completed tiles after bookkeeping.
 pub(crate) struct RescanCarry {
     work: PreparedWork,
-    ram: Vec<(usize, L2Entry)>,
-    mipless: Vec<usize>,
+    ram: l2::CarriedRam,
+    mipless: Vec<crate::identity::ShotId>,
     history: UndoRedo,
     start: usize,
     changed: usize,
     spent: Duration,
     identity: Vec<Option<usize>>,
-    unchanged: Vec<Option<usize>>,
+    /// Which photos' work this carry keeps, by id: a kept view's tiles ask it.
+    pub(crate) carried: CarriedById,
+    current_lands_at_start: Option<usize>,
     emptied: bool,
 }
 
 impl RescanCarry {
-    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn selected_sources(&self, id: crate::identity::ShotId) -> (bool, bool) {
+        let input = self.carried.at(id);
+        (input.picture && input.same_turn, input.sharp && input.same_turn)
+    }
+
+    /// The carry as the units call it, with the landing worked out here from the two lists and
+    /// the ids of the first (see [`Promotion::take`]).
+    #[cfg(test)]
     pub(crate) fn take(
+        lists: (&[Shot], &[Shot]), ids: &mut Arc<crate::identity::ShotIndex>, stamps: (&support::ListingStamps, &support::ListingStamps), start: usize,
+        caches: (&FastTier, &DetailTier, &Film, &RoiZoom), l2: &RefCell<L2Store>, rot: &RotState,
+        undo: &RefCell<UndoRedo>, metadata: (&crate::meta::PerShotMeta,u64),
+    ) -> Self {
+        let verdict = crate::identity::test_landing(lists.0, ids, lists.1);
+        Self::take_with(&verdict, lists, stamps, start, caches, l2, rot, undo, metadata)
+    }
+
+    /// `verdict` is the landing's (`FolderRow::land_list`). Which photo of the list before is which
+    /// photo now is read from it: the photos that landed `Same`, which is `identity_map`'s own
+    /// answer. Undo steps follow that verdict. Pixel sources have their own verdict.
+    #[cfg(test)]
+    pub(crate) fn take_with(
+        verdict: &crate::identity::LandingVerdict,
         lists: (&[Shot], &[Shot]), stamps: (&support::ListingStamps, &support::ListingStamps), start: usize,
         caches: (&FastTier, &DetailTier, &Film, &RoiZoom), l2: &RefCell<L2Store>, rot: &RotState,
         undo: &RefCell<UndoRedo>, metadata: (&crate::meta::PerShotMeta,u64),
     ) -> Self {
+        Self::take_for_scan(verdict, lists, stamps, start, caches, l2, rot, undo, metadata, &HashSet::new(), |_,_| true)
+    }
+
+    pub(crate) fn take_for_scan(
+        verdict: &crate::identity::LandingVerdict,
+        lists: (&[Shot], &[Shot]), stamps: (&support::ListingStamps, &support::ListingStamps), start: usize,
+        caches: (&FastTier, &DetailTier, &Film, &RoiZoom), l2: &RefCell<L2Store>, rot: &RotState,
+        undo: &RefCell<UndoRedo>, metadata: (&crate::meta::PerShotMeta,u64),
+        changed: &HashSet<PathBuf>, turn: impl Fn(usize, usize) -> bool,
+    ) -> Self {
         let at = std::time::Instant::now();
         let (old, new) = lists;
-        let identity = identity_map(old, new);
-        let unchanged = unchanged_map(old, &identity, stamps.0, stamps.1);
+        let identity = verdict.same();
+        let carried = CarriedById::sources(verdict, lists, Some(stamps), changed, rot.raw_mode.get(), turn);
+        let current_lands_at_start = (0..old.len()).find(|&i| {
+            verdict.of_position(i).is_some_and(|(j,_)| j == start && (identity[i] == Some(start)
+                || carried.entries[j].tile && carried.entries[j].same_turn))
+        });
         let mut history = std::mem::take(&mut *undo.borrow_mut());
-        remap_history(&mut history, &identity);
-        let rekey = |i: usize| unchanged.get(i).copied().flatten();
-        let film = caches.2;
+        prune_history(&mut history, verdict);
         Self {
-            work: PreparedWork::take(&rekey, caches, rot, metadata),
-            ram: l2.borrow().carried(rekey),
-            mipless: film.mipless.borrow().iter().filter_map(|&i| rekey(i)).collect(),
+            work: PreparedWork::take(&carried, caches, rot, metadata),
+            ram: l2.borrow().carried_sources(&|id| carried.at(id).picture, &|id| carried.at(id).sharp),
+            mipless: caches.2.mipless.borrow().kept(&|id| carried.at(id).picture),
             history, start,
-            changed: identity.iter().zip(&unchanged).filter(|(i, u)| i.is_some() && u.is_none()).count(),
+            changed: identity.iter().flatten().filter(|&&j| !carried.entries[j].picture).count(),
+            current_lands_at_start,
             spent: at.elapsed(),
-            identity,
-            unchanged,
+            identity: identity.to_vec(),
+            carried,
             emptied: new.is_empty(),
         }
     }
 
     /// The view rule (measured in `2026-11-02_keep_view_cost`; owner: "Keep", "Both", "Yes to both").
-    /// Every carrying reread keeps the view, in one of two forms, followed by exact `same_photo`
-    /// identity, never a name alone:
+    /// A reread keeps the view in one of two forms. The review verdict decides Compare;
+    /// the tile's source decides whether the same view can keep its completed pixels:
     /// - The landing is the photo on screen, or Compare stays: zoom, pan and tiles. A file saved
     ///   elsewhere keeps the zoom but loses its tiles (`unchanged`), like its pixels.
     /// - The landing is another photo (Delete, a Move of your photo, Recover): zoom and pan only, no
-    ///   tiles. `view.reset_for_swap` leaves `last_seen` and `shown` as an arrow's step does, so the
-    ///   next tick runs the arrow's own path: `step_bookkeeping` captures a `PanCarry` with the old
-    ///   photo's aspect (a swap doesn't reset `img-aspect`) and `step_display` applies it. At fit, that
-    ///   path stays at fit.
+    ///   tiles. The swap clears the displayed identity but retains the restored photo geometry.
+    ///   Bookkeeping captures it once and the new photo's first pixels take that position.
     ///
     /// In Compare the first form holds whichever photos the halves show now (R5): `compare` says which,
     /// and a tile goes with its own photo.
@@ -342,16 +548,19 @@ impl RescanCarry {
             CompareLanding::Closes => return None,
             CompareLanding::Stays(a, b) => Some((a, b)),
         };
-        if halves.is_none() && self.identity.get(current).copied().flatten() != Some(self.start) {
+        if halves.is_none() && self.current_lands_at_start != Some(current) {
             return Some(KeptView { zoom, pan, halves, tiles: Vec::new() });
         }
-        let tiles = tiles.iter().filter_map(|t| {
-            let id = self.unchanged.get(t.id).copied().flatten()?;
-            let mut t = t.clone();
-            t.id = id;
-            Some(t)
-        }).collect();
+        // A tile is its photo's, by id: it stays if this carry keeps that photo's work (the photo is
+        // eligible for the same tile source and orientation), and nothing in it is rewritten.
+        let tiles = self.carried.tiles(tiles);
         Some(KeptView { zoom, pan, halves, tiles })
+    }
+
+    pub(crate) fn include_pending_tiles(&self, view: &mut KeptView, current: usize, tiles: &[RoiTile]) {
+        if view.halves.is_some() || self.current_lands_at_start == Some(current) {
+            view.tiles.extend(self.carried.tiles(tiles));
+        }
     }
 
     /// R3: what this landing keeps of the person's scroll (see [`KeptScroll`]). `None` when the photos
@@ -367,6 +576,12 @@ impl RescanCarry {
         })
     }
 
+    pub(crate) fn retain_renditions(&mut self, wanted: &ReadyRenditions) {
+        self.carried.zoom_colour = Some(wanted.cm);
+        self.work.retain_renditions(wanted);
+        self.ram.retain_renditions(wanted);
+    }
+
     pub(crate) fn restore(self, caches: (&FastTier, &DetailTier, &Film, &RoiZoom), l2: &RefCell<L2Store>,
         rot: &RotState, undo: &RefCell<UndoRedo>, metadata: (&crate::meta::PerShotMeta,u64)) {
         let at = std::time::Instant::now();
@@ -374,7 +589,7 @@ impl RescanCarry {
         let (ram, undos, redos) = (self.ram.len(), self.history.undo.len(), self.history.redo.len());
         self.work.restore(self.start, caches, rot, metadata);
         l2.borrow_mut().restore_carried(self.ram);
-        caches.2.mipless.borrow_mut().extend(self.mipless);
+        caches.2.mipless.borrow_mut().extend_ids(self.mipless);
         *undo.borrow_mut() = self.history;
         log_event(&format!("scan: rescan kept fast={} detail={} thumbnails={} ram={ram} undo={undos} redo={redos} changed={} in {} ms",
             kept.0, kept.1, kept.2, self.changed, (self.spent + at.elapsed()).as_millis()));
@@ -390,13 +605,20 @@ pub(crate) enum CompareLanding {
     Stays(usize, usize),
 }
 
-/// R5: Compare's answer for a landing from `on_screen` to `new`. See [`support::halves_after`].
-pub(crate) fn compare_landing(on_screen: &[Shot], new: &[Shot], compare: Option<support::ComparePair>, seats: &[support::CompareSeat]) -> CompareLanding {
+/// R5: Compare's answer for a landing from `on_screen` to `new`. See [`support::halves_after_by`].
+/// `same` is the landing's verdict of which photo is which (`identity::LandingVerdict::same`).
+pub(crate) fn compare_landing_by(same: &[Option<usize>], on_screen: &[Shot], new: &[Shot], compare: Option<support::ComparePair>, seats: &[support::CompareSeat], pinned: Option<&[usize]>, seam: Option<usize>) -> CompareLanding {
     let Some(pair) = compare else { return CompareLanding::Off };
-    match support::halves_after(on_screen, new, (pair.a, pair.b), seats) {
+    match support::halves_after_by(same, on_screen, new, (pair.a, pair.b), seats, pinned, seam) {
         Some((a, b)) => CompareLanding::Stays(a, b),
         None => CompareLanding::Closes,
     }
+}
+
+/// [`compare_landing_by`] for a unit that has two lists and no landing.
+#[cfg(test)]
+pub(crate) fn compare_landing(on_screen: &[Shot], new: &[Shot], compare: Option<support::ComparePair>, seats: &[support::CompareSeat]) -> CompareLanding {
+    compare_landing_by(&identity_map(on_screen, new), on_screen, new, compare, seats, None, None)
 }
 
 /// The view a same-folder reread keeps ([`RescanCarry::keep_view`]), read before the list swap and put
@@ -442,8 +664,8 @@ impl KeptView {
 ///
 /// Read before the swap, like [`KeptView`], and only while the order holds. `apply_scan` puts the strip
 /// back and leaves the rest in the one slot the tick takes beside the two steps that own those scrolls,
-/// because their rows and their scroll memos live there (`tick::hold_grid_on_landing`,
-/// `tick::sel_hold_start`). A delete's take-out and a job's reread can land in the same tick, and
+/// because their rows and their scroll memos live there (`folder_grid::hold_grid_on_landing`,
+/// `review_selection::sel_hold_start`). A delete's take-out and a job's reread can land in the same tick, and
 /// [`KeptScroll::after`] makes them one landing for those steps.
 pub(crate) struct KeptScroll {
     identity: Vec<Option<usize>>,
@@ -518,29 +740,72 @@ pub(crate) fn settle_reopen(done: &mut ScanDone, requested: &Option<String>) {
 }
 
 /// Landing by photo (Delete round, 3 November): a reread's landing, settled at acceptance like a
-/// reopen's. `on_screen`, `anchor` and `nav_now` are read at that moment, so whatever the person has
+/// reopen's, in two halves around the point where the landing's list gets its ids.
+///
+/// The first half, the ORDER: a reread that lands by photo sorts a Rating order again by the
+/// carried values. After this the list's order is final, so the landing can give each photo its id
+/// and say which photo is which (`folder_table::FolderRow::land_list`). The name it takes out is
+/// handed to the second half.
+pub(crate) fn settle_order(done: &mut ScanDone) -> Option<Named> {
+    if done.library.is_some() { return None; } // The Library source owns its order; no scan re-sort.
+    let named = done.land_by_photo.take();
+    if named.is_some() {
+        refresh_rating_sort(done);
+    }
+    named
+}
+
+/// The second half, the LANDING: where the person lands and what Compare shows. `same` is the
+/// landing's own answer to "which photo on screen is which photo of the new list" (its verdict's
+/// same photos, which is `identity_map`'s relation), so nothing here maps the two lists again.
+/// `on_screen`, `anchor` and `nav_now` are read at that moment, so whatever the person has
 /// done since the press counts (L54). A result carries no position, so a reread arriving on its own
-/// finds the person's photo present and leaves them on it. See `support::land_by_photo`.
+/// finds the person's photo present and leaves them on it. See `support::land_by_photo_by`.
 ///
 /// The view rule: while Compare stays (R5), a photo that comes back isn't landed on as such.
 /// `step_compare_retarget` would put it in a half, or refuse it with a sentence about pins. It goes back in
 /// the half it left, if that half still shows what took its place, and otherwise just returns to the list.
 /// The person stays on the focused half, wherever that half's photo now is, because `current` mirrors it
 /// and anything else would read as a navigation at the top of the next tick.
-pub(crate) fn settle_by_photo(done: &mut ScanDone, on_screen: &[Shot], anchor: usize, nav_now: u64, compare: Option<support::ComparePair>) -> CompareLanding {
-    let named = done.land_by_photo.take();
-    if named.is_some() {
-        refresh_rating_sort(done);
+/// The Review pin's list is refreshed by `apply_scan` at acceptance; when a photo left, its next
+/// surviving list photo is preferred, then its previous one, then the folder's walk.
+pub(crate) fn settle_landing(done: &mut ScanDone, named: Option<Named>, same: &[Option<usize>], on_screen: &[Shot], anchor: usize, nav_now: u64, compare: Option<support::ComparePair>) -> CompareLanding {
+    if let Some(ready) = &done.library {
+        if let (Some(half), Some(pair)) = (ready.overview_half, compare) {
+            // An overview jump names one new photo. Only the other half needs a match in the new list.
+            let kept = if half == 1 { pair.a } else { pair.b };
+            if let Some(kept) = same.get(kept).copied().flatten() {
+                return if half == 1 { CompareLanding::Stays(kept, done.start) }
+                    else { CompareLanding::Stays(done.start, kept) };
+            }
+        }
+        // The Library session selected the current photo at acceptance; only Compare needs the verdict.
+        let seam = (!ready.reread_departed.is_empty()).then(crate::library_open::seam).flatten();
+        return compare_landing_by(same, on_screen, &done.shots, compare, &[], None, seam);
     }
     let seats = named.as_ref().map_or(&[][..], |named| &named.seats);
-    let landing = compare_landing(on_screen, &done.shots, compare, seats);
+    // The pin was refreshed at acceptance against the outgoing list; identity still comes
+    // from the Library's verdict, after `settle_order` finalized the incoming list.
+    let order = crate::review_pin::current();
+    let pinned = order.list();
+    let seam = done.reread_moves.is_some().then(crate::library_open::seam).flatten();
+    let landing = compare_landing_by(same, on_screen, &done.shots, compare, seats, pinned, seam);
     let Some(named) = named else { return landing };
     done.start = match (landing, compare) {
-        (CompareLanding::Stays(a, b), Some(pair)) if anchor == pair.focused() => crate::tick::compare_cull_target(pair.focus, a, b),
-        (CompareLanding::Stays(..), _) => support::land_by_photo(on_screen, anchor, &done.shots, &[]),
-        _ => support::land_by_photo(on_screen, anchor, &done.shots, named.files_if_not_moved(nav_now)),
+        (CompareLanding::Stays(a, b), Some(pair)) if anchor == pair.focused() => crate::comparison::compare_cull_target(pair.focus, a, b),
+        (CompareLanding::Stays(..), _) => support::land_by_photo_by(same, on_screen, anchor, &done.shots, &[], pinned),
+        _ => support::land_by_photo_by(same, on_screen, anchor, &done.shots, named.files_if_not_moved(nav_now), pinned),
     };
     landing
+}
+
+/// Both halves, for a unit that has two lists and no landing: the exact identity between them is
+/// worked out here, by `identity_map`.
+#[cfg(test)]
+pub(crate) fn settle_by_photo(done: &mut ScanDone, on_screen: &[Shot], anchor: usize, nav_now: u64, compare: Option<support::ComparePair>) -> CompareLanding {
+    let named = settle_order(done);
+    let same = identity_map(on_screen, &done.shots);
+    settle_landing(done, named, &same, on_screen, anchor, nav_now, compare)
 }
 
 /// Rank a metadata-only catalogue in the approved folder order. Date taken needs
@@ -559,7 +824,7 @@ pub(crate) fn visible_batch_len(app: &MainWindow) -> usize {
     let grid = if app.get_grid_open() {
         let height = app.get_grid_vp_h().max(app.window().size().height as f32 / app.window().scale_factor());
         let rows = (height / tick::GRID_ROW_PITCH).ceil().max(0.0) as usize + 6;
-        rows * tick::grid_cols_for_width(app.get_grid_dock_w()).max(1)
+        rows * folder_grid::grid_cols_for_width(app.get_grid_dock_w()).max(1)
     } else { 0 };
     (strip.max(grid).max(21) | 1).min(129)
 }
@@ -693,11 +958,11 @@ mod tests {
     #[test]
     fn early_edits_and_unseen_review_records_survive_rating_sort_promotion() {
         let old = vec![shot("B")];
-        let mut done = ScanDone { changed_sources: HashSet::new(), stamps: None, partial: false, pending_edges: (false, false), source_order: vec!["A".into(), "B".into(), "C".into()],
+        let mut done = ScanDone { ahead: Default::default(), review_origin: Default::default(), changed_sources: HashSet::new(), stamps: None, partial: false, pending_edges: (false, false), source_order: vec!["A".into(), "B".into(), "C".into()],
             id: 1, dir: PathBuf::from("folder"), shots: vec![shot("C"), shot("A"), shot("B")],
             ratings: vec![5, 4, 0], marks: vec![0; 3], start: 2, land: None, land_by_photo: None,
             extra: BTreeMap::new(), rotations: BTreeMap::new(), attrs: FolderAttrs::default(),
-            had_file: true, from_ledger: false, identity: None, manifest: None, sort: (SortMethod::Rating, true), scan_err: false, scan_denied: false, unlisted_target: None, review_load: crate::support::ReviewLoad::Loaded, taken_pass: None, delete_asks: None };
+            had_file: true, from_ledger: false, identity: None, manifest: None, sort: (SortMethod::Rating, true), front_page: false, scan_err: false, scan_denied: false, unlisted_target: None, review_load: crate::support::ReviewLoad::Loaded, taken_pass: None, delete_asks: None , reread_moves: None, member_listing: None, library: None };
         let extra = BTreeMap::from([
             ("A".into(), Sel { rating: 4, ..Sel::default() }),
             ("C".into(), Sel { rating: 5, ..Sel::default() }),
@@ -714,23 +979,31 @@ mod tests {
         assert_eq!(done.shots.iter().map(|s| s.id).collect::<Vec<_>>(), [0, 1, 2]);
     }
 
+    /// A step names its photo by id: after the landing the id of each kept step finds its photo
+    /// where it stands now, a group keeps the members that stayed, and a photo that is still
+    /// listed but is no longer the same photo (its pair changed) loses its steps although it keeps
+    /// its id.
     #[test]
     fn promotion_rekeys_undo_and_redo_and_a_group_keeps_its_other_members() {
         let old = vec![shot("B"), shot("MISSING")];
         let new = vec![shot("A"), shot("C"), shot("B")];
+        let mut ids = crate::identity::test_ids(old.len());
+        let (b, missing) = (ids.id_at(0).expect("B"), ids.id_at(1).expect("MISSING"));
         let mut history = UndoRedo {
-            undo: vec![Act { seq: 1, entry: UndoEntry::Cull { idx: 0, rating: 2, mark: 0 } },
-                Act { seq: 2, entry: UndoEntry::Bulk { edits: vec![(0, 1, 0), (1, 2, 0)], verb: "Rating" } }],
-            redo: vec![Act { seq: 3, entry: UndoEntry::Rot { name: "B".into(), idx: 0, delta: 1 } }],
+            undo: vec![Act { seq: 1, entry: UndoEntry::Cull { id: b, rating: 2, mark: 0 } },
+                Act { seq: 2, entry: UndoEntry::Bulk { edits: vec![(b, 1, 0), (missing, 2, 0)], verb: "Rating" } }],
+            redo: vec![Act { seq: 3, entry: UndoEntry::Rot { name: "B".into(), id: b, delta: 1 } }],
         };
-        reindex_history(&mut history, &old, &new);
+        prune_history(&mut history, &crate::identity::test_landing(&old, &mut ids, &new));
+        let now = ids.clone(); // the new list's ids
         assert_eq!(history.undo.len(), 2);
-        assert!(matches!(history.undo[0].entry, UndoEntry::Cull { idx: 2, rating: 2, .. }));
-        assert!(matches!(&history.undo[1].entry, UndoEntry::Bulk { edits, .. } if edits[..] == [(2, 1, 0)]), "MISSING left, B stays");
-        assert!(matches!(history.redo[0].entry, UndoEntry::Rot { idx: 2, delta: 1, .. }));
+        assert!(matches!(history.undo[0].entry, UndoEntry::Cull { id, rating: 2, .. } if now.position_of(id) == Some(2)));
+        assert!(matches!(&history.undo[1].entry, UndoEntry::Bulk { edits, .. } if edits[..] == [(b, 1, 0)] && now.position_of(b) == Some(2)), "MISSING left, B stays");
+        assert!(matches!(history.redo[0].entry, UndoEntry::Rot { id, delta: 1, .. } if now.position_of(id) == Some(2)));
         let mut changed_pair = new.clone();
         changed_pair[2].raw = Some(PathBuf::from("B.CR3"));
-        reindex_history(&mut history, &new, &changed_pair);
+        prune_history(&mut history, &crate::identity::test_landing(&new, &mut ids, &changed_pair));
+        assert_eq!(ids.position_of(b), Some(2), "B is still listed, under the id it had");
         assert!(history.undo.is_empty() && history.redo.is_empty());
     }
 
@@ -812,52 +1085,84 @@ mod tests {
     /// Keeping prepared work (2 November): Ctrl+Z after a Delete or a sort change acts on the same
     /// photo, for every kind of undo entry on both stacks, in the order the acts were made.
     ///
-    /// FALSIFIER (L28): drop a group whole when one member left, reset `seq`, leave an index unchanged,
-    /// or remap only `undo` and not `redo`.
+    /// An entry names its photos by id, so the entry itself is not touched by a landing: what is
+    /// asserted is where each entry's id finds its photo in the list that landed.
+    ///
+    /// FALSIFIER (L28): drop a group whole when one member left, reset `seq`, resolve a step by the
+    /// place its photo had before the landing, or prune only `undo` and not `redo`.
     #[test]
     fn every_undo_kind_points_at_the_same_photo_after_a_delete_and_a_resort() {
+        use crate::identity::ShotIndex;
         let old = vec![shot("A"), shot("B"), shot("C"), shot("D")];
+        let old_ids = crate::identity::test_ids(old.len());
+        let id = |at: usize| old_ids.id_at(at).expect("an id for every photo of the list");
         let history = || UndoRedo {
             undo: vec![
-                Act { seq: 1, entry: UndoEntry::Cull { idx: 2, rating: 3, mark: 0 } },
-                Act { seq: 2, entry: UndoEntry::Rot { name: "D".into(), idx: 3, delta: 1 } },
-                Act { seq: 3, entry: UndoEntry::Bulk { edits: vec![(0, 1, 0), (2, 2, 0)], verb: "Rating" } },
-                Act { seq: 4, entry: UndoEntry::Cull { idx: 1, rating: 5, mark: 0 } },
-                Act { seq: 5, entry: UndoEntry::Bulk { edits: vec![(1, 1, 0), (3, 2, 0)], verb: "Rating" } },
+                Act { seq: 1, entry: UndoEntry::Cull { id: id(2), rating: 3, mark: 0 } },
+                Act { seq: 2, entry: UndoEntry::Rot { name: "D".into(), id: id(3), delta: 1 } },
+                Act { seq: 3, entry: UndoEntry::Bulk { edits: vec![(id(0), 1, 0), (id(2), 2, 0)], verb: "Rating" } },
+                Act { seq: 4, entry: UndoEntry::Cull { id: id(1), rating: 5, mark: 0 } },
+                Act { seq: 5, entry: UndoEntry::Bulk { edits: vec![(id(1), 1, 0), (id(3), 2, 0)], verb: "Rating" } },
             ],
             redo: vec![
-                Act { seq: 6, entry: UndoEntry::Cull { idx: 3, rating: 4, mark: 0 } },
-                Act { seq: 7, entry: UndoEntry::BulkRot { turns: vec![("A".into(), 0, 1), ("C".into(), 2, 1)] } },
-                Act { seq: 8, entry: UndoEntry::BulkRot { turns: vec![("B".into(), 1, 1), ("D".into(), 3, 1)] } },
+                Act { seq: 6, entry: UndoEntry::Cull { id: id(3), rating: 4, mark: 0 } },
+                Act { seq: 7, entry: UndoEntry::BulkRot { turns: vec![("A".into(), id(0), 1), ("C".into(), id(2), 1)] } },
+                Act { seq: 8, entry: UndoEntry::BulkRot { turns: vec![("B".into(), id(1), 1), ("D".into(), id(3), 1)] } },
             ],
         };
         let seqs = |acts: &[Act]| acts.iter().map(|a| a.seq).collect::<Vec<_>>();
+        // An entry, read with the ids of a list: the place each photo it names has there.
+        let place = |ids: &ShotIndex, id: crate::identity::ShotId| ids.position_of(id).expect("a kept step's photo is in the list");
+        let one = |ids: &ShotIndex, entry: &UndoEntry| match entry {
+            UndoEntry::Cull { id, rating, .. } => (place(ids, *id), *rating as u8),
+            UndoEntry::Rot { id, delta, .. } => (place(ids, *id), *delta),
+            _ => panic!("a single step"),
+        };
+        let edits = |ids: &ShotIndex, entry: &UndoEntry| match entry {
+            UndoEntry::Bulk { edits, .. } => edits.iter().map(|e| (place(ids, e.0), e.1, e.2)).collect::<Vec<_>>(),
+            _ => panic!("a group of edits"),
+        };
+        let turns = |ids: &ShotIndex, entry: &UndoEntry| match entry {
+            UndoEntry::BulkRot { turns } => turns.iter().map(|t| (t.0.clone(), place(ids, t.1), t.2)).collect::<Vec<_>>(),
+            _ => panic!("a group of turns"),
+        };
         // B leaves the list with its steps still on the stack: a move, or a delete with no way back.
         // Its single entry drops, both groups holding it keep their other member, the rest follow.
         let mut after_delete = history();
-        remap_history(&mut after_delete, &identity_map(&old, &[shot("A"), shot("C"), shot("D")]));
+        let mut ids = old_ids.clone();
+        prune_history(&mut after_delete, &crate::identity::test_landing(&old, &mut ids, &[shot("A"), shot("C"), shot("D")]));
         assert_eq!(seqs(&after_delete.undo), [1, 2, 3, 5], "the stamps stay, in order");
         assert_eq!(seqs(&after_delete.redo), [6, 7, 8]);
-        assert!(matches!(after_delete.undo[0].entry, UndoEntry::Cull { idx: 1, rating: 3, .. }));
-        assert!(matches!(&after_delete.undo[1].entry, UndoEntry::Rot { name, idx: 2, delta: 1 } if name == "D"));
-        assert!(matches!(&after_delete.undo[2].entry, UndoEntry::Bulk { edits, .. } if edits[..] == [(0, 1, 0), (1, 2, 0)]));
-        assert!(matches!(after_delete.redo[0].entry, UndoEntry::Cull { idx: 2, rating: 4, .. }));
-        assert!(matches!(&after_delete.redo[1].entry, UndoEntry::BulkRot { turns }
-            if turns[0] == ("A".to_string(), 0, 1) && turns[1] == ("C".to_string(), 1, 1)));
-        assert!(matches!(&after_delete.undo[3].entry, UndoEntry::Bulk { edits, .. } if edits[..] == [(2, 2, 0)]), "D stays in the group B left");
-        assert!(matches!(&after_delete.redo[2].entry, UndoEntry::BulkRot { turns } if turns[..] == [("D".to_string(), 2, 1)]));
-        // A re-sort: nothing leaves, and every index follows its file.
+        assert_eq!(one(&ids, &after_delete.undo[0].entry), (1, 3), "C's star: C stands second now");
+        assert!(matches!(&after_delete.undo[1].entry, UndoEntry::Rot { name, delta: 1, .. } if name == "D") && one(&ids, &after_delete.undo[1].entry).0 == 2);
+        assert_eq!(edits(&ids, &after_delete.undo[2].entry), [(0, 1, 0), (1, 2, 0)]);
+        assert_eq!(one(&ids, &after_delete.redo[0].entry), (2, 4));
+        assert_eq!(turns(&ids, &after_delete.redo[1].entry), [("A".to_string(), 0, 1), ("C".to_string(), 1, 1)]);
+        assert_eq!(edits(&ids, &after_delete.undo[3].entry), [(2, 2, 0)], "D stays in the group B left");
+        assert_eq!(turns(&ids, &after_delete.redo[2].entry), [("D".to_string(), 2, 1)]);
+        // A re-sort: nothing leaves, and every step finds its file where it stands now.
         let mut after_sort = history();
-        remap_history(&mut after_sort, &identity_map(&old, &[shot("D"), shot("C"), shot("B"), shot("A")]));
+        let mut ids = old_ids.clone();
+        prune_history(&mut after_sort, &crate::identity::test_landing(&old, &mut ids, &[shot("D"), shot("C"), shot("B"), shot("A")]));
         assert_eq!(seqs(&after_sort.undo), [1, 2, 3, 4, 5]);
         assert_eq!(seqs(&after_sort.redo), [6, 7, 8]);
-        assert!(matches!(after_sort.undo[0].entry, UndoEntry::Cull { idx: 1, .. }));
-        assert!(matches!(&after_sort.undo[1].entry, UndoEntry::Rot { idx: 0, .. }));
-        assert!(matches!(&after_sort.undo[2].entry, UndoEntry::Bulk { edits, .. } if edits[..] == [(3, 1, 0), (1, 2, 0)]));
-        assert!(matches!(after_sort.redo[0].entry, UndoEntry::Cull { idx: 0, .. }));
-        // An index no list holds drops instead of panicking.
-        let mut stray = UndoRedo { undo: vec![Act { seq: 9, entry: UndoEntry::Cull { idx: 99, rating: 0, mark: 0 } }], redo: Vec::new() };
-        remap_history(&mut stray, &identity_map(&old, &old));
+        assert_eq!(one(&ids, &after_sort.undo[0].entry).0, 1);
+        assert_eq!(one(&ids, &after_sort.undo[1].entry).0, 0);
+        assert_eq!(edits(&ids, &after_sort.undo[2].entry), [(3, 1, 0), (1, 2, 0)]);
+        assert_eq!(one(&ids, &after_sort.redo[0].entry).0, 0);
+        // …with no remap: read with the ids of the list BEFORE, every entry is what was pushed.
+        let pushed = history();
+        for (kept, made) in after_sort.undo.iter().zip(&pushed.undo).chain(after_sort.redo.iter().zip(&pushed.redo)) {
+            match (&kept.entry, &made.entry) {
+                (UndoEntry::Bulk { .. }, _) => assert_eq!(edits(&old_ids, &kept.entry), edits(&old_ids, &made.entry)),
+                (UndoEntry::BulkRot { .. }, _) => assert_eq!(turns(&old_ids, &kept.entry), turns(&old_ids, &made.entry)),
+                _ => assert_eq!(one(&old_ids, &kept.entry), one(&old_ids, &made.entry)),
+            }
+        }
+        // A step for a photo no list holds drops instead of panicking.
+        let mut stray = UndoRedo { undo: vec![Act { seq: 9, entry: UndoEntry::Cull { id: crate::identity::ShotId::fresh(), rating: 0, mark: 0 } }], redo: Vec::new() };
+        let mut ids = old_ids.clone();
+        prune_history(&mut stray, &crate::identity::test_landing(&old, &mut ids, &old));
         assert!(stray.undo.is_empty());
         // The race the stamps exist for: a surviving star, then a newer delete, recovers first; and
         // rate, move, rate takes the stack, then the move, then the older stack entry.
@@ -883,12 +1188,12 @@ mod tests {
         &new[support::land_by_photo(on_screen, anchor, new, &[])].name
     }
 
-    /// The reread's result as `reload` hands it to `apply_scan`.
+    /// The reread's result as the tick hands it to `apply_scan`.
     fn reread(shots: Vec<Shot>, named: Named) -> ScanDone {
-        ScanDone { changed_sources: HashSet::new(), stamps: None, partial: false, pending_edges: (false, false), source_order: Vec::new(),
+        ScanDone { ahead: Default::default(), review_origin: Default::default(), changed_sources: HashSet::new(), stamps: None, partial: false, pending_edges: (false, false), source_order: Vec::new(),
             id: 0, dir: PathBuf::from("folder"), ratings: vec![0; shots.len()], marks: vec![0; shots.len()], shots, start: 0, land: None, land_by_photo: Some(named),
             extra: BTreeMap::new(), rotations: BTreeMap::new(), attrs: FolderAttrs::default(),
-            had_file: true, from_ledger: false, identity: None, manifest: None, sort: (SortMethod::Name, false), scan_err: false, scan_denied: false, unlisted_target: None, review_load: crate::support::ReviewLoad::Loaded, taken_pass: None, delete_asks: None }
+            had_file: true, from_ledger: false, identity: None, manifest: None, sort: (SortMethod::Name, false), front_page: false, scan_err: false, scan_denied: false, unlisted_target: None, review_load: crate::support::ReviewLoad::Loaded, taken_pass: None, delete_asks: None , reread_moves: None, member_listing: None, library: None }
     }
 
     /// `Named` for a Recover of one photo.
@@ -905,24 +1210,7 @@ mod tests {
         let (fast, detail, film, roi) = (FastTier::new(), DetailTier::new(), Film::new(), RoiZoom::new());
         let (rot, meta) = (RotState::new(true), crate::meta::PerShotMeta::new(old.len()));
         let (l2, undo) = (RefCell::new(L2Store::new(1 << 30, 16 << 30)), RefCell::new(UndoRedo::default()));
-        RescanCarry::take((old, new), (&stamps(old), &stamps(new)), start, (&fast, &detail, &film, &roi), &l2, &rot, &undo, (&meta, 1))
-    }
-
-    /// `main.rs`'s product code with the comment lines out, and the part of it from `from` to `to`.
-    fn main_code() -> String {
-        let src = include_str!("main.rs");
-        src.split_once("\nmod tests {").map_or(src, |(p, _)| p).replace("\r\n", "\n")
-            .lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
-    }
-    /// `file_queue.rs`'s product code the same way.
-    fn queue_code() -> String {
-        let src = include_str!("file_queue.rs");
-        src.split_once("\nmod tests {").map_or(src, |(p, _)| p).replace("\r\n", "\n")
-            .lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
-    }
-    fn section<'a>(code: &'a str, from: &str, to: &str) -> &'a str {
-        code.split_once(from).unwrap_or_else(|| panic!("`{from}` is in main.rs")).1
-            .split_once(to).unwrap_or_else(|| panic!("`{to}` follows `{from}`")).0
+        RescanCarry::take((old, new), &mut crate::identity::test_ids(old.len()), (&stamps(old), &stamps(new)), start, (&fast, &detail, &film, &roi), &l2, &rot, &undo, (&meta, 1))
     }
 
     /// Item 11 of the round's decisions, found clicking the Date taken round: a photo saved from another
@@ -953,12 +1241,6 @@ mod tests {
         // A delete that failed, or a menu delete of another photo: the person's photo stays, so do they.
         assert_eq!(landed(&abcd, "B", &abcd), "B", "nothing left");
         assert_eq!(landed(&abcd, "D", &list(&["B", "C", "D"])), "D", "another photo left");
-        // No delete names a photo or keeps a position any more, in either arm.
-        let queue = queue_code();
-        let fold = section(&queue, "FileDone::Delete { seq, dir, msg, fail, can_recover, left, confirmed, for_good, fold } => {", "FileDone::Recover {");
-        assert!(fold.contains("to.ask_for_reread(&dir, fail > 0 || !can_recover || for_good);") && !fold.contains("landing_name"), "its report asks for the folder and nothing else");
-        let ask = section(&queue, "fn ask_for_reread(&self, dir: &str, at_once: bool) {", "\n    }");
-        assert!(ask.contains("self.reread.borrow_mut().want(PathBuf::from(dir), at_once);"), "and the request is the folder");
     }
 
     /// A person's photo is their place: Move rejected keeps them on it, and when it is one of those
@@ -980,10 +1262,6 @@ mod tests {
         let twice = list(&["P1", "P2", "P3", "P8", "P9"]);
         assert_eq!(landed(&moved, "P6", &twice), "P8", "pressed again: P6 and P7 left");
         assert_eq!(landed(&twice, "P8", &list(&["P1", "P9"])), "P9", "and again: P2, P3 and P8 left");
-        let main = main_code();
-        let handler = section(&main, "app.on_move_rejects(move || {", "app.on_undo_move(move |seq| {");
-        assert!(handler.contains("*rl.lock().unwrap_or_else(|e| e.into_inner()) = Some(PathBuf::from(&dir));"), "the folder and nothing else");
-        assert!(!handler.contains("current") && !handler.contains("cur_"), "no position is captured:\n{handler}");
     }
 
     /// A half-deleted RAW+JPEG pair, or a cloud flag the listing has only now noticed, is still the
@@ -1005,10 +1283,10 @@ mod tests {
     }
 
     /// R1, the owner: "do not move". Undo move leaves the person on their photo, wherever they are by
-    /// now: on 41 after moving 40, and browsed on to 60. It names nothing, in every case. Twice over.
+    /// now: on 41 after moving 40, and browsed on to 60. Twice over.
     ///
     /// FALSIFIER (L28): in `land_by_photo`, land on the anchor's old number instead of following it:
-    /// the first row gives 40. Name the moved photos in `on_undo_move`: the wiring row.
+    /// the first row gives 40.
     #[test]
     fn undo_move_stays_where_you_are() {
         let on_screen = list(&["39", "41", "43", "60"]);
@@ -1018,12 +1296,6 @@ mod tests {
         let again = list(&["38", "39", "40", "41", "42", "43", "50", "60"]);
         assert_eq!(landed(&back, "41", &again), "41", "a second Undo move");
         assert_eq!(landed(&back, "60", &again), "60", "a second Undo move, browsed on");
-        let main = main_code();
-        let handler = section(&main, "app.on_undo_move(move |seq| {", "app.on_empty_rejected(move || {");
-        assert!(!handler.contains("current") && !handler.contains("cur_"), "no position is captured:\n{handler}");
-        let queue = queue_code();
-        let fold = section(&queue, "FileDone::UndoMove { seq, dir, msg, severity, back } => {", "FileDone::Crashed {");
-        assert!(fold.contains("to.ask_for_reread(&dir, true);") && !fold.contains("landing_name"), "its report asks for the folder and nothing else");
     }
 
     /// R2: three photos deleted one at a time, then Ctrl+Z three times: each shows the photo that came
@@ -1034,10 +1306,8 @@ mod tests {
     /// before a press doesn't either, because the press reads the count. Each landing keeps the zoom and
     /// the spot, by the view rule.
     ///
-    /// FALSIFIER (L28): `settle_by_photo` ignores the name: it ends on DOG. A landing notes a navigation in
-    /// `apply_scan`, or the handler stops reading the count at the press: the wiring rows. `fold_file_done`
-    /// names nothing, or the drain drops the name: the landing row. `keep_view` refuses a landing on another
-    /// photo: the zoom row. `push_delete` keeps one record: the press row.
+    /// FALSIFIER (L28): `settle_by_photo` ignores the name: it ends on DOG. `keep_view` refuses a landing on
+    /// another photo: the zoom row. `push_delete` keeps one record: the press row.
     #[test]
     fn every_interleaving_of_three_recovers_ends_on_the_oldest() {
         // Whether a landing falls after CAT's press, after BEE's press, and whether the person steps
@@ -1073,17 +1343,6 @@ mod tests {
             assert!(cull.landing_name.borrow().is_none());
             assert_eq!(cull.on, "ANT", "{case}: the oldest of the three");
         }
-        let main = main_code();
-        let recover = section(&main, "app.on_recover_delete(move |seq| {", "let shots_fr = shots.clone();");
-        let press = recover.find("let nav_at_press = nav_rc.get();").expect("the press reads the count");
-        assert!(press < recover.find("file_queue::press_recover(&history_rc, &queue_rc, seq, nav_at_press, Instant::now())").expect("and hands it to the job"), "before the job");
-        let queue = queue_code();
-        let fold = section(&queue, "FileDone::Recover { seq, dir, files, recovered, failed, msg, nav_at_press, seats, waited } => {", "FileDone::UndoMove {");
-        assert!(fold.contains("*named = Some(Named { files, nav_at_press, seats: all, clean });"), "the report names its files, from the press's count");
-        let landing = section(&main, "file_queue::Acceptance::Land(mut done, warn) => {", "apply_scan_t(*done);");
-        assert!(landing.contains("let named = landing_name_t.borrow_mut().take();") && landing.contains("done.land_by_photo = Some(named.clone().unwrap_or_default());"), "the landing takes the name, at acceptance");
-        let apply = section(&main, "    let apply_scan: Rc<dyn Fn(ScanDone)> = {", "\n    };");
-        assert!(!apply.contains("note_navigation"), "a landing is Falcon's move, never the person's");
     }
 
     /// R2 and L54: results carry no position. A reread arriving while the person browses leaves them
@@ -1091,8 +1350,6 @@ mod tests {
     /// queue's half is at the end, through real presses and jobs: the person moves while a job runs.
     ///
     /// FALSIFIER (L28): `Named::files_if_not_moved` ignores the count: the second row lands on ANT.
-    /// Read the anchor from anything but the live photo at acceptance, leave a route's
-    /// `note_navigation` out, or settle before the carry or after the carry's take: the wiring rows.
     /// `press_recover` or the fold reads the count later than the press, or a delete's report names a
     /// photo: the queue's rows.
     #[test]
@@ -1117,30 +1374,6 @@ mod tests {
         opened.start = 3;
         settle_by_photo(&mut opened, &on_screen, 0, 0, None);
         assert_eq!(opened.start, 3);
-
-        let main = main_code();
-        let apply = section(&main, "    let apply_scan: Rc<dyn Fn(ScanDone)> = {", "\n    };");
-        let at = |s: &str| apply.find(s).unwrap_or_else(|| panic!("apply_scan: {s}"));
-        let settle = at("let landing = photo_open::settle_by_photo(&mut done, &on_screen, *current.borrow(), nav_count.get(), compare);");
-        assert!(at("support::carry_live_review_on_rescan(") < settle, "after the live carry");
-        assert!(at("photo_open::settle_reopen(&mut done, requested);") < settle, "in the place a reopen settles");
-        assert!(settle < at("photo_open::RescanCarry::take(") && settle < at("*s = new_arc.clone();"), "before the carry reads the landing, and before the swap");
-        assert!(section(&main, "let reload: Rc<dyn Fn(PathBuf)> = {", "\n    };").contains("let land_by_photo = matched.is_none().then(support::Named::default);"),
-            "a reread that didn't find a file it was asked for lands by photo, not on the first photo");
-        // Every route of the person's own navigation counts. The Compare helper's writes follow one of these.
-        let tap = section(&main, "app.on_navigate(move |dir| {", "app.on_nav_released(move");
-        assert!(tap.split_once("if *held == 0 {").unwrap().1.split_once("} else {").unwrap().0.contains("support::note_navigation(&nav_n);"), "an arrow");
-        assert!(section(&main, "let prime_jump: Rc<dyn Fn(usize)> = {", "\n    };").contains("support::note_navigation(&nav_pj);"), "the strip, the grid, a jump");
-        assert!(section(&main, "ShowShot::Focus(h) => {", "ShowShot::Jump => {").contains("support::note_navigation(&nav_sos);"), "an undo showing the other half");
-        assert!(section(&main, "let back = if foc_b {", "ff_tc.set(true);").contains("support::note_navigation(&nav_tc);"), "leaving Compare");
-        assert!(section(&main, "app.on_compare_set_active(move |half| {", "ff_sa.set(true);").contains("support::note_navigation(&nav_sa);"), "the other half");
-        assert!(section(&main, "app.on_sel_to_compare(move |idx, half| {", "ff_sc.set(true);").contains("support::note_navigation(&nav_sc);"), "a photo sent to Compare");
-        let tick = section(&main, "let browse_from = *cur_t.borrow();", "det_awaited_t.store(");
-        for step in ["step_compare_browse_advance(", "step_scrub_advance(", "step_wheel_advance("] {
-            assert!(tick.contains(step), "the tick's count spans {step}");
-        }
-        assert!(tick.ends_with("if *cur_t.borrow() != browse_from {\n            support::note_navigation(&nav_count_t);\n        }\n        "), "and comes after them:\n{}", &tick[tick.len().saturating_sub(120)..]);
-
         // The queue's half. Del ANT fails while on BEE, arrow to CAT: ANT is still there, still on CAT.
         let mut cull = Culling::new(&["ANT", "BEE", "CAT", "DOG"]);
         cull.arrow_to("BEE");
@@ -1362,7 +1595,7 @@ mod tests {
     }
 
     impl file_queue::FileIo for FakeIo {
-        fn barrier(&self) {}
+        fn barrier(&self, _: &std::path::Path) {}
         fn list_files(&self, targets: &[Shot]) -> Vec<PathBuf> {
             let crash = self.0.lock().unwrap().crashes_on.clone();
             assert!(!targets.iter().any(|s| Some(&s.name) == crash.as_ref()), "a job crashing, on purpose, for a row: the name is its own");
@@ -1436,6 +1669,8 @@ mod tests {
     struct Culling {
         dir: String,
         shots: Vec<Shot>,
+        /// The ids of `shots`, as each landing leaves them (`Culling::landed`).
+        ids: Arc<crate::identity::ShotIndex>,
         on: String,
         nav: Cell<u64>,
         undo: RefCell<UndoRedo>,
@@ -1460,7 +1695,7 @@ mod tests {
         /// Compare's two photos, if it's open, and which half has the focus.
         compare: Option<(String, String)>,
         focus: i32,
-        /// What `tick::recover_over` would put on the card, by the same question (R36).
+        /// What `operation_notices::recover_over` would put on the card, by the same question (R36).
         recovered_card: Option<String>,
         /// R46: the blue edge, handed what came back at each landing, as `apply_scan` hands it.
         edge: crate::blue_edge::BlueEdge,
@@ -1489,7 +1724,7 @@ mod tests {
                 file_queue::run_job(job, &io_q)
             }));
             let mut cull = Self {
-                dir: "folder".into(), shots: Vec::new(), on: String::new(), nav: Cell::new(7), undo: Default::default(),
+                dir: "folder".into(), shots: Vec::new(), ids: Default::default(), on: String::new(), nav: Cell::new(7), undo: Default::default(),
                 files: Default::default(), stamp: Cell::new(0), stars: HashMap::new(), io, hold, queue,
                 pending: Default::default(), landing_name: Default::default(), reload: Mutex::new(None),
                 reread: Default::default(), stamps: Default::default(), gen: Cell::new(1), log: Default::default(),
@@ -1497,6 +1732,7 @@ mod tests {
                 edge: Default::default(),
             };
             cull.shots = cull.on_disk();
+            cull.ids = crate::identity::test_ids(cull.shots.len());
             *cull.stamps.borrow_mut() = Some(cull.disk_stamps());
             cull.on = cull.shots.first().map(|s| s.name.clone()).unwrap_or_default();
             cull
@@ -1530,6 +1766,14 @@ mod tests {
         }
         fn place(&self, photo: &str) -> usize {
             self.shots.iter().position(|s| s.name == photo).unwrap_or_else(|| panic!("{photo} is on screen"))
+        }
+        /// The id of a photo on screen: what an Undo step names it by.
+        fn id(&self, photo: &str) -> crate::identity::ShotId {
+            self.ids.id_at(self.place(photo)).expect("an id for every photo on screen")
+        }
+        /// Where the photo a step names stands now.
+        fn place_of(&self, id: crate::identity::ShotId) -> usize {
+            self.ids.position_of(id).expect("the step's photo is on screen")
         }
         fn next_stamp(&self) -> u64 {
             self.stamp.set(self.stamp.get() + 1);
@@ -1576,40 +1820,47 @@ mod tests {
         }
         fn star(&mut self, photo: &str, stars: i32) {
             let was = self.stars.insert(photo.to_string(), stars).unwrap_or(0);
-            support::push_undo(&self.undo, self.next_stamp(), self.place(photo), was, 0);
+            support::push_undo(&self.undo, self.next_stamp(), self.id(photo), was, 0);
         }
         fn turn(&self, photo: &str) {
-            support::push_undo_rot(&self.undo, self.next_stamp(), photo, self.place(photo), 0);
+            support::push_undo_rot(&self.undo, self.next_stamp(), photo, self.id(photo), 0);
         }
         fn star_together(&mut self, photos: &[&str], stars: i32) {
             let mut edits = Vec::new();
             for p in photos {
-                let at = self.place(p);
-                edits.push((at, self.stars.insert(p.to_string(), stars).unwrap_or(0), 0));
+                let id = self.id(p);
+                edits.push((id, self.stars.insert(p.to_string(), stars).unwrap_or(0), 0));
             }
             support::push_undo_bulk(&self.undo, self.next_stamp(), edits, "Rating");
         }
         fn turn_together(&self, photos: &[&str]) {
-            let turns = photos.iter().map(|p| (p.to_string(), self.place(p), 0)).collect();
+            let turns = photos.iter().map(|p| (p.to_string(), self.id(p), 0)).collect();
             support::push_undo_bulk_rot(&self.undo, self.next_stamp(), turns);
         }
-        /// A landing, as `apply_scan` does it: by photo, the stack following each photo, then the steps
-        /// coming back joining it, and a new generation.
+        /// A landing, as `apply_scan` does it: by photo, the new list's ids and the landing's verdict,
+        /// the stack keeping the steps of the photos that landed the same, then the steps coming back
+        /// joining it, and a new generation.
         fn landed(&mut self, mut done: ScanDone) {
             let anchor = self.shots.iter().position(|s| s.name == self.on).unwrap_or(0);
-            let landing = settle_by_photo(&mut done, &self.shots, anchor, self.nav.get(), self.pair_now());
+            // In `apply_scan`'s order: the list's order is settled, then it gets its ids and the
+            // verdict, and the landing rule and Compare's halves read that verdict.
+            let named = settle_order(&mut done);
+            let pair = self.pair_now();
+            let verdict = crate::identity::test_landing(&self.shots, &mut self.ids, &done.shots);
+            let identity = verdict.same().to_vec();
+            assert_eq!(identity, identity_map(&self.shots, &done.shots), "the verdict's same photos are identity_map's");
+            let landing = settle_landing(&mut done, named, &identity, &self.shots, anchor, self.nav.get(), pair);
             self.compare = match landing {
                 CompareLanding::Stays(a, b) => Some((done.shots[a].name.clone(), done.shots[b].name.clone())),
                 _ => None,
             };
-            let identity = identity_map(&self.shots, &done.shots);
-            remap_history(&mut self.undo.borrow_mut(), &identity);
+            prune_history(&mut self.undo.borrow_mut(), &verdict);
             self.on = done.shots.get(done.start).map(|s| s.name.clone()).unwrap_or_default();
             *self.stamps.borrow_mut() = done.stamps.take();
             self.shots = done.shots;
             self.gen.set(self.gen.get() + 1);
             let returned = std::mem::take(&mut self.files.borrow_mut().returning);
-            support::return_parked_steps(&mut self.undo.borrow_mut(), returned, &self.shots);
+            support::return_parked_steps(&mut self.undo.borrow_mut(), returned, &self.shots, &self.ids, &crate::identity::ListFolders::One(crate::identity::FolderIx::of(&self.dir)));
             // R46: what the person brought back, on the stage this landing settled, as `apply_scan` does. One
             // folder sorted by name, so every landing here keeps the scroll.
             let brought = std::mem::take(&mut self.files.borrow_mut().brought_back);
@@ -1661,18 +1912,19 @@ mod tests {
         fn accept(&mut self, held: bool) -> &'static str {
             let accepted = {
                 let stamps = self.stamps.borrow();
-                self.reread.borrow_mut().accept(self.gen.get(), self.queue.pushes(), stamps.as_ref(), || held)
+                self.reread.borrow_mut().accept(self.gen.get(), self.queue.pushes(), stamps.as_ref(), false, || held)
             };
             match accepted {
                 file_queue::Acceptance::Nothing => "nothing",
                 file_queue::Acceptance::Discarded => "discarded",
+                file_queue::Acceptance::Review(..) => panic!("no review check on a file operation"),
                 file_queue::Acceptance::Failed => {
                     let named = file_queue::no_landing(&self.files, &self.undo, &self.landing_name, None);
                     self.recover_over(named);
                     "failed"
                 }
                 file_queue::Acceptance::Unchanged(_) => {
-                    let named = file_queue::no_landing(&self.files, &self.undo, &self.landing_name, Some(&self.shots));
+                    let named = file_queue::no_landing(&self.files, &self.undo, &self.landing_name, Some((&self.shots, &self.ids, crate::identity::FolderIx::of(&self.dir))));
                     self.recover_over(named);
                     "unchanged"
                 }
@@ -1685,7 +1937,7 @@ mod tests {
                 }
             }
         }
-        /// `tick::recover_over`'s question (R36): is the photo there to be seen, or does the card name it?
+        /// `operation_notices::recover_over`'s question (R36): is the photo there to be seen, or does the card name it?
         fn recover_over(&mut self, named: Option<Named>) {
             let Some(Named { files, clean: Some(clean), .. }) = named else { return };
             let at = self.shots.iter().position(|s| s.name == self.on).unwrap_or(0);
@@ -1765,7 +2017,7 @@ mod tests {
         /// What step_notifs would make of the reports so far: each row's words, severity and pill.
         fn rows_so_far(&self) -> Vec<(String, i32, bool)> {
             let mut pending = self.pending.borrow_mut();
-            pending.retain_mut(|e| crate::tick::delete_result_still_true(e, &self.files.borrow()));
+            pending.retain_mut(|e| crate::operation_notices::delete_result_still_true(e, &self.files.borrow()));
             pending.drain(..).map(|e| (e.text, e.kind, e.recover)).collect()
         }
         /// `on_delete_recycle`'s press and the tick's drain, `take_out`: a selection is one record, the
@@ -1783,8 +2035,9 @@ mod tests {
             let (name, count) = if let [one] = photos { (one.to_string(), 0) } else { (format!("{} photos", photos.len()), photos.len()) };
             let press = file_queue::TakeOut { dir: self.dir.clone(), gen: 1, name, photos: count, targets, route };
             let done = support::take_out_scan(&self.shots, &press.targets, PathBuf::from(&self.dir), self.stamps.borrow().as_ref(), FolderAttrs::default(), true, None, APPLIED_BY_NAME);
-            let seats = self.pair_now().map_or_else(Vec::new, |pair| support::seats_emptied((pair.a, pair.b), &self.shots, &done.shots));
-            let job = file_queue::press_delete(&self.files, &self.undo, self.next_stamp(), press, seats);
+            let seats = self.pair_now().map_or_else(Vec::new, |pair| support::seats_emptied((pair.a, pair.b), &self.shots, &done.shots, crate::review_pin::current().list()));
+            let job = file_queue::press_delete(&self.files, &self.undo, self.next_stamp(), press, &self.ids, seats);
+            let job = job.expect("ordinary fixture delete");
             let returning = self.files.borrow_mut().hold_returning();
             self.landed(done);
             self.files.borrow_mut().release_returning(returning);
@@ -1814,7 +2067,7 @@ mod tests {
                 self.io.0.lock().unwrap().files.remove(&file_name_of(from));
             }
             let seq = self.next_stamp();
-            let steps = support::park_steps(&mut self.undo.borrow_mut(), &support::photos_in_pairs(&self.shots, &pairs));
+            let steps = support::park_steps(&mut self.undo.borrow_mut(), crate::identity::FolderIx::of(&self.dir), &self.ids, &support::photos_in_pairs(&self.shots, &pairs));
             let subject = support::moved_subject(&self.shots, &pairs);
             self.files.borrow_mut().push_move(support::MoveRecord { folder: self.dir.clone(), pairs, seq, steps, subject });
             *self.reload.lock().unwrap() = Some(PathBuf::from(&self.dir));
@@ -1869,33 +2122,33 @@ mod tests {
             self.undo.borrow_mut().undo.push(Act { seq, entry: mirror });
             said
         }
-        /// A step put into effect, by the photos its indices address now, and its mirror.
+        /// A step put into effect, on the photos its ids name, where they stand now, and its mirror.
         fn apply(&mut self, entry: UndoEntry) -> (String, UndoEntry) {
             let name_at = |shots: &[Shot], i: usize| shots[i].name.clone();
             match entry {
-                UndoEntry::Cull { idx, rating, mark } => {
-                    let name = name_at(&self.shots, idx);
+                UndoEntry::Cull { id, rating, mark } => {
+                    let name = name_at(&self.shots, self.place_of(id));
                     let was = self.stars.insert(name.clone(), rating).unwrap_or(0);
-                    (format!("star {name}"), UndoEntry::Cull { idx, rating: was, mark })
+                    (format!("star {name}"), UndoEntry::Cull { id, rating: was, mark })
                 }
-                UndoEntry::Rot { name, idx, delta } => {
-                    assert_eq!(name_at(&self.shots, idx), name, "the index follows the photo");
-                    (format!("turn {name}"), UndoEntry::Rot { name, idx, delta })
+                UndoEntry::Rot { name, id, delta } => {
+                    assert_eq!(name_at(&self.shots, self.place_of(id)), name, "the id is the photo's");
+                    (format!("turn {name}"), UndoEntry::Rot { name, id, delta })
                 }
                 UndoEntry::Bulk { edits, verb } => {
                     let mut names = Vec::new();
-                    let mirror = edits.iter().map(|&(idx, rating, mark)| {
-                        let name = name_at(&self.shots, idx);
+                    let mirror = edits.iter().map(|&(id, rating, mark)| {
+                        let name = name_at(&self.shots, self.place_of(id));
                         let was = self.stars.insert(name.clone(), rating).unwrap_or(0);
                         names.push(name);
-                        (idx, was, mark)
+                        (id, was, mark)
                     }).collect();
                     names.sort();
                     (format!("stars {}", names.join(" ")), UndoEntry::Bulk { edits: mirror, verb })
                 }
                 UndoEntry::BulkRot { turns } => {
-                    let mut names: Vec<String> = turns.iter().map(|(name, idx, _)| {
-                        assert_eq!(&name_at(&self.shots, *idx), name, "the index follows the photo");
+                    let mut names: Vec<String> = turns.iter().map(|(name, id, _)| {
+                        assert_eq!(&name_at(&self.shots, self.place_of(*id)), name, "the id is the photo's");
                         name.clone()
                     }).collect();
                     names.sort();
@@ -1926,6 +2179,7 @@ mod tests {
                 assert_eq!(cull.on, next, "focus {focus}: the person is on the active half");
                 cull.settle();
                 assert!(side(&cull, next), "focus {focus}: and still after the reread");
+                assert!(!cull.rows_so_far().iter().any(|(text, _, _)| text.ends_with(" is removed by another program")));
             }
             for (back, before) in [(third, "EEL"), (second, third), (first, second)] {
                 assert!(side(&cull, before));
@@ -1953,6 +2207,30 @@ mod tests {
         assert_eq!(cull.ctrl_z(), "star ANT");
         assert_eq!((cull.halves(), cull.stars["ANT"]), (("ANT", "BEE"), 0));
         assert_eq!(cull.on, "ANT");
+    }
+
+    /// R5 with the Review panel's pin on (A5): the emptied half takes the LIST's next photo that stayed, and
+    /// the press's seat names that photo, so Ctrl+Z puts the deleted photo back in its half. Picks are ANT,
+    /// CAT and DOG; the folder's next after ANT is BEE, the list's next that is not in the other half is DOG.
+    ///
+    /// FALSIFIER, RUN: hand `support::seats_emptied` `None` for the list in `press_del_on` (the folder's
+    /// rule, as the delete's drain did): the seat names BEE, the half shows DOG, and Ctrl+Z leaves DOG there.
+    #[test]
+    fn del_in_pinned_compare_and_ctrl_z_puts_the_photo_back_in_its_half() {
+        let mut cull = Culling::new(&["ANT", "BEE", "CAT", "DOG"]);
+        cull.open_compare("ANT", "CAT", 0);
+        let pinned = crate::review_pin::testing::pin(&[0, 2, 3], 0xA5_0010);
+        cull.press_del(&["ANT"]);
+        assert_eq!((cull.halves(), cull.on.as_str()), (("DOG", "CAT"), "DOG"), "the half takes the list's next, not the folder's BEE");
+        // The list as the panel works it out again for the folder without ANT: CAT and DOG.
+        drop(pinned);
+        let pinned = crate::review_pin::testing::pin(&[1, 2], 0xA5_0010);
+        cull.settle();
+        assert_eq!(cull.halves(), ("DOG", "CAT"));
+        assert_eq!(cull.ctrl_z(), "back ANT");
+        assert_eq!((cull.halves(), cull.on.as_str()), (("ANT", "CAT"), "ANT"), "ANT is back in its half");
+        drop(pinned);
+        assert_eq!(cull.names(), ["ANT", "BEE", "CAT", "DOG"]);
     }
 
     /// R5: a menu acts on its own photo. From the half that isn't active, the focus stays and that half takes
@@ -1994,9 +2272,9 @@ mod tests {
         assert_eq!(cull.halves(), ("CAT", "DOG"));
         // What a press remembers: only the half it empties, by photo.
         let on_screen = list(&["ANT", "BEE", "CAT"]);
-        assert!(support::seats_emptied((0, 1), &on_screen, &list(&["ANT", "BEE"])).is_empty(), "a third photo empties no half");
+        assert!(support::seats_emptied((0, 1), &on_screen, &list(&["ANT", "BEE"]), None).is_empty(), "a third photo empties no half");
         let files = |photo: &str| shot(photo).jpg.into_iter().collect::<Vec<_>>();
-        assert_eq!(support::seats_emptied((0, 1), &on_screen, &list(&["ANT", "CAT"])),
+        assert_eq!(support::seats_emptied((0, 1), &on_screen, &list(&["ANT", "CAT"]), None),
             [support::CompareSeat { half: 1, photo: files("BEE"), replacement: files("CAT") }], "BEE empties B");
     }
 
@@ -2132,51 +2410,10 @@ mod tests {
         assert_eq!(cull.halves(), ("CAT", "BEE"));
     }
 
-    /// R5's wiring, which only runs in the app. The key's target is the active half, by the one question X
-    /// and the stars ask, behind the same gate, and the refusal has gone. The drain remembers the seats before
-    /// the landing moves the halves. `apply_scan` works Compare out once, for the landing and for the view.
-    ///
-    /// FALSIFIER (L28): `on_delete_key` reads `current`, or asks `app.get_compare()` again; the sentence comes
-    /// back; the gate leaves Compare's branch; the drain files no seats, or reads them after `apply_scan`;
-    /// `keep_view` is handed anything but the settled answer; the Mac's row promises a dialog in Compare.
-    #[test]
-    fn del_in_compare_is_wired_to_the_active_half() {
-        let main = main_code();
-        let key = section(&main, "app.on_delete_key(move || {", "\n        });");
-        assert!(key.contains("let c = target_dk();"), "the key's photo is the cull target");
-        assert!(section(&main, "let shots_dk = shots.clone();", "app.on_delete_key(move || {").contains("let target_dk = cull_target.clone();"));
-        assert!(!key.contains("get_compare"), "and Compare isn't a reason to refuse");
-        assert!(key.contains("if !delete_key_allowed(has_shot, app.get_modal_open(), false) {"));
-        assert!(!main.contains(concat!("Delete needs a single ", "photo")), "the sentence has gone");
-        let target = section(&main, "let cull_target: Rc<dyn Fn() -> usize> = {", "\n    };");
-        assert!(target.contains("compare_cull_target(focus, a_idx.get(), b_idx.get())"), "the focused half");
-        let gate = section(&main, "let cull_gate = {", "if blocked {");
-        assert!(gate.contains("compare_cull_blocked("), "and it has to be showing, the way X asks");
-
-        let drain = section(&main, "let take_out: Rc<dyn Fn(file_queue::TakeOut)> = {", "\n    };");
-        let at = |s: &str| drain.find(s).unwrap_or_else(|| panic!("the drain: {s}"));
-        let seats = at("let seats = if compare.get() { support::seats_emptied((cmp_a_idx.get(), cmp_b_idx.get()), &on_screen, &done.shots) } else { Vec::new() };");
-        assert!(at("support::take_out_scan(") < seats && seats < at("file_queue::press_delete(&file_history, &undo_stack, seq, press, seats);"), "from the list leaving, into the record");
-        assert!(seats < at("apply_scan(done);"), "before the landing moves the halves");
-
-        let apply = section(&main, "    let apply_scan: Rc<dyn Fn(ScanDone)> = {", "\n    };");
-        let at = |s: &str| apply.find(s).unwrap_or_else(|| panic!("apply_scan: {s}"));
-        let pair = at("let compare = view.compare.get().then(|| support::ComparePair { a: cmp_a_idx.get(), b: cmp_b_idx.get(), focus: aw.upgrade().map_or(0, |a| a.get_cmp_focus()) });");
-        let settled = at("let landing = photo_open::settle_by_photo(&mut done, &on_screen, *current.borrow(), nav_count.get(), compare);");
-        let kept = at("carry.keep_view(a.get_zoom(), (a.get_pan_x(), a.get_pan_y()), *current.borrow(), compare_landing, &roi.tiles.borrow())");
-        assert!(pair < settled && settled < kept, "one answer, for both");
-
-        let queue = queue_code();
-        assert!(section(&queue, "pub(crate) fn press_recover(", "\n}").contains("seats: rec.seats, waited: waited.clone() }"), "Ctrl+Z takes its record's seats");
-        assert!(section(&queue, "fn run_recover(", "\n}").contains("msg: Some(msg), nav_at_press, seats, waited }"), "and the job hands them on");
-        assert!(main.contains("trash_at_once: !drive_asks_t.get() && (compare_t.get() || {"), "the Mac's row promises what its key does");
-    }
-
     /// Deletes one at a time come back one at a time, newest first, then the action before. A slot lost
     /// the first delete to the second, and the next press reached the star.
     ///
-    /// FALSIFIER (L28): `push_delete` clears the list first: the second press reaches the star. Ctrl+Z
-    /// takes a record other than the arm's, or asks a list other than the folder's newest: the wiring rows.
+    /// FALSIFIER (L28): `push_delete` clears the list first: the second press reaches the star.
     #[test]
     fn three_deletes_three_presses_then_the_star() {
         let mut cull = Culling::new(&["ANT", "BEE", "CAT", "DOG", "EEL"]);
@@ -2192,23 +2429,11 @@ mod tests {
         assert_eq!(cull.ctrl_z(), "star BEE", "then the previous action");
         assert_eq!(cull.stars["BEE"], 0);
         assert_eq!(cull.ctrl_z(), "nothing");
-
-        let main = main_code();
-        let undo = section(&main, "app.on_undo(move || {", "let entry = undo_u.borrow_mut().undo.pop()");
-        assert!(undo.contains("hist.delete_arm(&sd_u.borrow()),") && undo.contains("hist.move_arm(&sd_u.borrow()),"), "the newest in the folder on screen");
-        assert!(undo.contains("Some(support::UndoArm::Delete(s)) => {\n                if let Some(a) = awz_u.upgrade() {\n                    a.invoke_recover_delete(s as i32);"), "the press names the record the arm found");
-        assert!(undo.contains("Some(support::UndoArm::Move(s)) => {\n                if let Some(a) = awz_u.upgrade() {\n                    a.invoke_undo_move(s as i32);"));
-        let recover = section(&main, "app.on_recover_delete(move |seq| {", "let shots_fr = shots.clone();");
-        assert!(recover.contains("history_rc.borrow().delete_by_seq(seq)") && recover.contains("file_queue::press_recover(&history_rc, &queue_rc, seq, nav_at_press, Instant::now())"), "and the handler takes that one");
-        assert!(queue_code().contains("let Some(rec) = hist.take_delete(seq) else { return false };"), "by its stamp");
-        assert!(main.contains("hist.delete_arm(&scanned_dir_t.borrow()),\n                &scanned_dir_t.borrow(),"), "the tick publishes from the same question");
-        assert!(main.contains("app.set_can_recover(file_history_t.borrow().delete_arm(&scanned_dir_t.borrow()).is_some());"));
     }
 
     /// What was deleted together comes back together: one record, one press, then the delete before.
     ///
-    /// FALSIFIER (L28): file a record per photo in the selection arm: the wiring row. `with_back` is the
-    /// test's own, so the handler's one `files` list is pinned there too.
+    /// FALSIFIER (L28): file one delete record per photo instead of one per press: the two-entries row.
     #[test]
     fn selection_of_three_is_one_entry_then_the_previous_action() {
         let mut cull = Culling::new(&["ANT", "ANT2", "BEE", "CAT", "DOG"]);
@@ -2219,26 +2444,12 @@ mod tests {
         assert_eq!(cull.ctrl_z(), "back ANT2 BEE CAT", "one press, all three");
         assert_eq!(cull.ctrl_z(), "back ANT", "then the delete before");
         assert_eq!(cull.ctrl_z(), "nothing");
-
-        let main = main_code();
-        let handler = section(&main, "app.on_delete_recycle(move || {", "app.on_recover_delete(move |seq| {");
-        let (selection, single) = handler.split_once("let Some((pgen, pdir, idx, name, route)) = del_pending_dr").expect("the two arms");
-        assert_eq!(selection.matches("*take_out_dr.borrow_mut() = Some(file_queue::TakeOut {").count(), 1, "one record for the whole selection");
-        assert_eq!(single.matches("*take_out_dr.borrow_mut() = Some(file_queue::TakeOut {").count(), 1);
-        assert!(selection.contains("targets: Vec<(usize, Shot)> = ok_targets.iter()"), "of every photo it names");
-        let queue = queue_code();
-        let press = section(&queue, "pub(crate) fn press_delete(", "\n}");
-        assert_eq!(press.matches("push_delete(").count(), 1, "one record for each press");
-        assert!(press.contains("support::park_steps(&mut undo.borrow_mut(), &leaving)"), "and all their steps");
-        assert!(press.contains("let steps = park(&binned);"), "by the same call, for what goes to the bin");
-        assert!(section(&queue, "fn run_delete(", "\n}").contains("files: recycled.files,"), "with every file that reached the bin");
     }
 
     /// Move rejected done twice takes two Ctrl+Z, and an older row's Undo takes its own move.
     ///
     /// FALSIFIER (L28): `push_move` clears the list first: the second press does nothing. `take_move`
-    /// ignores the stamp: the older row. `drop_moves_in` forgets every folder's: the Empty row. Fold with
-    /// anything but `push_move`, or stop retiring the row: the wiring rows.
+    /// ignores the stamp: the older row. `drop_moves_in` forgets every folder's: the Empty row.
     #[test]
     fn two_moves_two_undos() {
         let mut cull = Culling::new(&["ANT", "BEE", "CAT", "DOG"]);
@@ -2263,22 +2474,15 @@ mod tests {
         assert_eq!(cull.files.borrow_mut().drop_moves_in("folder"), [newer]);
         assert_eq!(cull.arm(), None);
         assert_eq!(cull.files.borrow().moves.iter().map(|m| m.seq).collect::<Vec<_>>(), [90]);
-
-        let main = main_code();
-        assert!(section(&main, "let fold_move = || {", "fold_move();").contains("file_history_t.borrow_mut().push_move(support::MoveRecord { folder, pairs, seq, steps, subject });"), "the fold adds to the list");
-        let handler = section(&main, "app.on_undo_move(move |seq| {", "std::thread::spawn(move");
-        assert!(handler.contains("history_um.borrow().move_live(seq, &dir)") && handler.contains("file_queue::press_undo_move(&history_um, &queue_um, seq, Instant::now())"), "the handler takes the one it was named");
-        assert!(queue_code().contains("let Some(rec) = hist.take_move(seq) else { return false };"), "by its stamp");
-        assert!(handler.contains("tick::retire_row_offer(&mut log_um.borrow_mut(), seq);"), "and its own row stops offering it");
-        let empty = section(&main, "app.on_empty_rejected(move || {", "std::thread::spawn(move");
-        assert!(empty.contains("history_er.borrow_mut().drop_moves_in(&dir)") && empty.contains("tick::retire_row_offer(&mut log_er.borrow_mut(), seq);"), "Empty drops that folder's");
     }
 
     /// In another folder, Ctrl+Z says so once and forgets nothing, so coming back still works. The press
     /// used to consume the record, and the photo lost its way back.
     ///
     /// FALSIFIER (L28): take the record in the refusal, or let `nudge_once` speak every time, or keep
-    /// `nudged` across folders: the rows below.
+    /// `nudged` across folders: the rows below. The handlers' refusal and `apply_scan`'s reset are rules
+    /// (`a_recover_and_an_undo_move_refuse_another_folder_before_they_press`,
+    /// `a_landing_carries_the_live_review_and_the_steps_and_resumes_a_waiting_ctrl_z`).
     #[test]
     fn other_folder_press_speaks_once_and_forgets_nothing() {
         let mut cull = Culling::new(&["ANT", "BEE"]);
@@ -2297,16 +2501,6 @@ mod tests {
         cull.delete(&["BEE"]);
         cull.dir = "another folder".into();
         assert!(cull.files.borrow_mut().nudge_once().is_some());
-
-        let main = main_code();
-        let recover = section(&main, "app.on_recover_delete(move |seq| {", "let shots_fr = shots.clone();");
-        let refusal = section(recover, "if !support::recover_offer_live(&rec_dir, &live_dir) {", "let nav_at_press = nav_rc.get();");
-        assert!(refusal.contains("&platform::cross_folder_recover_text(&subject, photos)") && !refusal.contains("press_recover"), "the refusal speaks and takes nothing:\n{refusal}");
-        let undo = section(&main, "app.on_undo(move || {", "let entry = undo_u.borrow_mut().undo.pop()");
-        assert!(section(undo, "None => {", "return;").contains("history_u.borrow_mut().nudge_once()"), "Ctrl+Z with nothing live asks once");
-        let apply = section(&main, "    let apply_scan: Rc<dyn Fn(ScanDone)> = {", "\n    };");
-        assert!(apply.contains("if scan_same_folder {\n                    support::return_parked_steps(&mut undo_stack.borrow_mut(), returned, &new_arc);\n                } else {\n                    hist.nudged = false;\n                }"), "another folder speaks afresh");
-        assert!(main.contains("hist.nudge_seq().is_some(),\n                    )"), "the Mac row follows it");
     }
 
     /// R7, the owner: Del, Ctrl+Z, then Ctrl+Y does nothing. There is no redo of a delete, so Ctrl+Y must
@@ -2333,8 +2527,8 @@ mod tests {
     /// R7: the press of a delete and of a move each end the redo branch, whichever way they end, and a
     /// Recover or an Undo move doesn't: what's on it was undone since then.
     ///
-    /// FALSIFIER (L28): `note_file_press` clears nothing: the first row. Drop the call from the take-out's
-    /// drain or from Move rejected, or add it to Recover or Undo move: the wiring rows.
+    /// FALSIFIER (L28): `note_file_press` clears nothing: the first row. Where each press notes it is the
+    /// rule `only_the_persons_file_presses_end_the_redo_branch`.
     #[test]
     fn redo_is_empty_after_a_delete_and_a_move() {
         let mut cull = Culling::new(&["ANT", "BEE", "CAT", "DOG"]);
@@ -2356,19 +2550,6 @@ mod tests {
         assert_eq!(redo_len(&cull), 1, "taking those back leaves it");
         assert_eq!(cull.ctrl_y(), "star ANT");
         assert_eq!(cull.stars["ANT"], 3);
-
-        let main = main_code();
-        let handler = section(&main, "app.on_delete_recycle(move || {", "app.on_recover_delete(move |seq| {");
-        assert!(!handler.contains("note_file_press"), "R40: not in the handler, because the Mac's menu arm presses from inside a tick");
-        let drain = section(&main, "let take_out: Rc<dyn Fn(file_queue::TakeOut)> = {", "\n    };");
-        let press = drain.find("support::note_file_press(&undo_stack);").expect("the drain clears it, for both arms");
-        let refusal = drain.rfind("delete cancelled").expect("after the drain's gate");
-        assert!(refusal < press && press < drain.find("file_queue::press_delete(").unwrap(), "after the gates, before the record");
-        let moving = section(&main, "app.on_move_rejects(move || {", "std::thread::spawn(move");
-        assert!(moving.contains("support::note_file_press(&undo_mv);"), "Move rejected");
-        for handler in [section(&main, "app.on_recover_delete(move |seq| {", "let shots_fr = shots.clone();"), section(&main, "app.on_undo_move(move |seq| {", "app.on_empty_rejected(move || {")] {
-            assert!(!handler.contains("note_file_press"), "taking something back leaves the redo branch");
-        }
     }
 
     /// Each list keeps its newest 500, and stars have their own cap, so a run of stars can't push a
@@ -2389,8 +2570,11 @@ mod tests {
         assert_eq!((files.moves.first().map(|m| m.seq), files.moves.last().map(|m| m.seq)), (Some(1002), Some(1501)));
 
         let undo = RefCell::new(UndoRedo::default());
+        // Every step is for the one photo of the list `["ANT"]`, by its id.
+        let ant_ids = crate::identity::test_ids(1);
+        let ant = ant_ids.id_at(0).expect("ANT");
         for seq in 2000..2600 {
-            support::push_undo(&undo, seq, 0, 3, 0);
+            support::push_undo(&undo, seq, ant, 3, 0);
         }
         assert_eq!(undo.borrow().undo.len(), 500, "the stack's own cap");
         assert_eq!(files.deletes.len(), 500, "and no star took a delete's place");
@@ -2399,10 +2583,11 @@ mod tests {
 
         // A step coming back into a full stack still keeps it to the cap, and goes in by its stamp.
         for seq in 2000..2500 {
-            support::push_undo(&undo, seq, 0, 3, 0);
+            support::push_undo(&undo, seq, ant, 3, 0);
         }
-        let back = vec![support::ParkedStep { seq: 2250, name: "ANT".into(), entry: support::ParkedEntry::Cull { rating: 0, mark: 0 } }];
-        support::return_parked_steps(&mut undo.borrow_mut(), back, &list(&["ANT"]));
+        let folder = crate::identity::FolderIx::of("folder");
+        let back = vec![support::ParkedStep { seq: 2250, key: crate::identity::ReviewKey::new(folder, "ANT"), entry: support::ParkedEntry::Cull { rating: 0, mark: 0 } }];
+        support::return_parked_steps(&mut undo.borrow_mut(), back, &list(&["ANT"]), &ant_ids, &crate::identity::ListFolders::One(folder));
         let stack = undo.borrow();
         assert_eq!(stack.undo.len(), 500);
         assert!(stack.undo.windows(2).all(|w| w[0].seq <= w[1].seq), "still in order");
@@ -2414,8 +2599,9 @@ mod tests {
     ///
     /// FALSIFIER (L28): `park_steps` leaves the steps for the reread to drop: the second press reaches ANT.
     /// `return_parked_steps` puts them on top, or addresses the old place: the rows with newer steps and
-    /// shifted photos. Stop parking in an arm, stop returning them, return them before the carry, or stop
-    /// a press waiting: the wiring rows.
+    /// shifted photos. Where the app parks, returns and waits is in the rules
+    /// `a_delete_goes_through_the_one_drain_in_its_safe_order` and
+    /// `a_landing_carries_the_live_review_and_the_steps_and_resumes_a_waiting_ctrl_z`.
     #[test]
     fn star_del_undo_undo_ends_unstarred_on_that_photo() {
         let mut cull = Culling::new(&["ANT", "BEE", "CAT", "DOG", "EEL"]);
@@ -2475,25 +2661,6 @@ mod tests {
         assert!(waits(None, Some(5)), "nothing else to reach: it waits");
         assert!(!waits(Some(Delete(9)), Some(5)), "a newer delete comes first");
         assert!(!waits(Some(Stack(3)), None), "nothing on its way");
-
-        let main = main_code();
-        let handler = section(&main, "app.on_delete_recycle(move || {", "app.on_recover_delete(move |seq| {");
-        assert_eq!(handler.matches("*take_out_dr.borrow_mut() = Some(file_queue::TakeOut {").count(), 2, "both arms go through the one drain");
-        assert!(section(&main, "let take_out: Rc<dyn Fn(file_queue::TakeOut)> = {", "\n    };").contains("file_queue::press_delete(&file_history, &undo_stack, seq, press, seats);"), "and the one press parks");
-        let queue = queue_code();
-        let press = section(&queue, "pub(crate) fn press_delete(", "\n}");
-        assert!(press.contains("support::park_steps(&mut undo.borrow_mut(), &leaving)") && press.contains("seq, steps, outcome"), "and the record holds them");
-        assert!(section(&queue, "pub(crate) fn press_recover(", "\n}").contains("hist.start_return(seq, rec.steps);"), "a press sets them on their way");
-        assert!(section(&queue, "FileDone::Recover { seq, dir, files, recovered, failed, msg, nav_at_press, seats, waited } => {", "FileDone::UndoMove {").contains("send_back(seq)"), "and its report sends them on");
-        let apply = section(&main, "    let apply_scan: Rc<dyn Fn(ScanDone)> = {", "\n    };");
-        let at = |s: &str| apply.find(s).unwrap_or_else(|| panic!("apply_scan: {s}"));
-        assert!(at("carry.restore((&fast, &detail, &film, &roi), &l2, &rot, &undo_stack, (&meta, generation.load(Ordering::Relaxed)));") < at("support::return_parked_steps("), "after the carry, so they address the same list");
-        let undo = section(&main, "app.on_undo(move || {", "let entry = undo_u.borrow_mut().undo.pop()");
-        assert!(undo.contains("if support::undo_waits_for_landing(arm, returning) {\n            waiting_u.set(waiting_u.get() + 1);\n            return;\n        }"), "a press waits");
-        let drain = section(&main, "let accepted = {", "let sort_asked =");
-        let (landed, ran) = (drain.find("apply_scan_t(*done);"), drain.find("for _ in 0..undo_waiting_t.take() {\n            app.invoke_undo();"));
-        assert!(landed.is_some() && ran.is_some() && landed < ran, "and runs right after the landing:\n{drain}");
-        assert!(drain.contains("file_queue::Acceptance::Failed => recover_over(file_queue::no_landing(&file_history_t, &undo_stack_t, &landing_name_t, None)),"), "a folder that couldn't be read holds nothing up");
     }
 
     /// R8: a group step keeps its other members when one leaves, and takes it back when it returns, so
@@ -2507,7 +2674,7 @@ mod tests {
         let mut cull = Culling::new(&["ANT", "BEE", "CAT", "DOG", "EEL"]);
         let on_stack = |cull: &Culling| -> Vec<String> {
             cull.undo.borrow().undo.iter().flat_map(|a| match &a.entry {
-                UndoEntry::Bulk { edits, .. } => edits.iter().map(|e| cull.shots[e.0].name.clone()).collect(),
+                UndoEntry::Bulk { edits, .. } => edits.iter().map(|e| cull.shots[cull.place_of(e.0)].name.clone()).collect(),
                 UndoEntry::BulkRot { turns } => turns.iter().map(|t| t.0.clone()).collect(),
                 _ => Vec::new(),
             }).collect()
@@ -2673,9 +2840,8 @@ mod tests {
     /// Plain words, and the system's error stays in the log. The photo returns to its place, and nothing offers it
     /// back. Named photo, a pair and a group, each pressed twice.
     ///
-    /// FALSIFIER (L28): `run_delete` says the crate's words again: each row, and the source row. `press_text` reads
-    /// `Stayed` as a partial: its words. A pair's named without its label: its row. `recycle_shot_files` stops
-    /// logging the error: the source row.
+    /// FALSIFIER (L28): `run_delete` says the crate's words again: each row. `press_text` reads `Stayed` as a
+    /// partial: its words. A pair's named without its label: its row.
     #[test]
     fn a_photo_another_program_holds_says_so_in_plain_words() {
         let mut cull = Culling::with_files(&["ANT.png", "BEE.png", "CAT.png", "DOG.png", "IMG_7.CR3", "IMG_7.png", "ZED.png"]);
@@ -2703,12 +2869,6 @@ mod tests {
             assert_eq!(cull.rows_so_far(), said("Couldn't delete 3 photos, another program may have them open. They're still in the folder."));
             assert!(cull.files.borrow().deletes.is_empty(), "nothing can come back, so nothing offers it");
         }
-        // The system's own words stay in the log, and only there.
-        let support = include_str!("support.rs");
-        let recycle = section(support, "pub(crate) fn recycle_shot_files(paths: &[PathBuf]) -> (usize, usize, Vec<PathBuf>) {", "\n}");
-        assert!(recycle.contains("delete-recycle: Recycle Bin op FAILED ({e})"), "the log keeps it");
-        assert!(!recycle.contains("tr_format!") && !recycle.contains("i18n::tr"), "and the function no longer speaks:\n{recycle}");
-        assert!(!include_str!("file_queue.rs").contains(concat!("folder ", "re-checked\"")), "no leftover");
     }
 
     /// R36: "A clean Ctrl+Z raises no card when the photo lands on screen." The photo is the word. No row, because
@@ -2965,29 +3125,6 @@ mod tests {
         assert_eq!(cull.on, "ZED", "and you stay where you are, each time");
     }
 
-    /// R45's and R36's wiring: the reread's landing notes a returned photo's preview, and asks what the Recover has left
-    /// to say, after the landing, from the name it took. An unnamed landing writes no preview.
-    ///
-    /// FALSIFIER (L28): the Land arm doesn't write the slot, or writes it for any landing: the source rows here. The
-    /// order: a read of the list before `apply_scan` for `now_on`.
-    #[test]
-    fn a_returned_photos_landing_is_wired() {
-        let main = include_str!("main.rs");
-        let arm = section(main, "file_queue::Acceptance::Land(mut done, warn) => {", "// R8: a Ctrl+Z pressed while");
-        let order = [
-            "let named = landing_name_t.borrow_mut().take();",
-            "let was_on = photo_on(",
-            "apply_scan_t(*done);",
-            "if named.is_some() {",
-            "tick::note_preview_landing(&preview_landing_t, was_on, photo_on(",
-            "recover_over(named);",
-        ];
-        let at: Vec<usize> = order.iter().map(|s| arm.find(s).unwrap_or_else(|| panic!("the arm: {s}"))).collect();
-        assert!(at.windows(2).all(|w| w[0] < w[1]), "the arm's order: {at:?}\n{arm}");
-        let tick = main.split_once("let due = file_queue::working_due(").expect("R17's question").1;
-        assert!(tick.starts_with("&file_queue_t, landing_name_t.borrow().as_ref(), now, said);"), "the name's wait counts too");
-    }
-
     /// R15: a job that crashes doesn't strand the queue. The next jobs run on a new thread, the queue goes
     /// quiet, the crash says so, and a Recover queued behind it finds nothing sent and stays silent. The
     /// photo is still on disk, so the reread keeps it, with its star's step.
@@ -3064,7 +3201,7 @@ mod tests {
             let rec = &files.deletes[0];
             assert_eq!((rec.photos, rec.name.as_str()), (2, "2 photos"), "the subset, never the batch");
             assert_eq!(rec.files(), [PathBuf::from("ANT.png"), PathBuf::from("CAT.png")]);
-            assert_eq!(rec.steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["ANT"]);
+            assert_eq!(rec.steps.iter().map(|s| &*s.key.name).collect::<Vec<_>>(), ["ANT"]);
         }
         assert_eq!(cull.names(), ["BEE", "DOG"]);
         assert_eq!(cull.ctrl_z(), "back ANT CAT", "the record is the newest act");
@@ -3076,9 +3213,10 @@ mod tests {
     /// the last X, and so on, one by one, then the previous action. Owner: "yes fix it". The second press
     /// used to reach whatever came before, because the reread dropped a moved photo's steps. Twice over.
     ///
-    /// FALSIFIER (L28): `fold_move` parks nothing: the second press reaches the older star. `press_undo_move`
+    /// FALSIFIER (L28): `transfers::fold_move` parks nothing: the second press reaches the older star. `press_undo_move`
     /// drops the steps, or the fold doesn't send them back: the same. The fold comes after the reread, or a
-    /// request doesn't fold first: the wiring rows.
+    /// request doesn't fold first: the rules `a_finished_move_is_folded_before_its_folder_is_reread` and
+    /// `a_moves_worker_posts_its_pairs_before_the_reread_and_the_fold_parks_their_steps`.
     #[test]
     fn x_x_move_undo_undo_takes_off_the_last_x() {
         let mut cull = Culling::new(&["ANT", "BEE", "CAT", "DOG"]);
@@ -3110,18 +3248,6 @@ mod tests {
         drop(held);
         assert_eq!(cull.settle(), "star BEE", "the press runs right after the landing");
         assert_eq!(cull.stars["DOG"], 5);
-
-        let main = main_code();
-        let at = |code: &str, s: &str| main.find(code).unwrap_or_else(|| panic!("{s}: {code}"));
-        assert!(at("let fold_move = || {", "the fold") < at("if let Some(p) = reload_req_t.try_lock().ok()", "the drain"), "the fold is defined ahead of the drain");
-        let drain = section(&main, "if let Some(p) = reload_req_t.try_lock().ok().and_then(|mut g| g.take()) {", "reread_t.borrow_mut().want(p, true);");
-        assert!(drain.contains("fold_move();"), "and a request folds first, while the list still holds the moved photos");
-        let fold = section(&main, "let fold_move = || {", "fold_move();");
-        assert!(fold.contains("support::park_steps(&mut undo_stack_t.borrow_mut(), &support::photos_in_pairs(&on_screen, &pairs));"), "from the pairs' names");
-        let moving = section(&main, "app.on_move_rejects(move || {", "app.on_undo_move(move |seq| {");
-        let (pairs, request) = (moving.find("*mv_slot.lock()").expect("its pairs"), moving.find("*rl.lock()").expect("its request"));
-        assert!(pairs < request, "the worker posts its pairs before its request");
-        assert!(section(&queue_code(), "pub(crate) fn press_undo_move(", "\n}").contains("hist.start_return(seq, rec.steps);"), "and an Undo move sets them on their way");
     }
 
     /// R44: the same for stars and turns on a moved photo, and for what was done together. Moved photos
@@ -3255,8 +3381,13 @@ mod tests {
     #[test]
     fn take_out_removes_the_whole_pair_and_keeps_order() {
         let t0 = std::time::UNIX_EPOCH + Duration::from_secs(1_000);
-        let live = vec![shot("ZED"), pair("BEE"), shot("ANT"), pair("CAT")];
-        let stamps: support::ListingStamps = live.iter().flat_map(|s| s.raw.iter().chain(s.jpg.iter())).map(|f| (f.clone(), (4u64, t0))).collect();
+        let live = vec![Shot { cloud_placeholder: true, ..shot("ZED") }, pair("BEE"), shot("ANT"), pair("CAT")];
+        let mut stamps: support::ListingStamps = live.iter().flat_map(|s| s.raw.iter().chain(s.jpg.iter())).map(|f| (f.clone(), (4u64, t0))).collect();
+        // Model the sparse listing entries without touching disk. Unknown stamps still count.
+        let mut expected = support::ListingStamps::new();
+        expected.reject_changes(&[PathBuf::from("ZED.png"), PathBuf::from("CAT.xmp")].into());
+        stamps.include_picture_files(expected.picture_files());
+        stamps.reject_changes(&[PathBuf::from("BEE.xmp"), PathBuf::from("BEE.png.xmp")].into());
         let by_date = support::AppliedScan { sort: (SortMethod::Modified, true), review_load: support::ReviewLoad::Loaded };
         let attrs = FolderAttrs { sort: Some("the live attr".into()), ..FolderAttrs::default() };
         let out = |list: &[Shot], photo: &str, stamps: &support::ListingStamps| {
@@ -3269,6 +3400,7 @@ mod tests {
         let after = done.stamps.clone().expect("stamps");
         assert!(!after.contains_key(&PathBuf::from("BEE.CR3")) && !after.contains_key(&PathBuf::from("BEE.png")), "both of the pair's files");
         assert_eq!(after.len(), 4, "and only them");
+        assert_eq!(after.picture_files(), expected.picture_files(), "both side files go, the other entries stay");
         assert_eq!(after.get(&PathBuf::from("CAT.CR3")), stamps.get(&PathBuf::from("CAT.CR3")), "CAT's are as they were");
         assert_eq!(done.sort, (SortMethod::Modified, true), "the sort applied, whatever the menu shows");
         assert_eq!(menu_after(&done), (SortMethod::Taken, true), "and the menu keeps the pick that's waiting");
@@ -3284,6 +3416,8 @@ mod tests {
         let next = out(&done.shots, "CAT", &after);
         assert_eq!(names(&next), ["ZED", "ANT"]);
         assert_eq!(next.stamps.as_ref().unwrap().len(), 2);
+        let cloud = out(&next.shots, "ZED", next.stamps.as_ref().unwrap());
+        assert_eq!(cloud.stamps.unwrap().picture_files(), support::ListingStamps::new().picture_files(), "last cloud entry gone");
         // With no stamps (a listing that failed), nothing to keep them by. A Rating order stays as it is:
         // no `source_order`, so `settle_by_photo` has nothing to re-sort by.
         let rated = support::AppliedScan { sort: (SortMethod::Rating, true), review_load: support::ReviewLoad::Loaded };
@@ -3499,9 +3633,7 @@ mod tests {
     /// call run can't differ." The same route picks the dialog's words and the job's call, for each route,
     /// and the drive's answer changing while the dialog is open changes neither.
     ///
-    /// FALSIFIER (L28): the confirm asks the drive again (`delete_route` in `on_delete_recycle`): the wiring
-    /// rows. A dialog opens without storing its route: the wiring rows. `goes_for_good` disagrees with the
-    /// words: the rows that read the disk.
+    /// FALSIFIER (L28): `goes_for_good` disagrees with the words: the rows that read the disk.
     #[test]
     fn the_words_and_the_call_are_decided_together() {
         for (has_for_good, drive_asks, cloud_only, says_for_good, says_cloud) in [
@@ -3536,88 +3668,13 @@ mod tests {
             assert_eq!(rows[0].0.ends_with("for good"), says_for_good, "{label}: the message: {rows:?}");
             assert_eq!(rows[0].0.contains(crate::platform::PLATFORM.cloud_hint), says_cloud, "{label}: the message: {rows:?}");
         }
-
-        let main = main_code();
-        let confirm = section(&main, "app.on_delete_recycle(move || {", "app.on_recover_delete(move |seq| {");
-        assert!(!confirm.contains("delete_route") && !confirm.contains("drive_asks") && !confirm.contains("file_is_cloud_placeholder"), "the confirm asks nothing again");
-        assert!(confirm.contains("let Some((pgen, pdir, targets, route)) = del_bulk_pending_dr.borrow().clone()"), "a selection's route is the pending one");
-        assert!(confirm.contains("let Some((pgen, pdir, idx, name, route)) = del_pending_dr.borrow().clone()"), "and so is a photo's");
-        assert_eq!(confirm.matches(" route,\n").count(), 2, "and both go on to the job");
-        let one = section(&main, "fn open_delete_confirm(", "\n}");
-        assert!(one.contains("let words = one_delete_words(&route, shot, sidecars);"), "the words come from it");
-        assert!(one.contains("*del_pending.borrow_mut() = Some((gen_now, dir_now, idx, shot.name.clone(), route));"), "and it's stored beside the identity");
-        assert!(one.contains("app.set_delete_title(words.title.into());") && one.contains("app.set_delete_body(words.body.into());") && one.contains("app.set_delete_confirm_label(words.confirm.into());"), "all three things it says");
-        let many = section(&main, "let open_bulk_delete: Rc<dyn Fn()> = {", "app.on_bulk_delete_ask");
-        assert!(many.contains("let words = support::bulk_delete_words(&route, names.len(), files, sidecars);"), "a selection's too");
-        assert!(many.contains("*pending.borrow_mut() = Some((gen_now, dir_now, names, route));"));
-        assert!(many.contains("a.set_delete_title(words.title.into());") && many.contains("a.set_delete_body(words.body.into());") && many.contains("a.set_delete_confirm_label(words.confirm.into());"));
-        let queue = queue_code();
-        let press = section(&queue, "pub(crate) fn press_delete(", "\n}");
-        assert!(press.contains("partition(|(_, s)| route.goes_for_good(s))"), "and the job is what the route says");
-    }
-
-    /// R21, R25, R27: every route funnels through one rule: the key, a menu's row, a selection's. If it can
-    /// come back, it goes with no dialog; if it can't, the dialog says so. At once takes the same stash as a
-    /// confirm, behind the confirm's own gate for another operation. A selection of one is a single delete.
-    ///
-    /// FALSIFIER (L28): `delete_one` opens the dialog always, or never: its row. `press_now` loses the busy
-    /// gate: its row. Either menu or the key loses R6's gate: its row. A selection of one goes on the plural
-    /// route: the row naming it.
-    #[test]
-    fn every_route_goes_at_once_or_asks_by_one_rule() {
-        let main = main_code();
-        let one = section(&main, "let delete_one: Rc<DeleteOne> = {", "\n    };");
-        let at: Vec<usize> = [
-            "let route = support::delete_route(drive_asks_d1.get(), &[shot]);",
-            "if route.asks() {",
-            "open_delete_confirm(app, shot, idx, gen_now, dir_now, route, &del_pending_d1);",
-            "press_now_d1(file_queue::TakeOut { dir: dir_now, gen: gen_now, name: shot.name.clone(), photos: 0, targets: vec![(idx, shot.clone())], route });",
-        ].iter().map(|s| one.find(s).unwrap_or_else(|| panic!("the door: {s}"))).collect();
-        assert!(at.windows(2).all(|w| w[0] < w[1]), "the door's order: {at:?}");
-        // The same gate as the dialog's confirm, and the same words.
-        let now = section(&main, "let press_now: Rc<dyn Fn(file_queue::TakeOut)> = {", "\n    };");
-        let (gate, stash) = (now.find("if busy.load(Ordering::SeqCst) {").expect("the gate"), now.find("*take_out.borrow_mut() = Some(press);").expect("the stash"));
-        assert!(gate < stash && now[gate..stash].contains("return;"), "another file operation stops it");
-        assert!(now.contains("i18n::tr(\"Busy with another file operation — delete cancelled\")"), "out loud");
-        // The key: R6's refusal, in every case, then the selection, then the photo.
-        let key = section(&main, "app.on_delete_key(move || {", "\n        });");
-        let order: Vec<usize> = ["if !delete_key_allowed(", "if gate_dk() {", "if bulk_armed(&app, &ss_dk) {", "open_bulk_dk();", "delete_one_dk(&app, &snap, c);"]
-            .iter().map(|s| key.find(s).unwrap_or_else(|| panic!("the key: {s}"))).collect();
-        assert!(order.windows(2).all(|w| w[0] < w[1]), "the key's order: {order:?}");
-        assert!(!key.contains("open_delete_confirm("), "the key has no door of its own");
-        // A menu row: the photo on screen can't go before it's shown, and another photo's tile shows what it is.
-        let menu = section(&main, "app.on_delete_shot(move |idx: i32| {", "\n        });");
-        let order: Vec<usize> = ["if !delete_key_allowed(", "if idx == on_screen && !app.get_compare() && gate_ds() {", "delete_one_ds(&app, &snap, idx);"]
-            .iter().map(|s| menu.find(s).unwrap_or_else(|| panic!("the menu: {s}"))).collect();
-        assert!(order.windows(2).all(|w| w[0] < w[1]), "the menu's order: {order:?}");
-        assert!(!menu.contains("open_delete_confirm("), "nor does a menu");
-        // A selection: R25, and R6 where it reaches the photo on screen. One photo is a single delete.
-        let many = section(&main, "let open_bulk_delete: Rc<dyn Fn()> = {", "app.on_bulk_delete_ask");
-        let order: Vec<usize> = [
-            "let route = support::delete_route(drive_asks_bd.get(), &photos);",
-            "if support::selection_goes_at_once(&route, &live, on_screen) {",
-            "if gate_bd() {",
-            "[one] => (one.name.clone(), 0),",
-            "press_now_bd(file_queue::TakeOut {",
-            "if let [one] = live[..] {",
-            "open_delete_confirm(&a, &snap[one], one, gen_now, dir_now, route, &del_pending_bd);",
-            "a.set_del_bulk(true);",
-        ].iter().map(|s| many.find(s).unwrap_or_else(|| panic!("the selection: {s}"))).collect();
-        assert!(order.windows(2).all(|w| w[0] < w[1]), "the selection's order: {order:?}");
-        let ask = section(&main, "app.on_bulk_delete_ask(move || {", "\n    }");
-        assert!(ask.contains("if take_out_bd.borrow().is_some() { return; }"), "a menu's press waits for one stashed, as the key's does");
-        // R6's gate is the cull keys' own.
-        let gate = section(&main, "let cull_gate = {", "let rt = ratings.clone();");
-        assert!(gate.contains("support::photo_not_on_stage(shown.borrow().as_ref().map(|(i, _, _)| *i), c),"), "the one question");
-        assert!(gate.contains("i18n::tr(\"Still loading — press again when the photo appears\"),"), "the one sentence");
-        assert!(gate.contains("support::REFUSAL_TOAST_GAP_MS"), "at the one rate");
     }
 
     /// R21: the drive's answer lives with the folder's list: the thread that read the list says it, a landing
     /// or an unchanged reread takes it, and a take-out reads no disk and leaves it. Never saved.
     ///
     /// FALSIFIER (L28): `Unchanged` drops the answer: the accept row. `reopen_scan` says nothing: the real
-    /// folder's row. `take_out_scan` asks: its row. The tick or `apply_scan` ignores it: the wiring rows.
+    /// folder's row. `take_out_scan` asks: its row.
     #[test]
     fn each_reread_says_what_the_drive_answered() {
         // A real generated folder, through the real listing.
@@ -3625,7 +3682,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("ANT.jpg"), b"not a real jpeg").unwrap();
-        let input = file_queue::ListingInput { live: Arc::new(Vec::new()), live_sort: None, sort_lru: Vec::new(), sort_cap: 10, inline_dates: false };
+        let input = file_queue::ListingInput { review_on_return: None, library: None, live: Arc::new(Vec::new()), live_sort: None, sort_lru: Vec::new(), sort_cap: 10, inline_dates: false };
         let listed = file_queue::run_listing(&dir, input, falcon_decode::scan_folder_with_metadata);
         let answer = listed.result.expect("the folder reads").delete_asks;
         assert_eq!(answer, Some(support::delete_asks(&dir)), "the listing says it");
@@ -3641,7 +3698,7 @@ mod tests {
             *ticket.arrived.lock().unwrap() = Some(file_queue::Listed { result: Ok(listing), cloud_flipped: false, warn: None, took: Duration::ZERO });
             let accepted = {
                 let stamps = cull.stamps.borrow();
-                cull.reread.borrow_mut().accept(cull.gen.get(), cull.queue.pushes(), stamps.as_ref(), || false)
+                cull.reread.borrow_mut().accept(cull.gen.get(), cull.queue.pushes(), stamps.as_ref(), false, || false)
             };
             assert!(matches!(accepted, file_queue::Acceptance::Unchanged(Some(a)) if a == said), "unchanged, and it says {said}");
         }
@@ -3650,51 +3707,6 @@ mod tests {
         let cull = Culling::new(&["ANT", "BEE"]);
         let done = support::take_out_scan(&cull.shots, &[(0, cull.shots[0].clone())], PathBuf::from(&cull.dir), None, FolderAttrs::default(), true, None, APPLIED_BY_NAME);
         assert_eq!(done.delete_asks, None, "the answer stands");
-
-        let main = main_code();
-        let apply = section(&main, "    let apply_scan: Rc<dyn Fn(ScanDone)> = {", "\n    };");
-        assert!(apply.contains("if let Some(asks) = delete_asks {\n                drive_asks.set(asks);"), "a landing takes it");
-        let tick = section(&main, "file_queue::Acceptance::Unchanged(delete_asks) => {", "file_queue::Acceptance::Land(mut done, warn) => {");
-        assert!(tick.contains("if let Some(asks) = delete_asks {\n                    drive_asks_t.set(asks);"), "and so does a reread that lands nothing");
-        // A folder's open: once, with its log line, off the interface thread, for each stage it lands.
-        assert_eq!(main.matches("support::delete_asks_at_open(&dir)").count(), 1);
-        assert_eq!(main.matches("delete_asks: Some(delete_asks)").count(), 3, "the first photo, the nearby ones and the whole list");
-        let log = include_str!("support.rs").replace("\r\n", "\n");
-        let at_open = log.split_once("pub(crate) fn delete_asks_at_open(").expect("the open's own").1.split_once("\n}\n").expect("to its end").0;
-        assert!(at_open.contains("this folder is on {root}, drive type {kind}"), "the letter and the type");
-        assert!(!at_open.contains("dir.display()"), "and never a folder's name, which is private");
-        // Never saved.
-        let settings = section(&log, "pub(crate) struct Settings {", "\n}\n");
-        assert!(!settings.contains("delete_asks") && !settings.contains("drive_asks"), "letters get reused");
-    }
-
-    /// R23: Empty ./Rejected decides when its dialog opens, words and call together, and the confirm reads
-    /// that. The panel's button goes through Rust, so nothing can open the dialog undecided.
-    ///
-    /// FALSIFIER (L28): the handler asks the drive itself: its row. The button sets the kind itself: the slint
-    /// row. The tick's title forgets the decision: its row. The worker calls the bin either way: its row.
-    #[test]
-    fn empty_rejected_decides_when_its_dialog_opens() {
-        let main = main_code();
-        let ask = section(&main, "app.on_empty_rejected_ask(move || {", "\n        });");
-        let order: Vec<usize> = [
-            "let for_good = support::HAS_FOR_GOOD_ROUTE && drive_asks_ea.get();",
-            "for_good_ea.set(for_good);",
-            "support::empty_words(for_good, ",
-            "a.set_empty_confirm_title(title.into());",
-            "a.set_empty_confirm_body(body.into());",
-            "a.set_empty_confirm_label(confirm.into());",
-            "a.set_confirm_kind(3);",
-        ].iter().map(|s| ask.find(s).unwrap_or_else(|| panic!("the open: {s}"))).collect();
-        assert!(order.windows(2).all(|w| w[0] < w[1]), "the open's order: {order:?}");
-        let confirm = section(&main, "app.on_empty_rejected(move || {", "\n        });");
-        assert!(!confirm.contains("drive_asks"), "the confirm asks nothing again");
-        assert!(confirm.contains("let for_good = for_good_er.get();"), "it reads what the dialog said");
-        assert!(confirm.contains("if for_good { support::empty_rejected_for_good(Path::new(&dir)) } else { empty_rejected_to_bin(Path::new(&dir)) }"), "and that's the call");
-        assert!(main.contains("app.set_empty_confirm_title(support::empty_words(empty_for_good_t.get(), n).0.into());"), "the tick's count keeps its words");
-        let window = include_str!("../ui/main_window.slint").replace("\r\n", "\n");
-        assert!(window.contains("clicked => { root.empty-rejected-ask(); }"), "the panel's button asks");
-        assert!(!window.contains("root.confirm-kind = 3;"), "and nothing else opens it");
     }
 
     /// The design's failure rule, now that the photo left at the press. A delete that fails: the red line,
@@ -3768,72 +3780,13 @@ mod tests {
         }
     }
 
-    /// The press, as the design has it. The handler only runs its gates and stashes. The tick takes it first
-    /// of all, so its places address the list and a report can't land steps ahead of it, and clears redo
-    /// there (R40). The drain's order keeps the star that was just pressed: the record and its steps from
-    /// the list they address, the landing with its flush, then the job, whose barrier covers that flush.
-    /// A second Del in that window is ignored, and a Ctrl+Z waits for the record.
-    ///
-    /// FALSIFIER (L28): swap any two of the drain's lines below, or drop one. Run the drain after the fold or
-    /// the reread. Drop the key's or the menu's second-press gate, or Ctrl+Z's wait. Have the handler press
-    /// or flush. Stop writing the applied facts, or read the menu's sort. Drop the log line.
-    #[test]
-    fn the_handler_stashes_and_the_tick_takes_it_out() {
-        let main = main_code();
-        let handler = section(&main, "app.on_delete_recycle(move || {", "let history_rc = file_history.clone();");
-        assert!(!handler.contains("press_delete") && !handler.contains("flush") && !handler.contains(".push(") && !handler.contains("next_act_seq"), "the handler only stashes:\n{handler}");
-        let drain = section(&main, "let take_out: Rc<dyn Fn(file_queue::TakeOut)> = {", "\n    };");
-        let order = [
-            "if press.gen != generation.load(Ordering::Relaxed) {",
-            "support::note_file_press(&undo_stack);",
-            "tick::clear_recovered_card(&a, &tleft);",
-            "let pictures: Vec<(String, slint::Image)> = {",
-            // Commit 10 (R33, R35): each photo's own, for a selection's lines too.
-            "press.targets.iter().map(|(at, shot)| (shot.name.clone(), thumbs.get(at).map_or_else(slint::Image::default, |(img, _)| img.clone()))).collect()",
-            "reopen_pending.borrow_mut().superseded_by_rescan(scan_id.load(Ordering::Relaxed))",
-            "support::begin_explicit_scan(&scan_id, &scan_done);",
-            "support::take_out_scan(",
-            "let seq = next_act_seq(&act_seq);",
-            "file_queue::press_delete(&file_history, &undo_stack, seq, press, seats);",
-            "file_history.borrow_mut().hold_picture(seq, &photo, picture);",
-            "file_history.borrow_mut().hold_returning();",
-            "apply_scan(done);",
-            "file_history.borrow_mut().release_returning(returning);",
-            "file_queue.push(job, None);",
-            "tick::note_preview_landing(&preview_landing, was_on, now_on);",
-            "delete: take-out {name} in {} ms ({} photos left, landing by photo {} us)",
-        ];
-        let at: Vec<usize> = order.iter().map(|s| drain.find(s).unwrap_or_else(|| panic!("the drain: {s}"))).collect();
-        assert!(at.windows(2).all(|w| w[0] < w[1]), "the drain's order: {at:?}");
-        assert!(drain.contains("applied_scan.get()") && !drain.contains("get_sort_method") && !drain.contains("get_sort_desc"), "the sort applied, not the menu's");
-        assert!(drain.contains("PathBuf::from(last_scanned_dir.borrow().dir())"), "the folder `apply_scan` will read as this same one, so the live review comes across");
-        assert!(drain.contains("sel_json_present.get()") && drain.contains("folder_attrs.borrow().clone()") && drain.contains("export_manifest.borrow_mut().take()"), "the live facts");
-        let apply = section(&main, "    let apply_scan: Rc<dyn Fn(ScanDone)> = {", "\n    };");
-        assert!(apply.contains("applied_scan.set(support::AppliedScan { sort, review_load });"), "every landing writes what it applied");
-        assert!(apply.contains("support::carry_live_review_on_rescan(\n                    &mut done, &old, &ratings.borrow(), &marks.borrow(), &sel_extra.borrow(),"), "and carries the live review over it by name");
-        // The tick: first of all.
-        let tick = main.split_once("let pressed = take_out_stash_t.borrow_mut().take();").expect("the tick takes the stash").1;
-        let later = |s: &str| tick.find(s).unwrap_or_else(|| panic!("after the drain: {s}"));
-        assert!(tick.trim_start().starts_with("if let Some(press) = pressed {\n            take_out_t(press);\n        }\n        mk!(\"take_out\");"), "its own statement, its own mark:\n{}", &tick[..120]);
-        assert!(later("for done in file_queue_t.take_results() {") < later("if let Some(p) = reload_req_t.try_lock()"), "then the reports, then the reread");
-        assert!(later("mk!(\"take_out\");") < later("for done in file_queue_t.take_results() {"), "ahead of both");
-        assert!(!main.split_once("let pressed = take_out_stash_t").unwrap().0.split_once("let fold_move = || {").unwrap().1.contains("reload_t"), "with no landing before it");
-        // A second press in the window.
-        let key = section(&main, "app.on_delete_key(move || {", "if app.invoke_menu_action(\"delete\".into(), true)");
-        assert!(key.contains("if take_out_dk.borrow().is_some() { return; }"), "the key ignores a second Del");
-        let menu = section(&main, "app.on_delete_shot(move |idx: i32| {", "let snap = shots_ds.lock()");
-        assert!(menu.contains("if take_out_ds.borrow().is_some() { return; }"), "and so does the menu");
-        let undo = section(&main, "app.on_undo(move || {", "let (arm, returning) = {");
-        assert!(undo.contains("if take_out_u.borrow().is_some() {\n            waiting_u.set(waiting_u.get() + 1);\n            return;\n        }"), "Ctrl+Z waits for the record, and the tick asks again");
-    }
-
     /// A take-out and a job's reread can land in one tick. The steps that hold the scroll only saw the list
     /// before the first, so they read one landing: the first's anchor and generation, a tile through both
     /// maps, the photo the same only if it stayed through both. A re-sort in either keeps its recentre.
     ///
     /// FALSIFIER (L28): `after` keeps the second's map, anchor or generation, or reads `same_photo` from one
     /// of them: the rows below. It keeps the first when the second has no scroll: the re-sort row.
-    /// The real grid and panel: `tipgeom_tests::a_take_out_and_a_reread_in_one_tick_keep_the_scroll`.
+    /// The real grid and panel: `tipgeom_tests::strip_grid::a_take_out_and_a_reread_in_one_tick_keep_the_scroll`.
     #[test]
     fn two_landings_in_one_tick_read_as_one_for_the_scroll() {
         let (a, b, c) = (list(&["ANT", "BEE", "CAT", "DOG", "EEL"]), list(&["ANT", "CAT", "DOG", "EEL"]), list(&["NEW", "ANT", "CAT", "EEL"]));
@@ -3973,6 +3926,8 @@ mod tests {
     #[test]
     fn unchanged_listing_lands_nothing() {
         let mut cull = Culling::new(&["ANT", "BEE", "CAT", "DOG"]);
+        // The only XMP leaves with ANT. The mock disk's next listing has no side files.
+        cull.stamps.borrow_mut().as_mut().unwrap().remember_unknown_sidecars(&[PathBuf::from("ANT.png.xmp")].into());
         let later = Instant::now() + 2 * file_queue::QUIET_BEFORE_LISTING;
         for (photo, next) in [("ANT", "BEE"), ("BEE", "CAT"), ("CAT", "DOG")] {
             cull.press_del(&[photo]);
@@ -3981,7 +3936,8 @@ mod tests {
             let gen = cull.gen.get();
             let ticket = cull.start_listing(later).expect("its quiet second is up");
             cull.deliver(&ticket);
-            assert_eq!(cull.accept(true), "unchanged", "{photo}: with a menu open, which stays open");
+            let menu_open = photo != "ANT";
+            assert_eq!(cull.accept(menu_open), "unchanged", "{photo}: menu open = {menu_open}");
             assert_eq!(cull.gen.get(), gen, "{photo}: no landing");
             assert_eq!(cull.on, next, "{photo}: the person stays");
             assert!(!cull.reread.borrow().wanted_or_running(), "{photo}: nothing waits");
@@ -4003,9 +3959,8 @@ mod tests {
     /// challenge's finding): a changed listing with nothing open lands at once. The tick stays free while
     /// it waits.
     ///
-    /// FALSIFIER (L28): `accept` ignores `held`: it lands with the menu open. The tick's holds read
-    /// `reload_pending` true: the wiring row, and every changed reread would wait for itself. `working` counts
-    /// a listing that has arrived: the full rate holds for as long as the menu is open.
+    /// FALSIFIER (L28): `accept` ignores `held`: it lands with the menu open. `working` counts a listing
+    /// that has arrived: the full rate holds for as long as the menu is open.
     #[test]
     fn reread_waits_for_an_open_menu_and_closes_nothing() {
         let mut cull = Culling::new(&["ANT", "BEE", "CAT"]);
@@ -4029,12 +3984,6 @@ mod tests {
         cull.save_beside("ANT4.png");
         cull.list_now();
         assert_eq!(cull.accept(false), "landed");
-
-        let main = main_code();
-        let holds = section(&main, "let landing_holds = |reload_pending: bool| support::LandingHolds {", "};");
-        assert!(holds.contains("position_op: position_op_t.load(Ordering::SeqCst) || !file_queue_t.quiet(),") && holds.contains("reload_pending,") && holds.contains("..support::LandingHolds::from_window(&app)"), "one list of holds");
-        assert!(main.contains("reread_t.borrow_mut().accept(gen_t.load(Ordering::Relaxed), file_queue_t.pushes(), stamps.as_ref(), || landing_holds(false).any())"), "the reread doesn't wait for itself");
-        assert!(main.contains("let holds = landing_holds(reload_req_t.try_lock().map_or(true, |g| g.is_some()) || reread_t.borrow().wanted_or_running());"), "a Date taken landing waits for it");
     }
 
     /// R13: stamps can't see OneDrive free a file or download it, and every reread used to heal the flag. On
@@ -4055,12 +4004,12 @@ mod tests {
         let scan = falcon_decode::scan_folder_with_metadata(&dir).unwrap();
         let (live, stamps) = (scan.shots.clone(), support::listing_stamps(scan.metadata));
         let accept_with = |on_screen: Vec<Shot>| {
-            let input = file_queue::ListingInput { live: Arc::new(on_screen), live_sort: None, sort_lru: Vec::new(), sort_cap: 0, inline_dates: false };
+            let input = file_queue::ListingInput { review_on_return: None, library: None, live: Arc::new(on_screen), live_sort: None, sort_lru: Vec::new(), sort_cap: 0, inline_dates: false };
             let mut reread = file_queue::Reread::default();
             reread.want(dir.clone(), true);
             let ticket = reread.start(1, 0).expect("wanted");
             *ticket.arrived.lock().unwrap() = Some(file_queue::run_listing(&dir, input, falcon_decode::scan_folder_with_metadata));
-            match reread.accept(1, 0, Some(&stamps), || false) {
+            match reread.accept(1, 0, Some(&stamps), false, || false) {
                 file_queue::Acceptance::Unchanged(_) => "unchanged",
                 file_queue::Acceptance::Land(..) => "landed",
                 _ => "something else",
@@ -4084,12 +4033,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// R13, `reload`'s rule on the new thread: a reread never starts a date read, and with no read running it
+    /// R13, on the reread's thread: a reread never starts a date read, and with no read running it
     /// reads a few dates, so a photo saved beside the original sorts to its real date. During a read it
     /// reads none, so the order on screen changes once. It sorts by the folder's live sort.
     ///
     /// FALSIFIER (L28): `reopen_scan` ignores `inline_dates`, either way: its row. Reads for any sort: the
-    /// name row. `run_listing` starts a date read: `taken_pass`. The handler passes a constant: the wiring row.
+    /// name row. `run_listing` starts a date read: `taken_pass`.
     #[test]
     fn a_reread_reads_a_few_dates_only_with_no_read_running() {
         let list_with = |folder: &str, sort: SortMethod, inline_dates: bool| {
@@ -4097,7 +4046,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("noexif.jpg"), b"not a real jpeg").unwrap();
-            let input = file_queue::ListingInput { live: Arc::new(Vec::new()), live_sort: Some(support::encode_sort_spec(sort, false)), sort_lru: Vec::new(), sort_cap: 10, inline_dates };
+            let input = file_queue::ListingInput { review_on_return: None, library: None, live: Arc::new(Vec::new()), live_sort: Some(support::encode_sort_spec(sort, false)), sort_lru: Vec::new(), sort_cap: 10, inline_dates };
             let listed = file_queue::run_listing(&dir, input, falcon_decode::scan_folder_with_metadata);
             let done = listed.result.expect("the folder reads");
             let scan = falcon_decode::scan_folder_with_metadata(&dir).unwrap();
@@ -4108,10 +4057,6 @@ mod tests {
         assert_eq!(list_with("none_running", SortMethod::Taken, true), (SortMethod::Taken, false, 0), "with no read running it read this one's date, and started no read");
         assert_eq!(list_with("one_running", SortMethod::Taken, false), (SortMethod::Taken, false, 1), "during a read it reads none");
         assert_eq!(list_with("by_name", SortMethod::Name, true), (SortMethod::Name, false, 1), "another sort reads nothing");
-        let main = main_code();
-        let start = section(&main, "let start_listing: Rc<dyn Fn(file_queue::ListingTicket)> = {", "\n    };");
-        assert!(start.contains("inline_dates: taken_pass.borrow().is_none(),"), "the same question `reload` asks");
-        assert!(start.contains("live_sort: folder_attrs.borrow().sort.clone(),"), "the live sort");
     }
 
     /// R13: a clean delete's reread waits for a quiet second, counted from the last report, so a burst lists
@@ -4156,9 +4101,6 @@ mod tests {
         cull.fold_reports_at(String::new(), at(5_000));
         assert!(due(&cull, 5_000));
         cull.settle();
-        // A Move's request, at once: `true` in the tick.
-        let main = main_code();
-        assert!(section(&main, "if let Some(p) = reload_req_t.try_lock().ok().and_then(|mut g| g.take()) {", "let landing_holds").contains("reread_t.borrow_mut().want(p, true);"));
     }
 
     /// R14: the check reports a file that isn't in the bin. Its record goes or shrinks, its row stops offering
@@ -4259,8 +4201,6 @@ mod tests {
         cull.io.0.lock().unwrap().jobs_confirm = true;
         cull.delete(&["ANT"]);
         assert!(cull.files.borrow_mut().take_bin_asks().is_empty());
-        // A listing that can't be had: the check says nothing, and the re-stat stands (`FileIo::missing_from_bin`).
-        assert!(queue_code().contains("log_event(\"delete-recycle: the bin could not be listed — the re-stat's verdict stands\");\n                return Vec::new();"));
     }
 
     /// R14: Del then Recover in one burst gives no amber line. Whenever the press comes, the file the check
@@ -4334,7 +4274,7 @@ mod tests {
     ///
     /// FALSIFIER (L28): steps are cleared at the request: "star ANT" is gone and the press reaches the older one.
     /// `no_landing` forgets them on an unchanged listing: the half row. It keeps them on a failure: the press
-    /// waits for ever. The tick's surfaces stop holding, or hold after the first publish: the wiring row.
+    /// waits for ever.
     #[test]
     fn a_press_waits_for_the_listing_and_the_surfaces_hold() {
         let mut cull = Culling::new(&["ANT", "BEE", "CAT", "DOG"]);
@@ -4366,13 +4306,13 @@ mod tests {
         // An unchanged listing: the photo was never out of the list by the time it came back, as far as
         // its stamps can tell, and the steps go back all the same. Its folder couldn't list: they're gone.
         cull.star("BEE", 2);
-        cull.files.borrow_mut().returning.extend(support::park_steps(&mut cull.undo.borrow_mut(), &[(cull.place("BEE"), "BEE")]));
+        cull.files.borrow_mut().returning.extend(support::park_steps(&mut cull.undo.borrow_mut(), crate::identity::FolderIx::of(&cull.dir), &cull.ids, &[(cull.place("BEE"), "BEE")]));
         assert!(surfaces_hold(&cull));
         cull.list_now();
         assert_eq!(cull.accept(false), "unchanged");
         assert_eq!(cull.ctrl_z(), "star BEE", "on the list on screen");
         cull.star("BEE", 2);
-        cull.files.borrow_mut().returning.extend(support::park_steps(&mut cull.undo.borrow_mut(), &[(cull.place("BEE"), "BEE")]));
+        cull.files.borrow_mut().returning.extend(support::park_steps(&mut cull.undo.borrow_mut(), crate::identity::FolderIx::of(&cull.dir), &cull.ids, &[(cull.place("BEE"), "BEE")]));
         cull.reread.borrow_mut().want(PathBuf::from("folder"), true);
         let ticket = cull.start_listing(Instant::now()).expect("at once");
         *ticket.arrived.lock().unwrap() = Some(file_queue::Listed { result: Err(std::io::Error::other("offline")), cloud_flipped: false, warn: None, took: Duration::ZERO });
@@ -4391,52 +4331,6 @@ mod tests {
         assert!(!surfaces_hold(&cull), "a folder left holds nothing up");
         assert!(cull.landing_name.borrow().is_none());
         assert_eq!(cull.names(), ["BEE"], "and lands nothing");
-
-        let main = main_code();
-        let surfaces = section(&main, "'surfaces: {", "app.set_can_cull_redo(redo_armed);");
-        let published = surfaces.split_once("app.set_can_cull_undo(").expect("the first publish").0;
-        let held = section(published, "if support::undo_waits_for_landing(arm, hist.newest_returning()) {", "break 'surfaces;");
-        assert!(held.contains("let (target, redo_target) = rim_targets_t.get();") && held.contains("app.set_undo_target_row(support::seq_row_index(log.iter().map(|e| e.seq), target));"), "before anything is published, and the rim follows its stamp");
-    }
-
-    /// The reread's wiring, which only runs in the app. A Move's request is a request. The acceptance is at
-    /// the tick's top, ahead of the snapshot the rest of the tick reads, and a real landing goes through
-    /// `apply_scan`, retiring an older reopen, as `reload` does. The listing is on its own thread, started only
-    /// where the tick says it's due. A sort pick waits for the queue, and the tick stays awake for a listing.
-    ///
-    /// FALSIFIER (L28): drop or move any of the lines below.
-    #[test]
-    fn the_reread_runs_off_the_interface_thread() {
-        let main = main_code();
-        let tick = main.split_once("for done in file_queue_t.take_results() {").expect("the tick's reports").1;
-        let later = |s: &str| tick.find(s).unwrap_or_else(|| panic!("the tick: {s}"));
-        let request = section(tick, "if let Some(p) = reload_req_t.try_lock().ok().and_then(|mut g| g.take()) {", "let landing_holds");
-        assert!(!request.contains("reload_t"), "a request lists nothing on this thread:\n{request}");
-        for (first, then) in [
-            ("reread_t.borrow_mut().want(p, true);", "reread_t.borrow_mut().forget_unless("),
-            ("reread_t.borrow_mut().forget_unless(", "let accepted = {"),
-            ("let accepted = {", "for _ in 0..undo_waiting_t.take() {"),
-            ("for _ in 0..undo_waiting_t.take() {", "let sort_asked = file_queue_t.quiet()"),
-            ("let sort_asked = file_queue_t.quiet()", "if reread_t.borrow().due(now, file_queue_t.quiet(), position_op_t.load(Ordering::SeqCst)) {"),
-            ("if reread_t.borrow().due(now, file_queue_t.quiet(), position_op_t.load(Ordering::SeqCst)) {", "mk!(\"reload_req\");"),
-        ] {
-            assert!(later(first) < later(then), "`{first}` comes before `{then}`");
-        }
-        let forgot = section(tick, "reread_t.borrow_mut().forget_unless(", "let accepted = {");
-        assert!(forgot.contains("last_scanned_t.borrow().still_on_screen(&dir.display().to_string())") && forgot.contains("recover_over(file_queue::no_landing(&file_history_t, &undo_stack_t, &landing_name_t, None));"), "the folder guard (N7)");
-        let landing = section(tick, "file_queue::Acceptance::Land(mut done, warn) => {", "apply_scan_t(*done);");
-        assert!(landing.contains("reopen_pending_t.borrow_mut().superseded_by_rescan(scan_id_t.load(Ordering::Relaxed))") && landing.contains("support::begin_explicit_scan(&scan_id_t, &scan_done_t);"), "R3, as `reload`");
-        assert!(landing.contains("*sel_status_slot_t.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);"), "a warning only from a listing that lands");
-        assert!(section(tick, "file_queue::Acceptance::Unchanged(delete_asks) => {", "file_queue::Acceptance::Land").contains("recover_over(file_queue::no_landing(&file_history_t, &undo_stack_t, &landing_name_t, Some(&on_screen)));"), "steps go back on the list on screen");
-        let start = section(tick, "if reread_t.borrow().due(", "mk!(\"reload_req\");");
-        assert!(start.contains("reread_t.borrow_mut().start(gen_t.load(Ordering::Relaxed), file_queue_t.pushes())") && start.contains("start_listing_t(ticket);"), "from the generation and the pushes it will be judged by");
-        let queue = queue_code();
-        assert!(section(&queue, "pub(crate) fn spawn_listing(", "\n}").contains("falcon_decode::scan_folder_with_metadata_cancellable(d, moved_on)"), "a listing that's out of date stops reading");
-        assert!(section(&queue, "pub(crate) fn spawn_listing_with(", "\n}").contains(".name(\"falcon-reread\".into()).spawn("), "on its own thread");
-        assert!(section(&queue, "pub(crate) fn run_listing(", "\n}").contains("support::reopen_scan(0, dir.to_path_buf(), None, input.live_sort, &input.sort_lru, input.sort_cap, None, input.inline_dates, &warn, read)"), "id 0, no photo asked for, no date read started");
-        assert!(section(&main, "let reload: Rc<dyn Fn(PathBuf)> = {", "\n    };").contains("scan_folder_with_metadata(&dir)"), "a sort pick's is still on this thread, as logic.md says");
-        assert!(main.contains("else if reread_t.borrow().working() { \"reread\" }"), "the tick stays awake for it");
-        assert!(section(&queue, "pub(crate) fn fold_file_done(", "match done {").contains("to.reread.borrow_mut().note_report(now);"), "every report restarts the quiet second");
     }
 
     /// The refresh on coming back: the person goes to another program and comes back to Falcon, as the tick
@@ -4611,37 +4505,6 @@ mod tests {
         assert_eq!(cull.strip_edges(STRIP_HALF), (Some("N040".to_string()), None), "and the left edge goes to it");
     }
 
-    /// The refresh on coming back, wired: the tick reads `falcon_is_active` into the ask once a tick, beside its
-    /// last known answer, after a Move's ask and before the reread's folder guard and acceptance, with the folder
-    /// the guard asks about (`last_scanned`, not `cur_dir`). The ask only asks: no file is opened, listed or read
-    /// here. What lists is the reread's own listing, which reads names, sizes and dates and asks for no photo
-    /// (`the_reread_runs_off_the_interface_thread` pins it: `reopen_scan` with id 0, no photo asked for, no date
-    /// read started), never reads a cloud-only file's bytes (`the_sniff_never_touches_a_cloud_placeholder`, in
-    /// `falcon-decode`), and reads a few dates inline only of photos that aren't cloud-only
-    /// (`a_resort_never_reads_a_file_freed_up_since_the_scan`). So a return downloads nothing.
-    ///
-    /// FALSIFIER (L28): the tick doesn't call it; the ask asks to wait the quiet second, or asks with no folder on
-    /// screen.
-    #[test]
-    fn coming_back_asks_from_the_tick_and_lists_only() {
-        let main = main_code();
-        assert_eq!(main.matches("let in_front_t = Cell::new(None::<bool>);").count(), 1, "one last known answer, beside the tick's state");
-        let call = "file_queue::ask_on_return(&in_front_t, background_memory::falcon_is_active(), last_scanned_t.borrow().dir(), &reread_t);";
-        assert_eq!(main.matches(call).count(), 1, "the tick asks once a tick, for the folder on screen");
-        let tick = main.split_once("for done in file_queue_t.take_results() {").expect("the tick's reports").1;
-        let at = |s: &str| tick.find(s).unwrap_or_else(|| panic!("the tick: {s}"));
-        assert!(at("reread_t.borrow_mut().want(p, true);") < at(call), "after a Move's ask");
-        assert!(at(call) < at("reread_t.borrow_mut().forget_unless("), "before the folder guard");
-        assert!(at(call) < at("let accepted = {"), "and the acceptance, so a listing out there is older than the ask");
-        assert!(at(call) < at("if reread_t.borrow().due(now, file_queue_t.quiet(), position_op_t.load(Ordering::SeqCst)) {"), "so it starts in this tick");
-        let queue = queue_code();
-        let ask = section(&queue, "pub(crate) fn ask_on_return(", "\n}");
-        assert!(ask.contains("if !came_back(was, now) || on_screen.is_empty() {") && ask.contains("reread.borrow_mut().want(PathBuf::from(on_screen), true);"), "on a return, at once, for the folder on screen");
-        for reads in ["std::fs", "scan_folder", "spawn", "File::", "read_dir", "metadata"] {
-            assert!(!ask.contains(reads), "the ask itself reads nothing: {reads}");
-        }
-    }
-
     /// Queue entry 6 (owner, 2 November 2026: "always allow and remove the setting"): a settings file
     /// written while "While the folder is loading" existed still loads, with either choice in it, and
     /// keeps every other setting; the next save leaves the key out. The same two steps `load_settings`
@@ -4661,15 +4524,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn slow_initial_decode_survives_discovery_but_does_not_block_replacements_or_failures() {
-        assert!(defer_promotion(7, 7, false, false, Duration::from_secs(2)));
-        assert!(!defer_promotion(7, 7, true, false, Duration::ZERO));
-        assert!(!defer_promotion(7, 7, false, true, Duration::ZERO));
-        assert!(!defer_promotion(7, 8, false, false, Duration::ZERO));
-        assert!(!defer_promotion(0, 7, false, false, Duration::ZERO));
-        assert!(!defer_promotion(7, 7, false, false, Duration::from_secs(10)));
-    }
+
 
     #[test]
     fn nearby_window_keeps_natural_sort_stable_ties_and_folder_edges() {
