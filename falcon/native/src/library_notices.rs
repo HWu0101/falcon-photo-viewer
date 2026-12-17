@@ -32,8 +32,8 @@ fn folder_name(path: &Path) -> String {
 pub(crate) fn failure_words(failed: &[PathBuf]) -> Option<String> {
     match failed {
         [] => None,
-        [one] => Some(format!("⚠ Ratings not saved — {}", folder_name(one))),
-        many => Some(format!("⚠ Ratings not saved in {} folders", many.len())),
+        [one] => Some(tr_format!("⚠ Ratings not saved — {error}", error = folder_name(one))),
+        many => Some(tr_plural!(many.len(), "⚠ Ratings not saved in {n} folder", "⚠ Ratings not saved in {n} folders")),
     }
 }
 
@@ -41,14 +41,18 @@ pub(crate) fn failure_words(failed: &[PathBuf]) -> Option<String> {
 pub(crate) fn close_words(outstanding: usize, failed: &[PathBuf]) -> String {
     if !failed.is_empty() && failed.len() >= outstanding {
         return match failed {
-            [one] => format!("Marks in {} could not be saved. Close again to close anyway", folder_name(one)),
-            many => format!("Marks in {} folders could not be saved. Close again to close anyway", many.len()),
+            [one] => tr_format!("Marks in {folder} could not be saved. Close again to close anyway", folder = folder_name(one)),
+            many => tr_plural!(many.len(),
+                "Marks in {n} folder could not be saved. Close again to close anyway",
+                "Marks in {n} folders could not be saved. Close again to close anyway"),
         };
     }
     if outstanding <= 1 {
-        "Saving marks… Close again to close now".to_owned()
+        crate::i18n::tr("Saving marks… Close again to close now").to_owned()
     } else {
-        format!("Saving marks in {outstanding} folders… Close again to close now")
+        tr_plural!(outstanding,
+            "Saving marks in {n} folder… Close again to close now",
+            "Saving marks in {n} folders… Close again to close now")
     }
 }
 

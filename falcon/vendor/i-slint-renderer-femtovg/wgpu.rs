@@ -14,6 +14,13 @@ use crate::{BeginRendering, FemtoVGRenderer, GraphicsBackend, WindowSurface};
 
 use wgpu_29 as wgpu;
 
+// Falcon patch (18 December 2026): the Windows Vulkan presentation target can change
+// independently of the device, canvas and its cached pictures.
+#[cfg(windows)]
+mod fullscreen;
+#[cfg(windows)]
+pub use fullscreen::{falcon_fullscreen_mode, FalconFullscreenWindow};
+
 /// Windows asks for one queued frame. macOS keeps wgpu's default of two until one is tried there.
 pub const fn default_frame_latency(is_macos: bool) -> u32 {
     if is_macos { 2 } else { 1 }
@@ -48,6 +55,9 @@ pub struct WGPUBackend {
     // Falcon patch: only occupied between a refused frame and its retry.
     retry_frame: RefCell<Option<WGPUWindowSurface>>,
     surface: RefCell<Option<wgpu::Surface<'static>>>,
+    // Falcon patch: only the per-window Windows backend can switch presentation targets.
+    #[cfg(windows)]
+    fullscreen: fullscreen::Presentation,
     snapshot_output: RefCell<Option<femtovg::renderer::WGPURenderOutput>>,
 }
 
@@ -188,6 +198,9 @@ impl GraphicsBackend for WGPUBackend {
             // Falcon patch: no acquired image to retry at startup.
             retry_frame: Default::default(),
             surface: Default::default(),
+            // Falcon patch: no window or second surface at startup.
+            #[cfg(windows)]
+            fullscreen: Default::default(),
             snapshot_output: Default::default(),
         }
     }
@@ -197,6 +210,9 @@ impl GraphicsBackend for WGPUBackend {
         self.retry_frame.borrow_mut().take();
         self.surface_config.borrow_mut().take();
         self.surface.borrow_mut().take();
+        // Falcon patch: drop both surfaces before the child window, including mid-switch.
+        #[cfg(windows)]
+        self.fullscreen.reset(None);
         self.queue.borrow_mut().take();
         self.device.borrow_mut().take();
     }
@@ -325,6 +341,12 @@ impl GraphicsBackend for WGPUBackend {
             drop(output); // Falcon patch (fewer passes): the frame's view goes before the frame is presented
             // Falcon patch: bracket the actual call, after AfterRendering, and report this window.
             crate::frame_trace::surface_call(crate::frame_trace::Call::Present, || st.present());
+            // Falcon patch: only a real present completes a switch. A snapshot, skipped
+            // draw or retained retry image must leave the previous picture in place.
+            #[cfg(windows)]
+            if let Some(previous) = self.fullscreen.previous.take() {
+                self.finish_switch(*previous);
+            }
         }
         Ok(())
     }
@@ -399,6 +421,9 @@ impl GraphicsBackend for WGPUBackend {
         width: std::num::NonZeroU32,
         height: std::num::NonZeroU32,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // Falcon patch: match the child HWND before configuring its swapchain.
+        #[cfg(windows)]
+        self.resize_child(width.get(), height.get());
         // Try to get hold of the wgpu types, but if we receive the resize event while suspended, ignore it.
         let mut surface_config = self.surface_config.borrow_mut();
         let Some(surface_config) = surface_config.as_mut() else { return Ok(()) };
@@ -507,6 +532,9 @@ impl FemtoVGRenderer<WGPUBackend> {
         *self.graphics_backend.queue.borrow_mut() = Some(queue.clone());
         *self.graphics_backend.surface_config.borrow_mut() = Some(surface_config);
         *self.graphics_backend.surface.borrow_mut() = Some(surface);
+        // Falcon patch: save this adapter for capability checks on a later fullscreen request.
+        #[cfg(windows)]
+        self.graphics_backend.fullscreen.reset(Some(adapter));
 
         let wgpu_renderer = femtovg::renderer::WGPURenderer::new(device, queue);
         let femtovg_canvas = femtovg::Canvas::new_with_text_context(

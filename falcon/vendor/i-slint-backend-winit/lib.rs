@@ -31,6 +31,11 @@ mod winit_compat;
 mod winitwindowadapter;
 // Falcon patch: whether the draw in progress followed a redraw request.
 pub use winitwindowadapter::falcon_draw_requested;
+// Falcon patch (18 December 2026): select the presentation surface of one Windows window.
+#[cfg(all(target_os = "windows", feature = "renderer-femtovg-wgpu"))]
+mod falcon_fullscreen;
+#[cfg(all(target_os = "windows", feature = "renderer-femtovg-wgpu"))]
+pub use falcon_fullscreen::falcon_fullscreen;
 use winitwindowadapter::*;
 pub(crate) mod event_loop;
 mod frame_throttle;

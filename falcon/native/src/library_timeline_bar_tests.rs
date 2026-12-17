@@ -101,6 +101,23 @@ fn lgeo(i: usize) -> (f32, f32, f32) {
 
 const WORDS: [&str; 4] = ["LevelSwitch::years-word", "LevelSwitch::months-word", "LevelSwitch::days-word", "LevelSwitch::all-word"];
 
+/// Falsifier: put back an untranslated default on the bar or any of the four level captions.
+#[test]
+fn chinese_timeline_switch_and_levels_use_the_bundled_pack() {
+    let app = boot(1280.0, 800.0);
+    slint::select_bundled_translation("zh-CN").unwrap();
+    library(&app);
+    app.set_roll_timeline(true);
+    flush();
+    for (id, expected) in ["FolderTimelineSwitch::folder-word", "FolderTimelineSwitch::timeline-word"]
+        .into_iter().chain(WORDS).zip(["文件夹", "时间线", "年", "月", "日", "所有照片"])
+    {
+        let label = E::find_by_element_id(&app, id).next().unwrap().accessible_label().unwrap();
+        assert_eq!(label.as_str(), expected, "{id}");
+    }
+    slint::select_bundled_translation("en").unwrap();
+}
+
 /// The middle of cell `c` (0 Years to 3 All photos) of the levels' track `t` at scale `i`.
 fn cell_mid(t: R, i: usize, c: usize) -> (f32, f32) {
     let (gap, cell, _) = lgeo(i);

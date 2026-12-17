@@ -26,14 +26,9 @@ use crate::{library_open::WindowEvent, roll_model::Cut, ui::MainWindow};
 use crate::operation_notices::{show_button_toast, PanelButton};
 use std::cell::Cell;
 
-/// What a held write says (plain text for now, not translated; the owner's words, 24 November 2026: "that wording's
-/// fine").
-pub(crate) const HELD_WORDS: &str = "Photos opened from the Library cannot be moved yet";
-const NOW_IN: &str = "Now in ";
-/// What the end-of-folder notice says. FIRST IDEA of the main session (30 November 2026), not the owner's words; the
-/// owner, 18 November 2026: "Its words are a first idea, theirs to set". Its pill's words are the window's (main_window.slint,
-/// the card's "Open Folders panel"). Plain text as its siblings, not translated.
-pub(crate) const END_WORDS: &str = "End of this folder. Show the folders next to it in the Folders panel to keep going.";
+/// A held write and an end-of-folder card. The window supplies the end card's "Open Folders panel" button.
+pub(crate) const HELD_WORDS: &str = tr_noop!("Photos opened from the Library cannot be moved yet");
+pub(crate) const END_WORDS: &str = tr_noop!("End of this folder. Show the folders next to it in the Folders panel to keep going.");
 /// The short notices (the held write, "Now in …" and the end of a folder) use the same time on screen.
 const NOTICE_MS: i32 = 5_000;
 
@@ -59,9 +54,10 @@ pub(crate) fn say_held(app: &MainWindow, counts_unread: &Cell<bool>, toast_left:
     if SAID.with(|s| s.replace(true)) {
         return;
     }
-    crate::show_transient_toast(app, counts_unread, toast_left, HELD_WORDS, NOTICE_MS);
+    let words = crate::i18n::tr(HELD_WORDS);
+    crate::show_transient_toast(app, counts_unread, toast_left, words, NOTICE_MS);
     #[cfg(test)]
-    SHOWN.with(|s| s.borrow_mut().push(HELD_WORDS.to_owned()));
+    SHOWN.with(|s| s.borrow_mut().push(words.to_owned()));
 }
 
 /// One tick's events from `library_open::take_events()`.
@@ -69,7 +65,7 @@ pub(crate) fn say_held(app: &MainWindow, counts_unread: &Cell<bool>, toast_left:
 /// `show_transient_toast` passes them.
 pub(crate) fn tick(app: &MainWindow, events: Vec<WindowEvent>, counts_unread: &Cell<bool>, toast_left: &Cell<i32>) {
     tick_with_end_card(app, events, counts_unread, toast_left, || {
-        show_button_toast(app, counts_unread, toast_left, END_WORDS, PanelButton::OpenFolders, NOTICE_MS)
+        show_button_toast(app, counts_unread, toast_left, crate::i18n::tr(END_WORDS), PanelButton::OpenFolders, NOTICE_MS)
     });
 }
 
@@ -101,14 +97,14 @@ fn tick_with_end_card(
         }
     }
     let words = if held && !SAID.with(|s| s.replace(true)) {
-        HELD_WORDS.to_owned()
+        crate::i18n::tr(HELD_WORDS).to_owned()
     } else if let Some((place, top)) = last_run {
         let name = if place.is_empty() {
             top.file_name().unwrap_or(top.as_os_str()).to_string_lossy()
         } else {
             place.join(" › ").into()
         };
-        format!("{NOW_IN}{name}")
+        tr_format!("Now in {name}", name = name)
     } else {
         if end {
             END_NOTICE_SHOWN.with(|shown| {

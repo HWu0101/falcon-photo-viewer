@@ -671,10 +671,10 @@ export component RollStage inherits Rectangle {
             levels-ready: root.levels-ready;
             levels-apart: root.levels-above;
             up-ready: root.up-ready;
-            // The tooltip names what the slice is at each level (plain words until the Library's words are translated);
+            // The tooltip names what the slice is at each level.
             // none at All photos and Years, where there is no heading to go up to.
-            up-tip: !root.timeline ? "Up to this folder's first photo" : root.level == 1 ? "Up to this day's first photo"
-                : root.level == 2 ? "Up to this year's first photo" : "";
+            up-tip: !root.timeline ? @tr("falcon" => "Up to this folder's first photo") : root.level == 1 ? @tr("falcon" => "Up to this day's first photo")
+                : root.level == 2 ? @tr("falcon" => "Up to this year's first photo") : "";
             up => { root.up-click(); }
             pick-timeline(t) => { root.pick-timeline(t); }
             pick-level(l) => { root.pick-level(l); }

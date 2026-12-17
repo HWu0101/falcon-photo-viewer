@@ -1,4 +1,4 @@
-//! A photo opened from the Library says once that it cannot be marked yet (`roll_events.rs`): the opening engine's
+//! A photo opened from the Library says once that it cannot be moved yet (`roll_events.rs`): the opening engine's
 //! events are taken every tick, and a held write shows the app's ordinary short notification. A child module of
 //! `roll_view_tests.rs`: its window and its helpers. The engine is the real one (`library_open`): a session bound as
 //! `main.rs` binds it, and a list installed through its own `install_context`, so a held action is the engine's own
@@ -242,4 +242,28 @@ fn roll_events_the_tick_takes_the_events_in_one_place() {
     }
     assert!(roll_events::SHOWN.with(|s| s.borrow().is_empty()), "nothing is said");
     assert_eq!((app.get_toast_text().as_str(), counts_unread.get(), left.get()), ("kept", true, 0), "the notification is untouched");
+}
+
+/// Exercise the window's actual notification card, including its folder button, with both language choices.
+#[test]
+fn roll_events_translate_the_card_and_keep_the_folder_names() {
+    let mut rig = Rig::new();
+    rig.install(["A", "B"], true);
+    let entered = || WindowEvent::FolderEntered {
+        folder: rig.folders[1], path: rig.root.join("B"), entered_run: true,
+        place: Arc::from([Arc::from("Trip"), Arc::from("B")]),
+        cut: crate::roll_model::Cut::Folder, top: Arc::new(rig.root.clone()),
+    };
+    let show = |event| {
+        roll_events::tick(&rig.app, vec![event], &rig.counts_unread, &rig.left);
+        rig.app.get_toast_text()
+    };
+    assert_eq!(show(entered()).as_str(), "Now in Trip › B");
+    crate::i18n::use_test_pack("zh-CN", "none", include_str!("../translations/zh-CN.json"));
+    assert_eq!(show(entered()).as_str(), "已进入 Trip › B");
+    assert_eq!(show(WindowEvent::EndOfList).as_str(), "已到此文件夹末尾。在文件夹面板中显示同级文件夹即可继续浏览。");
+    assert!(rig.app.get_toast_folders());
+    assert_eq!(show(WindowEvent::WriteHeld { action: WriteAction::Files }).as_str(), "暂时无法移动从图库打开的照片");
+    assert!(!rig.app.get_toast_folders());
+    crate::i18n::use_english();
 }

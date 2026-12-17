@@ -241,7 +241,13 @@ fn a_redo_branch_made_stale_by_a_new_edit_is_never_replayed() {
 #[test]
 fn group_undo_says_no_longer_in_the_library() {
     assert_eq!(group_sentence("Flag", "reverted", 3, 3), support::bulk_edit_sentence("Flag", "reverted", 3, 3));
-    assert_eq!(group_sentence("Flag", "reverted", 2, 3), "Flag reverted on 2 of 3 photos (1 no longer in the Library)");
+    let english = "Flag reverted on 2 of 3 photos (1 no longer in the Library)";
+    assert_eq!(group_sentence("Flag", "reverted", 2, 3), english);
+    crate::i18n::use_test_pack("zh-CN", "none", include_str!("../translations/zh-CN.json"));
+    assert_eq!(group_sentence("Flag", "reverted", 2, 3), "已撤销 3 张照片中 2 张的标记（1 张已不在图库）");
+    assert_eq!(group_sentence_english("Flag", "reverted", 2, 3), english);
+    assert_eq!(group_sentence_english("Flag", "reverted", 3, 3), "Flag reverted on 3 photos");
+    crate::i18n::use_english();
 }
 
 #[path = "library_marks_origin_tests.rs"]

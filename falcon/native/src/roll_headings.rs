@@ -5,8 +5,8 @@
 //! hint of how many folders is that combination from"; "a small arrow next to the 3 folders so it combines a implicit
 //! hint with an explicit one"; the names in its tooltip: "Count, names on hover").
 //!
-//! This module makes the headings of the slices in view from a snapshot: their WORDS (plain English text for now, as
-//! the Library's other words: they are translated when the Library is released) and their PLACES ([`place`]). The
+//! This module makes the headings of the slices in view from a snapshot: their words in the app's
+//! language (folder names and paths stay as written) and their places ([`place`]). The
 //! line itself, its measures and its look, is `ui/roll_heading.slint`; the layer that holds the lines is in
 //! `ui/roll.slint`.
 //!
@@ -48,6 +48,7 @@
 //! folder)"): the same move from the bar, for the slice the roll's top is in, whether or not the label shows
 //! ([`up_heading_top`]); the window's `roll-up-ready` says whether there is anywhere to go.
 use crate::{
+    i18n::tr,
     roll_layout::{Rect, RollLayout},
     roll_model::{CalendarGroup, Category, Cut, RollSnapshot, Shape, Slice, SnapshotContent, TimelineLevel},
     roll_picture::View,
@@ -61,15 +62,36 @@ use std::{
     sync::{Arc, Weak},
 };
 
-/// The month names of the span. The app has no source of month names (searched 17 November 2026: none in the
-/// interface's files or the Rust side), so they are English plain text here.
-const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-const WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+/// Calendar names are shared by cards, headings and spans. The pack also decides the order
+/// and punctuation of the fields, including whether a year on its own needs a suffix.
+const MONTHS: [&str; 12] = [
+    tr_noop!("January"), tr_noop!("February"), tr_noop!("March"), tr_noop!("April"),
+    tr_noop!("May"), tr_noop!("June"), tr_noop!("July"), tr_noop!("August"),
+    tr_noop!("September"), tr_noop!("October"), tr_noop!("November"), tr_noop!("December"),
+];
+const WEEKDAYS: [&str; 7] = [
+    tr_noop!("Monday"), tr_noop!("Tuesday"), tr_noop!("Wednesday"), tr_noop!("Thursday"),
+    tr_noop!("Friday"), tr_noop!("Saturday"), tr_noop!("Sunday"),
+];
+
+fn month_name(month: usize) -> &'static str {
+    let name = MONTHS[month - 1];
+    tr(name)
+}
+
+fn year_name(year: i64) -> String {
+    tr_format!("{year}", year = year)
+}
 
 /// The camera's weekday/date, with the year only when it differs from the current local year.
 fn day_name(date: crate::wall_clock::CalendarDate, current_year: i64) -> String {
-    let name = format!("{} {} {}", WEEKDAYS[date.weekday as usize], date.day, MONTHS[date.month as usize - 1]);
-    if date.year == current_year { name } else { format!("{name} {}", date.year) }
+    let weekday = WEEKDAYS[date.weekday as usize];
+    let month = month_name(date.month as usize);
+    if date.year == current_year {
+        tr_format!("{weekday} {day} {month}", weekday = tr(weekday), day = date.day, month = month)
+    } else {
+        tr_format!("{weekday} {day} {month} {year}", weekday = tr(weekday), day = date.day, month = month, year = date.year)
+    }
 }
 
 /// A day's times use camera wall-clock minutes; a shared minute is written just once.
@@ -94,7 +116,7 @@ fn day_words(snapshot: &RollSnapshot, group: usize, current_year: i64) -> Option
     } else if let Some(folder) = folders.single {
         snapshot.folders.get(&folder).map(|node| node.path.file_name().unwrap_or(node.path.as_os_str()).to_string_lossy().into_owned())
     } else {
-        Some(format!("{} folders", folders.count))
+        Some(folder_count(folders.count))
     };
     let detail = format!("{} · {}", count_words(photos), day_times(span));
     Some((name, folder_part.map_or_else(|| detail.clone(), |folder| format!("{folder} · {detail}"))))
@@ -113,18 +135,18 @@ fn heading_count(snapshot: &RollSnapshot) -> usize {
 fn year_words(snapshot: &RollSnapshot, group: usize) -> Option<(String, String)> {
     let year = snapshot.order.timeline.as_ref()?.years.groups.get(group)?;
     let CalendarGroup::Year(value) = year.calendar else { return None };
-    Some((value.to_string(), if snapshot.date_progress.complete { count_words(year.ranks.len()) } else { String::new() }))
+    Some((year_name(value), if snapshot.date_progress.complete { count_words(year.ranks.len()) } else { String::new() }))
 }
 
 fn card_words(snapshot: &RollSnapshot, group: usize) -> Option<(String, String)> {
     let group = snapshot.card_groups()?.groups.get(group)?;
     let name = match group.calendar {
-        CalendarGroup::Month(_, month) => MONTHS[month as usize - 1].to_owned(),
-        CalendarGroup::Year(year) => year.to_string(),
+        CalendarGroup::Month(_, month) => month_name(month as usize).to_owned(),
+        CalendarGroup::Year(year) => year_name(year),
         _ => return None,
     };
     let detail = if !snapshot.date_progress.complete { String::new() }
-        else if group.only_cloud { format!("{} (only in the cloud)", count_words(group.ranks.len())) }
+        else if group.only_cloud { tr_plural!(group.ranks.len(), "1 photo (only in the cloud)", "{n} photos (only in the cloud)") }
         else { count_words(group.ranks.len()) };
     Some((name, detail))
 }
@@ -132,11 +154,11 @@ fn card_words(snapshot: &RollSnapshot, group: usize) -> Option<(String, String)>
 /// `1 photo`, `412 photos`, `12345 photos`: the number in plain digits, as every number the app shows (the owner,
 /// 19 November 2026: "DO NOT use commas for ANY numbers it is unnecessary").
 pub(crate) fn count_words(photos: usize) -> String {
-    if photos == 1 {
-        "1 photo".to_owned()
-    } else {
-        format!("{photos} photos")
-    }
+    tr_plural!(photos, "1 photo", "{n} photos")
+}
+
+fn folder_count(folders: usize) -> String {
+    tr_plural!(folders, "1 folder", "{n} folders")
 }
 
 /// The year, month (1 to 12) and day of a date key. The key is `support::exif_datetime_epoch`'s: seconds counted
@@ -156,15 +178,17 @@ fn civil(key: i64) -> (i64, usize, i64) {
 /// `30 December 2026 – 2 January 2027` (an en dash with a space each side).
 pub(crate) fn span_words(first: i64, last: i64) -> String {
     let ((y0, m0, d0), (y1, m1, d1)) = (civil(first), civil(last));
-    let (month0, month1) = (MONTHS[m0 - 1], MONTHS[m1 - 1]);
+    let month = month_name(m1);
     if y0 != y1 {
-        format!("{d0} {month0} {y0} – {d1} {month1} {y1}")
+        tr_format!("{day0} {month0} {year0} – {day1} {month1} {year1}",
+            day0 = d0, month0 = month_name(m0), year0 = y0, day1 = d1, month1 = month, year1 = y1)
     } else if m0 != m1 {
-        format!("{d0} {month0} – {d1} {month1} {y1}")
+        tr_format!("{day0} {month0} – {day1} {month1} {year}",
+            day0 = d0, month0 = month_name(m0), day1 = d1, month1 = month, year = y1)
     } else if d0 != d1 {
-        format!("{d0} – {d1} {month1} {y1}")
+        tr_format!("{day0} – {day1} {month} {year}", day0 = d0, day1 = d1, month = month, year = y1)
     } else {
-        format!("{d1} {month1} {y1}")
+        tr_format!("{day} {month} {year}", day = d1, month = month, year = y1)
     }
 }
 
@@ -184,15 +208,15 @@ pub(crate) fn name_words(slice: &Slice) -> String {
 /// that folder itself (the model's path "/") read "(this folder)", in the app's language (the owner, 27 November 2026:
 /// "\"(this folder)\" (no slash needed as is not nested)").
 fn part_words(path: &str) -> String {
-    if path == "/" { crate::i18n::tr("(this folder)").to_owned() } else { path.to_owned() }
+    if path == "/" { tr("(this folder)").to_owned() } else { path.to_owned() }
 }
 
 /// The category's word ("Picks", "Exports"); `None` for a shoot's own photos, which go by the shoot's name.
 fn category_words(category: Category) -> Option<&'static str> {
     match category {
         Category::Own => None,
-        Category::Picks => Some("Picks"),
-        Category::Exports => Some("Exports"),
+        Category::Picks => Some(tr("Picks")),
+        Category::Exports => Some(tr("Exports")),
     }
 }
 
@@ -207,14 +231,17 @@ fn heading_photos(slice: &Slice) -> usize {
 /// The hint on a group made of more than one folder that gives it photos ("3 folders"), on its heading whether it is
 /// combined or expanded; empty otherwise (a group of one folder shows neither the hint nor the arrow). The number is
 /// exactly the folders the expanded group shows.
+fn has_hint(slice: &Slice) -> bool {
+    slice.parts.len() > 1 && !matches!(slice.shape, Shape::Folder { .. })
+}
+
 pub(crate) fn hint_words(slice: &Slice) -> String {
-    let n = slice.parts.len();
-    if n > 1 && !matches!(slice.shape, Shape::Folder { .. }) { format!("{n} folders") } else { String::new() }
+    if has_hint(slice) { folder_count(slice.parts.len()) } else { String::new() }
 }
 
 /// The hint's tooltip: one line for each folder, as its heading reads when the group is expanded, in the same order.
 pub(crate) fn tip_words(slice: &Slice) -> String {
-    if hint_words(slice).is_empty() { return String::new(); }
+    if !has_hint(slice) { return String::new(); }
     slice.parts.iter().map(|p| part_words(&p.path)).collect::<Vec<_>>().join("\n")
 }
 
@@ -254,8 +281,8 @@ pub(crate) fn float_words(slice: &Slice) -> (String, String) {
     };
     let count = count_words(heading_photos(slice));
     let grey = match (slice.shape, word) {
-        (Shape::Folder { .. }, _) => format!("{}, {count}", name_words(slice)),
-        (_, Some(word)) if slice.holder.is_some() => format!("{word}, {count}"),
+        (Shape::Folder { .. }, _) => tr_format!("{label}, {count}", label = name_words(slice), count = count),
+        (_, Some(word)) if slice.holder.is_some() => tr_format!("{label}, {count}", label = word, count = count),
         _ => count,
     };
     (bold, grey)
@@ -282,7 +309,7 @@ fn head_groups(snapshot: &RollSnapshot, slices: &[usize], rects: &[Rect]) -> Vec
     if snapshot.cut != Cut::Folder { return Vec::new(); }
     slices.iter().zip(rects).map(|(&ix, r)| {
         let slice = snapshot.order.slices.get(ix)?;
-        (!hint_words(slice).is_empty()).then_some(())?;
+        has_hint(slice).then_some(())?;
         Some(HeadGroup { folder: snapshot.folders.get(&slice.root)?.path.clone(), category: slice.category, y: r.y })
     }).collect()
 }

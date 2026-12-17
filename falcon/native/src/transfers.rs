@@ -657,7 +657,8 @@ pub(crate) fn library_undo_shown(
         }
         if shown.applied > 0 {
             let sentence = library_marks::group_sentence(shown.verb, action, shown.applied, shown.total);
-            log_event(&format!("library {}: {sentence}", if back { "undo" } else { "redo" }));
+            let logged = library_marks::group_sentence_english(shown.verb, action, shown.applied, shown.total);
+            log_event(&format!("library {}: {logged}", if back { "undo" } else { "redo" }));
             say_edit_result(a, counts_unread, toast_left, notif_pending, dir, &sentence, 5_000, Some(shown.seq));
         }
         return;

@@ -1,6 +1,6 @@
 [package]
 name = "falcon-native"
-version = "2.0.0"
+version = "2.0.1"
 description = "Falcon — native (Slint + wgpu) photo culler"
 edition.workspace = true
 license.workspace = true
@@ -95,9 +95,6 @@ windows = { version = "0.62", features = [
     # diagnostic behind FALCON_DEBUG_CHROME — proved winit's fullscreen exit transiently
     # restores WS_CAPTION (the "bright corner" root cause).
     "Win32_UI_WindowsAndMessaging",
-    # Lane F (13 November 2026): SetWinEventHook / UnhookWinEvent for the fullscreen backstop's
-    # EVENT_OBJECT_CLOAKED hook (user32.dll, already imported; no new DLL).
-    "Win32_UI_Accessibility",
     # Auto-detect the monitor's assigned ICC for the custom output gamut (#76): the modern per-display
     # association (QueryDisplayConfig → ColorProfileGetDisplayDefault — what Windows Settings' Color
     # profile dropdown writes, per-user aware), with GetDC + GetICMProfileW as the fallback.

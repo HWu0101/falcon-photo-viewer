@@ -1204,11 +1204,10 @@ export component MainToolbar inherits Rectangle {
                     property <string> film-show-tip: @tr("falcon" => "Show filmstrip");
                     property <string> grid-hide-tip: @tr("falcon" => "Hide photo grid");
                     property <string> grid-show-tip: @tr("falcon" => "Show photo grid");
-                    // The Library button's tip and the switch's two (the words: SPEC-B3-step6bc 1.1). Plain text, as the
-                    // Library's other words are: they join the language packs when the Library is released.
-                    property <string> library-show-tip: "Show library view";
-                    property <string> library-photo-tip: "Back to photo view";
-                    property <string> library-here-tip: "Library view";
+                    // The Library button and both sides of the switch share these translated tips.
+                    property <string> library-show-tip: @tr("falcon" => "Show library view");
+                    property <string> library-photo-tip: @tr("falcon" => "Back to photo view");
+                    property <string> library-here-tip: @tr("falcon" => "Library view");
                     // Back's and Forward's tooltips: where each goes.
                     property <string> back-tip: @tr("falcon" => "Back to {0}", root.nav-back-label);
                     property <string> forward-tip: @tr("falcon" => "Forward to {0}", root.nav-forward-label);
@@ -1229,9 +1228,8 @@ export component MainToolbar inherits Rectangle {
                         : root.path-tip-text == ""
                         ? @tr("falcon" => "Copy path")
                         : @tr("falcon" => "{0}\nCopy path", root.path-tip-text);
-                    // The row's tooltip on a folder's name (the main session's candidate, 22 November 2026; English while
-                    // the row is behind its developer row).
-                    property <string> open-folder-word: "Open folder";
+                    // Folder names remain the user's own text.
+                    property <string> open-folder-word: @tr("falcon" => "Open folder");
                     // M7 (v0.8.19): the chips' POP decisions stay BINARY + INSTANT — the mount
                     // conditions below and the path's cap (`pill-cap`: `cap-nums` with the numbers,
                     // `cap-free` without) follow the TARGET state the same frame, so the HUD text reflows once and never slides. ONLY chip

@@ -4745,9 +4745,6 @@ pub(crate) fn install_notifier(app: &MainWindow, shared: &Shared, input: Notifie
         // FIRST in the notifier so nothing later in this closure can `return` past it.
         if matches!(state, slint::RenderingState::BeforeRendering) {
             present_frames_n.set(present_frames_n.get().saturating_add(1));
-            // Lane F: the fullscreen backstop's own frame counter (wrapping, never zeroed).
-            #[cfg(windows)]
-            fs_backstop::note_frame();
             // FALCON_DEBUG_FLOAT_DRAG: the frame's start, kept only while that switch's drag runs (one
             // relaxed load and a branch otherwise).
             float_drag_probe::note_frame();

@@ -843,7 +843,7 @@ Apache License
 
 ==============================================================================
 Apache License 2.0
-Used by: ab_glyph 0.2.32, ab_glyph_rasterizer 0.1.10, falcon-color 0.0.0, falcon-decode 0.0.0, falcon-gpu 0.0.0, falcon-hwdec 0.0.0, falcon-native 2.0.0, falcon-nvjpeg 0.1.0, falcon-ui 0.0.0, gl_generator 0.14.0, khronos_api 3.1.0, linked_hash_set 0.1.6, owned_ttf_parser 0.25.1, spirv 0.4.0+sdk-1.4.341.0
+Used by: ab_glyph 0.2.32, ab_glyph_rasterizer 0.1.10, falcon-color 0.0.0, falcon-decode 0.0.0, falcon-gpu 0.0.0, falcon-hwdec 0.0.0, falcon-native 2.0.1, falcon-nvjpeg 0.1.0, falcon-ui 0.0.0, gl_generator 0.14.0, khronos_api 3.1.0, linked_hash_set 0.1.6, owned_ttf_parser 0.25.1, spirv 0.4.0+sdk-1.4.341.0
 
 Apache License
 Version 2.0, January 2004
@@ -16125,6 +16125,16 @@ format and copy capability before BeforeRendering, as the native renderer does f
 The renderer can record submissions while a frame is sampled. Falcon removed the old glass quality
 transition capture and overlay when it removed the automatic level selection.
 
+2026-12-18 (opaque Windows fullscreen). `wgpu.rs` and `wgpu/fullscreen.rs` (new). A Windows
+Vulkan window using per-pixel transparency can present the same scene on an opaque child.
+On the tested driver, configuring the original window as opaque permanently removed its
+premultiplied alpha mode. The renderer keeps the adapter to check the new target against
+the original format, usage and present mode. It drops any held retry frame before switching
+surfaces, keeps the displayed surface until a real present and recreates the original window's
+surface on exit. The device, queue, canvas and caches stay in place. Reapply the module and
+the Windows hooks in the backend, surface setup, resize, present and teardown together with
+the winit backend's `falcon_fullscreen.rs`.
+
 
 
 ==============================================================================
@@ -16134,6 +16144,12 @@ falcon/vendor/i-slint-backend-winit/FALCON-CHANGES.md
 
 This copy preserves the locked upstream source and LICENSES directory.
 
+- `falcon_fullscreen.rs` (new), `lib.rs` and `renderer/femtovg.rs` (18 December 2026). The Windows
+  `falcon_fullscreen` entry point looks up the requested Slint window's own winit adapter and
+  FemtoVG renderer. Its Windows Vulkan target is a disabled, non-activating child of the real
+  window, created hidden on demand. It follows the client area. The parent owns input and its
+  normal window frame. Reapply the Windows-only export and the renderer field's crate visibility
+  with this module and the matching renderer change.
 - `event_loop.rs`: while Diagnostic logging is on, an active-animation request carries that cause at the decision that asks for it.
 - `winitwindowadapter.rs`: the real request seam records property or animation demand and any scoped Falcon caller. Draw entry takes pending diagnostic demand before clearing Slint's pending flag. Windows paint provenance comes from winit's actual delivery scope. Drop removes stale demand before an adapter address can be reused.
 - `winitwindowadapter.rs` and `lib.rs`: `falcon_draw_requested()` says whether the draw in progress followed a redraw request (Slint's or the app's) or is a paint the platform delivered with none pending (Windows delivers one after a present). It is set at draw entry from the pending flag and reset when the draw ends; it changes nothing the backend does. Falcon's glass ease reads it so such a paint never counts as a change under its glass.

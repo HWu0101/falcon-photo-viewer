@@ -190,7 +190,7 @@ import { TbGlassPiece } from "structs.slint";
     //    (`Theme.anim-fast`).
     //  - The words: `Theme.font-md`, weight 600, the chosen one `Theme.text`, the other `Theme.text-dim`, each
     //    centred on its side (39 and 114 px from the track's left at 100 %: the middle of the chosen side in each of
-    //    its two places, as `Seg` centres its words). Plain text until the Library's words are translated.
+    //    its two places, as `Seg` centres its words).
     //  - `timeline` is the side the window asks for (`roll-timeline`, which Rust sets), and a pick calls `picked` with
     //    the side; the window decides. The switch shows the side asked for, so its chosen side moves when Rust takes
     //    the pick.
@@ -212,8 +212,8 @@ import { TbGlassPiece } from "structs.slint";
         in property <bool> glass: Theme.new-glass; // the new glass (it follows the look; the bar hands its own on)
         in property <bool> timeline-held: false;
         in property <bool> live: true;           // takes the pointer (false: the bar hidden in the full view)
-        in property <string> first-word: "Folder";
-        in property <string> second-word: "Timeline";
+        in property <string> first-word: @tr("falcon" => "Folder");
+        in property <string> second-word: @tr("falcon" => "Timeline");
         in property <bool> enabled: true;        // false: the P5 mute (dimmed, swallows, picks nothing)
         callback picked(bool);                   // true = Timeline, false = Folder
         // A side's width in whole real pixels, the nearest to the drawn 72 px; the one distance (3 px) in whole real
@@ -307,7 +307,7 @@ import { TbGlassPiece } from "structs.slint";
     //  - A LEVEL THAT IS NOT READY (its number not below `ready`, the window's `roll-levels-ready`: today Months and
     //    Years) is held exactly as `FolderTimelineSwitch`'s held side: no wash under the pointer, its word at 35 % (by
     //    its colour, as `Seg`'s dead labels), and a click on it or a drag onto it picks nothing.
-    //  - No tooltip. Plain words until the Library's words are translated.
+    //  - No tooltip.
     export component LevelSwitch inherits Rectangle {
         in property <int> level: 0;              // the level asked for: 0 All photos, 1 Days, 2 Months, 3 Years
         in property <int> ready: 2;              // the levels below this number can be chosen
@@ -352,25 +352,25 @@ import { TbGlassPiece } from "structs.slint";
             background: Theme.hover;
         }
         years-word := Text {
-            text: "Years";
+            text: @tr("falcon" => "Years");
             color: !root.can(0) ? Theme.text-dim.with-alpha(0.35) : root.sel == 0 ? Theme.text : Theme.text-dim;
             font-size: Theme.font-md; font-weight: 600;
             x: root.cell-x(0) + (root.cell-w - self.width) / 2; y: (root.height - self.height) / 2;
         }
         months-word := Text {
-            text: "Months";
+            text: @tr("falcon" => "Months");
             color: !root.can(1) ? Theme.text-dim.with-alpha(0.35) : root.sel == 1 ? Theme.text : Theme.text-dim;
             font-size: Theme.font-md; font-weight: 600;
             x: root.cell-x(1) + (root.cell-w - self.width) / 2; y: (root.height - self.height) / 2;
         }
         days-word := Text {
-            text: "Days";
+            text: @tr("falcon" => "Days");
             color: !root.can(2) ? Theme.text-dim.with-alpha(0.35) : root.sel == 2 ? Theme.text : Theme.text-dim;
             font-size: Theme.font-md; font-weight: 600;
             x: root.cell-x(2) + (root.cell-w - self.width) / 2; y: (root.height - self.height) / 2;
         }
         all-word := Text {
-            text: "All photos";
+            text: @tr("falcon" => "All photos");
             color: !root.can(3) ? Theme.text-dim.with-alpha(0.35) : root.sel == 3 ? Theme.text : Theme.text-dim;
             font-size: Theme.font-md; font-weight: 600;
             x: root.cell-x(3) + (root.cell-w - self.width) / 2; y: (root.height - self.height) / 2;
@@ -429,8 +429,8 @@ import { TbGlassPiece } from "structs.slint";
     //    the step under the finger (`Seg`'s gesture; the track's thirds).
     //  - Tooltips, through the app's shared tooltip (`Tip`): `Small`, `Medium`, `Large`, centred on the step under
     //    the pointer and standing ABOVE the bar (`Tip.above`: its lower edge on `tip-foot`, which the bar gives as
-    //    3 px above its own top edge, the mirror of the title bar's 3 px). Plain words until the Library's words are
-    //    translated. A positioned host: it resets `Tip.cy` and `Tip.above` when the pointer leaves, and the window
+    //    3 px above its own top edge, the mirror of the title bar's 3 px).
+    //    A positioned host: it resets `Tip.cy` and `Tip.above` when the pointer leaves, and the window
     //    clears its tip when the Library is left under the pointer (`changed library-mounted`, main_window.slint).
     export component SizeSwitch inherits Rectangle {
         in property <length> tile-w: 190px;
@@ -458,7 +458,7 @@ import { TbGlassPiece } from "structs.slint";
             return clamp(Math.floor(mx * 3 / root.width), 0, 2);
         }
         pure function word(i: int) -> string {
-            return i == 0 ? "Small" : i == 1 ? "Medium" : "Large";
+            return i == 0 ? @tr("falcon" => "Small") : i == 1 ? @tr("falcon" => "Medium") : @tr("falcon" => "Large");
         }
         function pick(i: int) {
             root.picked(i == 0 ? 94px : i == 1 ? 190px : 357px);
@@ -475,7 +475,7 @@ import { TbGlassPiece } from "structs.slint";
                 Tip.cy = root.tip-foot;
                 Tip.above = true;
             } else {
-                if (Tip.text == "Small" || Tip.text == "Medium" || Tip.text == "Large") { Tip.text = ""; }
+                if (Tip.text == root.word(0) || Tip.text == root.word(1) || Tip.text == root.word(2)) { Tip.text = ""; }
                 Tip.cy = 0px;
                 Tip.above = false;
             }
@@ -748,7 +748,7 @@ import { TbGlassPiece } from "structs.slint";
         height: notetext.preferred-height + 8px;
         background: root.glass ? transparent : Theme.badge-bg;
         border-radius: Theme.radius-sm;
-        notetext := Text { text: "Putting the dates in order…"; color: Theme.tip-ink; font-size: Theme.font-sm; x: 8px; y: 4px; }
+        notetext := Text { text: @tr("falcon" => "Putting the dates in order…"); color: Theme.tip-ink; font-size: Theme.font-sm; x: 8px; y: 4px; }
     }
 
     // THE QUIET READING LINE (19 November 2026; LB23 A and LB28 C, node `1076:4402`; SPEC-B4-step6-drawings section 3).

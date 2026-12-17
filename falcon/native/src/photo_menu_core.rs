@@ -748,7 +748,7 @@ pub(crate) fn view(row: Row, source: Source, facts: &MenuFacts, live: &ui::MenuL
         }
         Row::OpenInPhotoView => {
             v.icon = 24;
-            v.text = "Open in Photo View".into(); // not translated today (a plain literal, as the Library's words are until the language packs take them)
+            v.text = tr("Open in Photo View");
             v.enabled = !live.opening;
         }
     }

@@ -422,7 +422,7 @@ pub(crate) fn last_act_sentence(act: &Act, subject: &str, now: Review) -> String
     crate::support::last_act_sentence(&entry, subject, now.rating, now.mark)
 }
 
-// ── THE WORDS (P6, P11; the main session's candidates of 22 November 2026, plain text for now, not translated) ──
+// ── THE WORDS (P6, P11) ──
 
 fn folder_name(path: &std::path::Path) -> String {
     path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
@@ -431,21 +431,25 @@ fn folder_name(path: &std::path::Path) -> String {
 /// P6: a marking action that some folders refused (their review file cannot be read). The amber warning, once per
 /// action. `None`: none refused.
 pub(crate) fn refused_words(refused: &[Arc<PathBuf>]) -> Option<String> {
-    refused_sentence("marked", refused)
+    match refused {
+        [] => None,
+        [one] => Some(tr_format!("Not marked — {folder}'s review data couldn't be read", folder = folder_name(one))),
+        many => Some(tr_plural!(many.len(),
+            "Not marked in {n} folder — their review data couldn't be read",
+            "Not marked in {n} folders — their review data couldn't be read")),
+    }
 }
 
 /// P6's warning for a turn that some folders refused (a rare case with no words in the photo view, where one folder
 /// cannot refuse that way): the marks' sentence with the turn's verb, "Not rotated — NAME's review data couldn't be
 /// read", "Not rotated in N folders — …".
 pub(crate) fn refused_turn_words(refused: &[Arc<PathBuf>]) -> Option<String> {
-    refused_sentence("rotated", refused)
-}
-
-fn refused_sentence(done: &str, refused: &[Arc<PathBuf>]) -> Option<String> {
     match refused {
         [] => None,
-        [one] => Some(format!("Not {done} — {}'s review data couldn't be read", folder_name(one))),
-        many => Some(format!("Not {done} in {} folders — their review data couldn't be read", many.len())),
+        [one] => Some(tr_format!("Not rotated — {folder}'s review data couldn't be read", folder = folder_name(one))),
+        many => Some(tr_plural!(many.len(),
+            "Not rotated in {n} folder — their review data couldn't be read",
+            "Not rotated in {n} folders — their review data couldn't be read")),
     }
 }
 
@@ -453,7 +457,58 @@ fn refused_sentence(done: &str, refused: &[Arc<PathBuf>]) -> Option<String> {
 /// photos no longer in the Library counted.
 pub(crate) fn group_sentence(verb: &str, action: &str, applied: usize, total: usize) -> String {
     if applied == total {
-        crate::support::bulk_edit_sentence(verb, action, applied, total)
+        return crate::support::bulk_edit_sentence(verb, action, applied, total);
+    }
+    let missing = total - applied;
+    match (verb, action) {
+        ("Clear", "re-applied") => tr_plural!(total,
+            "Clear re-applied on {applied} of {n} photos ({missing} no longer in the Library)",
+            "Clear re-applied on {applied} of {n} photos ({missing} no longer in the Library)",
+            applied = applied, missing = missing),
+        ("Clear", "reverted") => tr_plural!(total,
+            "Clear reverted on {applied} of {n} photos ({missing} no longer in the Library)",
+            "Clear reverted on {applied} of {n} photos ({missing} no longer in the Library)",
+            applied = applied, missing = missing),
+        ("Flag", "re-applied") => tr_plural!(total,
+            "Flag re-applied on {applied} of {n} photos ({missing} no longer in the Library)",
+            "Flag re-applied on {applied} of {n} photos ({missing} no longer in the Library)",
+            applied = applied, missing = missing),
+        ("Flag", "reverted") => tr_plural!(total,
+            "Flag reverted on {applied} of {n} photos ({missing} no longer in the Library)",
+            "Flag reverted on {applied} of {n} photos ({missing} no longer in the Library)",
+            applied = applied, missing = missing),
+        ("Rating", "re-applied") => tr_plural!(total,
+            "Rating re-applied on {applied} of {n} photos ({missing} no longer in the Library)",
+            "Rating re-applied on {applied} of {n} photos ({missing} no longer in the Library)",
+            applied = applied, missing = missing),
+        ("Rating", "reverted") => tr_plural!(total,
+            "Rating reverted on {applied} of {n} photos ({missing} no longer in the Library)",
+            "Rating reverted on {applied} of {n} photos ({missing} no longer in the Library)",
+            applied = applied, missing = missing),
+        ("Reject", "re-applied") => tr_plural!(total,
+            "Reject re-applied on {applied} of {n} photos ({missing} no longer in the Library)",
+            "Reject re-applied on {applied} of {n} photos ({missing} no longer in the Library)",
+            applied = applied, missing = missing),
+        ("Reject", "reverted") => tr_plural!(total,
+            "Reject reverted on {applied} of {n} photos ({missing} no longer in the Library)",
+            "Reject reverted on {applied} of {n} photos ({missing} no longer in the Library)",
+            applied = applied, missing = missing),
+        ("Rotation", "re-applied") => tr_plural!(total,
+            "Rotation re-applied on {applied} of {n} photos ({missing} no longer in the Library)",
+            "Rotation re-applied on {applied} of {n} photos ({missing} no longer in the Library)",
+            applied = applied, missing = missing),
+        ("Rotation", "reverted") => tr_plural!(total,
+            "Rotation reverted on {applied} of {n} photos ({missing} no longer in the Library)",
+            "Rotation reverted on {applied} of {n} photos ({missing} no longer in the Library)",
+            applied = applied, missing = missing),
+        _ => group_sentence_english(verb, action, applied, total),
+    }
+}
+
+/// Technical logs use English even when the notice is translated.
+pub(crate) fn group_sentence_english(verb: &str, action: &str, applied: usize, total: usize) -> String {
+    if applied == total {
+        crate::support::bulk_edit_sentence_english(verb, action, applied, total)
     } else {
         format!("{verb} {action} on {applied} of {total} photos ({} no longer in the Library)", total - applied)
     }

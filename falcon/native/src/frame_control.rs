@@ -382,12 +382,8 @@ pub(crate) fn wire(
         // Moved before the very first Resized) falls back to `win.size()`, which is correct there
         // precisely because no resize is in flight.
         let last_phys_size = std::cell::Cell::new((0u32, 0u32));
-        #[cfg(windows)]
-        let aw_backstop = app.as_weak();
         app.window().on_winit_window_event(move |win, ev| {
             use i_slint_backend_winit::winit::event::WindowEvent;
-            #[cfg(windows)]
-            window_chrome::backstop_event(&aw_backstop, ev);
             #[cfg(target_os = "macos")]
             mac_experiment::record_main_input(ev);
             // v0.8.142 (POSTURE T1) — THE SNAP-BACK, and it runs FIRST for a reason. This filter is
@@ -1687,9 +1683,6 @@ pub(crate) fn start(
         window_chrome::settle_transition(&frame, now);
         mk!("chrome_settle");
 
-        #[cfg(windows)]
-        window_chrome::fullscreen_backstop(&frame, now);
-
         window_chrome::remax_watchdog(&frame, now);
         mk!("want_max");
 
@@ -2385,12 +2378,6 @@ pub(crate) fn start(
         // picked by hand follows it).
         window_glass::follow_mode(&frame, mode_eff.mode);
 
-        // Lane F: a fullscreen backstop waiting to show (bounded: it ends at the show, a failure, or
-        // when the decision fails) must not ride on the idle tick.
-        #[cfg(windows)]
-        let fs_backstop_pending = fs_backstop::pending();
-        #[cfg(not(windows))]
-        let fs_backstop_pending = false;
         tick_active.set(
             // (1) GESTURES IN PROGRESS — a held arrow, a wheel notch still banked (single view or
             //     compare), the filmstrip under the pointer. Each is paced by this tick's clock.
@@ -2482,7 +2469,6 @@ pub(crate) fn start(
             //     and the two bounded boot retries all have work still due.
             else if shared.render.open_priming() { "open-priming" }
             else if chrome_settle_t.active.get() { "chrome-settle" }
-            else if fs_backstop_pending { "fs-backstop" }
             else if dmove_t.get().is_some() { "display-move" }
             else if dtries_t.get() > 0 { "display-retry" }
             else if !dsub_t.get() && dsubtries_t.get() > 0 { "display-listener" }

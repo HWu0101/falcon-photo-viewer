@@ -19,10 +19,6 @@ pub(crate) enum NoticeRequest {
     VolumeDeparted(std::path::PathBuf),
 }
 
-/// What a drive's disconnection says; `{root}` is the drive as the title bar's folder row names it ([`drive_name`]).
-/// FIRST IDEA of the main session (30 November 2026), not the owner's words. Plain text, not translated.
-const DRIVE_GONE_WORDS: &str = "Drive disconnected: {root}";
-
 /// The drive at `root` as the title bar's folder row names it (`title_row::crumbs`: "E:" for `E:\`, the mount's own
 /// name for a card on the Mac, `/Volumes/CARD` → "CARD"); the path as written when it has no name (`/`). No volume
 /// label is read.
@@ -37,7 +33,7 @@ pub(crate) fn present(requests: Vec<NoticeRequest>, now: Instant) -> Vec<NotifEn
     requests
         .into_iter()
         .map(|request| match request {
-            NoticeRequest::VolumeDeparted(root) => NotifEntry::info(DRIVE_GONE_WORDS.replace("{root}", &drive_name(&root)), now),
+            NoticeRequest::VolumeDeparted(root) => NotifEntry::info(tr_format!("Drive disconnected: {root}", root = drive_name(&root)), now),
         })
         .collect()
 }

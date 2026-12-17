@@ -33,6 +33,31 @@ fn headings_the_span_has_four_forms() {
     assert_eq!(span_words(k("1969:12:31 23:00:00"), k("1969:12:31 23:30:00")), "31 December 1969");
 }
 
+/// Falsifiers: translate month names alone, leave the weekday first, repeat the year for
+/// a shared year, or translate a real folder called Picks as if it were a category.
+#[test]
+fn chinese_headings_use_calendar_order_and_keep_actual_folder_names() {
+    let k = |s| key(s).unwrap();
+    let first = k("2026:10:25 06:12:00");
+    let last = k("2026:10:25 18:40:00");
+    let (_model, snapshot) = timeline_headings(&[("Harbour", 1), ("Other", 1)], |folder, _| {
+        if folder == "Harbour" { first } else { last }
+    });
+    crate::i18n::use_test_pack("zh-CN", "none", include_str!("../translations/zh-CN.json"));
+    assert_eq!(day_words(&snapshot, 0, 2026).unwrap(),
+        ("10月25日 周日".into(), "2 个文件夹 · 2 张照片 · 06:12 – 18:40".into()));
+    assert_eq!(day_words(&snapshot, 0, 2027).unwrap().0, "2026年10月25日 周日");
+    assert_eq!(detail_words(1, Some((first, last)), true), "1 张照片 · 2026年10月25日");
+    assert_eq!(span_words(first, k("2026:10:26 00:00:00")), "2026年10月25日 – 26日");
+    assert_eq!(span_words(first, k("2026:11:02 00:00:00")), "2026年10月25日 – 11月2日");
+    assert_eq!(span_words(first, k("2027:01:02 00:00:00")), "2026年10月25日 – 2027年1月2日");
+    assert_eq!(category_words(Category::Picks), Some("已选"));
+    assert_eq!(category_words(Category::Exports), Some("已导出"));
+    assert_eq!(part_words("/ Picks / export"), "/ Picks / export");
+    crate::i18n::use_english();
+    assert_eq!(day_words(&snapshot, 0, 2026).unwrap().0, "Sunday 25 October");
+}
+
 /// A shoot's own group reads the shoot's name; its Picks and Exports read their category alone, with no slash and no
 /// shoot name (the owner, 27 November 2026: "just naming it's category would give enough information"). Checked in
 /// `name_words`, and in the headings the window is given (`place_in_year`, which `place` calls): on a made-up Folder
@@ -1585,6 +1610,18 @@ fn timeline_cards_labels_and_months_year_headings_have_the_approved_words() {
     place_in_year(&app, &photo, &view, 2026);
     assert_eq!(app.get_roll_cards().row_count(), 0);
     clear(&app);
+
+    // Falsifier: a card or year heading bypasses the pack, including its cloud-only detail.
+    crate::i18n::use_test_pack("zh-CN", "none", include_str!("../translations/zh-CN.json"));
+    place_in_year(&app, &cloud, &view, 2026);
+    assert_eq!(heads_of(&app)[0], ("2025年".into(), "3 张照片".into(), String::new()));
+    assert_eq!(cards_of(&app)[0].name, "9月");
+    assert_eq!(cards_of(&app)[0].detail, "2 张照片（仅存于云端）");
+    place_in_year(&app, &cloud_year, &view, 2026);
+    assert_eq!(cards_of(&app)[1].name, "2026年");
+    assert_eq!(cards_of(&app)[1].detail, "1 张照片（仅存于云端）");
+    clear(&app);
+    crate::i18n::use_english();
 }
 
 /// Falsifiers: hand absolute roll coordinates to Slint, round logical lengths before scale,

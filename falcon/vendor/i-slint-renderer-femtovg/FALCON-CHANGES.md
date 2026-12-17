@@ -589,3 +589,13 @@ On a newer renderer: put back the module and its one call.
 format and copy capability before BeforeRendering, as the native renderer does for its swapchain.
 The renderer can record submissions while a frame is sampled. Falcon removed the old glass quality
 transition capture and overlay when it removed the automatic level selection.
+
+2026-12-18 (opaque Windows fullscreen). `wgpu.rs` and `wgpu/fullscreen.rs` (new). A Windows
+Vulkan window using per-pixel transparency can present the same scene on an opaque child.
+On the tested driver, configuring the original window as opaque permanently removed its
+premultiplied alpha mode. The renderer keeps the adapter to check the new target against
+the original format, usage and present mode. It drops any held retry frame before switching
+surfaces, keeps the displayed surface until a real present and recreates the original window's
+surface on exit. The device, queue, canvas and caches stay in place. Reapply the module and
+the Windows hooks in the backend, surface setup, resize, present and teardown together with
+the winit backend's `falcon_fullscreen.rs`.

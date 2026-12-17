@@ -87,6 +87,16 @@ class Checker(unittest.TestCase):
     def test_a_complete_pack_passes(self):
         self.assertEqual(self.problems(languages=[ZH], packs={'zh-CN': good_pack()}), [])
 
+    def test_chinese_pack_rejects_copied_english_but_keeps_keys_units_and_templates(self):
+        # A complete pack used to pass with "Merged": "Merged" in both the switch and menu.
+        rust = 'tr("Merged"); tr("Home"); tr("GPS"); tr_format!("{size} px", size = s); tr_format!("{a} — {b}", a = a, b = b);'
+        slint = 'Text { text: @tr("falcon" => "Folders by name"); }'
+        pack = {k: k for k in ['Merged', 'Home', 'GPS', '{size} px', '{a} — {b}', 'Folders by name']}
+        errors = self.problems(rust=rust, slint=slint, languages=[ZH], packs={'zh-CN': pack})
+        self.assertEqual(len(errors), 2)
+        for key in ['Merged', 'Folders by name']:
+            self.assertTrue(any(repr(key) in e and 'English' in e for e in errors))
+
     def test_each_pack_problem_is_reported(self):
         # Falsifier: disable any one check in `check_pack` and its line below goes missing.
         pack = good_pack()

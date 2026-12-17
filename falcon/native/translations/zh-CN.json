@@ -231,16 +231,16 @@
     "other": "清除 {n} 张照片的评分？"
   },
   "Clear re-applied on {applied} of {n} photos ({missing} no longer in this folder)": {
-    "other": "已重新清除 {n} 张照片中 {applied} 张的评分（{missing} 张已不在此文件夹）"
+    "other": "已重新清除 {n} 张照片中 {applied} 张的标记（{missing} 张已不在此文件夹）"
   },
   "Clear re-applied on {n} photo": {
-    "other": "已重新清除 {n} 张照片的评分"
+    "other": "已重新清除 {n} 张照片的标记"
   },
   "Clear reverted on {applied} of {n} photos ({missing} no longer in this folder)": {
-    "other": "已恢复 {n} 张照片中 {applied} 张的评分（{missing} 张已不在此文件夹）"
+    "other": "已恢复 {n} 张照片中 {applied} 张的标记（{missing} 张已不在此文件夹）"
   },
   "Clear reverted on {n} photo": {
-    "other": "已恢复 {n} 张照片的评分"
+    "other": "已恢复 {n} 张照片的标记"
   },
   "Clear selection": "清除选择",
   "Clear selection ({n})": "清除选择（{n}）",
@@ -1021,12 +1021,12 @@
   "Scanning {folder}…": "正在扫描 {folder}…",
   "Scroll to current": "滚动至当前照片",
   "Folder by folder": "逐个文件夹",
-  "Merged": "Merged",
-  "Folders by name": "Folders by name",
-  "Folders by earliest photo": "Folders by earliest photo",
-  "Folders by latest photo": "Folders by latest photo",
-  "Folders ascending": "Folders ascending",
-  "Folders descending": "Folders descending",
+  "Merged": "合并显示",
+  "Folders by name": "文件夹按名称排序",
+  "Folders by earliest photo": "文件夹按最早照片日期排序",
+  "Folders by latest photo": "文件夹按最新照片日期排序",
+  "Folders ascending": "文件夹升序",
+  "Folders descending": "文件夹降序",
   "Select": "选择",
   "Select all": "全选",
   "Select new / edited": "选择新增 / 已编辑照片",
@@ -1906,5 +1906,208 @@
   "1 photo · {m} folders": {
     "other": "{n} 张照片 · {m} 个文件夹"
   },
-  "Pin a folder": "固定文件夹"
+  "Pin a folder": "固定文件夹",
+  "LIBRARY": "图库",
+  "Look": "界面风格",
+  "New glass": "新版玻璃",
+  "Legacy blur": "旧版模糊",
+  "Glass quality": "玻璃效果质量",
+  "Efficient": "高效",
+  "Leave out helper folders and system files": "排除辅助文件夹和系统文件",
+  "The Library skips the small copies a camera or a NAS keeps beside your photos, and hidden or system files.": "图库将跳过相机或 NAS 保存在照片旁的缩略图，以及隐藏文件和系统文件。",
+  "Remember dates for folders over": "照片数超过以下值时，记住文件夹中的照片日期",
+  "Falcon keeps the dates it has read in one small file at the top of the folder, so the Timeline opens at once next time.": "Falcon 将读到的日期保存在根文件夹的一个小文件中，下次即可快速打开时间线。",
+  "A folder keeps its own durable cache over": "子文件夹照片数超过以下值时，单独保存日期缓存",
+  "A very large folder inside also gets its own durable cache, so it opens faster on its own.": "大型子文件夹也会保留自己的日期缓存，单独打开时更快。",
+  "Customize new glass UI": "自定义新版玻璃界面",
+  "Customize new glass UI ({0} changed)": "自定义新版玻璃界面（已更改 {0} 项）",
+  "Title bar": "标题栏",
+  "Today": "现有样式",
+  "Glass pills": "玻璃胶囊",
+  "Dark pills": "深色胶囊",
+  "Menus' glass": "菜单玻璃效果",
+  "Big panels' glass": "与大面板相同",
+  "Filmstrip: blue frame on a step": "切换照片时的蓝框效果（缩略图条）",
+  "Grid: blue frame on a step": "切换照片时的蓝框效果（照片网格）",
+  "Fade": "淡入淡出",
+  "Faster RAW preview": "加速 RAW 预览",
+  "Faster thumbnails for progressive JPEGs": "加快渐进式 JPEG 缩略图加载",
+  "Folder": "文件夹",
+  "Timeline": "时间线",
+  "Years": "年",
+  "Months": "月",
+  "Days": "日",
+  "Putting the dates in order…": "正在按日期排序…",
+  "Up to this folder's first photo": "回到此文件夹的第一张照片",
+  "Up to this day's first photo": "回到当天的第一张照片",
+  "Up to this year's first photo": "回到当年的第一张照片",
+  "Show library view": "显示图库视图",
+  "Back to photo view": "返回照片视图",
+  "Library view": "图库视图",
+  "Open folder": "打开文件夹",
+  "January": "1月",
+  "February": "2月",
+  "March": "3月",
+  "April": "4月",
+  "May": "5月",
+  "June": "6月",
+  "July": "7月",
+  "August": "8月",
+  "September": "9月",
+  "October": "10月",
+  "November": "11月",
+  "December": "12月",
+  "Monday": "周一",
+  "Tuesday": "周二",
+  "Wednesday": "周三",
+  "Thursday": "周四",
+  "Friday": "周五",
+  "Saturday": "周六",
+  "Sunday": "周日",
+  "{year}": "{year}年",
+  "{weekday} {day} {month}": "{month}{day}日 {weekday}",
+  "{weekday} {day} {month} {year}": "{year}年{month}{day}日 {weekday}",
+  "1 photo (only in the cloud)": {
+    "other": "{n} 张照片（仅存于云端）"
+  },
+  "{day0} {month0} {year0} – {day1} {month1} {year1}": "{year0}年{month0}{day0}日 – {year1}年{month1}{day1}日",
+  "{day0} {month0} – {day1} {month1} {year}": "{year}年{month0}{day0}日 – {month1}{day1}日",
+  "{day0} – {day1} {month} {year}": "{year}年{month}{day0}日 – {day1}日",
+  "{day} {month} {year}": "{year}年{month}{day}日",
+  "Exports": "已导出",
+  "{label}, {count}": "{label}，{count}",
+  "Reading dates: {read} of about {total}": "正在读取日期：{read} / 约 {total}",
+  "Reading dates: {read} of {total}": "正在读取日期：{read} / {total}",
+  "1 only in the cloud stays on its file date": {
+    "other": "仅存于云端的 {n} 张照片沿用文件日期"
+  },
+  "less than a minute": "不到 1 分钟",
+  "about a minute": "约 1 分钟",
+  "a few minutes": "几分钟",
+  "about {minutes} minutes": "约 {minutes} 分钟",
+  "about {hours} hours": "约 {hours} 小时",
+  " Stopped for this session after an error.": "玻璃效果因错误已在本次运行中停用。",
+  " Stopped for this session after an error: see the log.": "玻璃效果因错误已在本次运行中停用。请查看日志。",
+  "Adaptive": "自适应",
+  "As the panels": "与面板相同",
+  "Band, late": "窄带，延后",
+  "Band, smooth": "窄带，平滑",
+  "Bend": "折射强度",
+  "Big panels": "大面板",
+  "Colour fringe": "色边",
+  "Dim first": "先压暗",
+  "Dim first, thin tint": "先压暗，\n淡着色",
+  "Dimming": "压暗",
+  "Five": "五点采样",
+  "Fixed": "固定",
+  "Follows brightness": "随亮度变化",
+  "Frost": "磨砂",
+  "Frost at the edge": "边缘磨砂",
+  "Frost curve": "磨砂曲线",
+  "Fullscreen line lingers": "全屏控制条停留时间",
+  "Gentle": "轻微",
+  "Glass": "玻璃",
+  "Half": "一半",
+  "Larger": "较大",
+  "Largest": "最大",
+  "Lit edge": "亮边",
+  "Load (stand-in for a weaker card)": "负载（模拟较慢的显卡）",
+  "Logs its cost to {log} in Falcon's log folder while Diagnostic logging is on.": "开启诊断日志时，玻璃效果的性能开销会记录到 Falcon 日志文件夹中的 {log}。",
+  "Normal": "常规",
+  "Off": "关闭",
+  "Panels": "面板",
+  "Pill glass": "胶囊玻璃",
+  "Pill values": "胶囊参数间距",
+  "Pills": "胶囊",
+  "Rim width": "边缘宽度",
+  "Same": "相同",
+  "Selection glow": "选中高光",
+  "Shadow": "阴影",
+  "Sheen": "光泽",
+  "Sketch": "草图样式",
+  "Soft": "柔和",
+  "Softness": "柔和度",
+  "Strong": "强烈",
+  "Thin 4": "薄 4",
+  "Thin 6": "薄 6",
+  "Thin 8": "薄 8",
+  "Tighter": "较紧",
+  "Tightest": "最紧",
+  "Tint": "着色",
+  "Tint at the edge": "边缘着色",
+  "Tint row": "按着色设置",
+  "Today's": "现有样式",
+  "Two-way": "双向",
+  "Under the pointer": "指针悬停效果",
+  "Wide, early": "宽带，提前",
+  "Wide, smooth": "宽带，平滑",
+  "Open in Photo View": "在照片视图中打开",
+  "Drive disconnected: {root}": "驱动器已断开连接：{root}",
+  "Photos opened from the Library cannot be moved yet": "暂时无法移动从图库打开的照片",
+  "End of this folder. Show the folders next to it in the Folders panel to keep going.": "已到此文件夹末尾。在文件夹面板中显示同级文件夹即可继续浏览。",
+  "Now in {name}": "已进入 {name}",
+  "Showing {n} system or hidden photo. To leave them out: Settings › Library": {
+    "other": "正在显示 {n} 张系统照片或隐藏照片。如需排除，请前往设置 › 图库。"
+  },
+  "Showing {n} helper or system folder. To leave them out: Settings › Library": {
+    "other": "正在显示 {n} 个辅助文件夹或系统文件夹。如需排除，请前往设置 › 图库。"
+  },
+  "Showing {n} helper or system folder ({photos} photo). To leave them out: Settings › Library": {
+    "other": "正在显示 {n} 个辅助文件夹或系统文件夹（{photos} 张照片）。如需排除，请前往设置 › 图库。"
+  },
+  "Showing {n} helper or system folder ({photos} photos). To leave them out: Settings › Library": {
+    "other": "正在显示 {n} 个辅助文件夹或系统文件夹（{photos} 张照片）。如需排除，请前往设置 › 图库。"
+  },
+  "⚠ Ratings not saved in {n} folder": {
+    "other": "⚠ 有 {n} 个文件夹中的评分未保存"
+  },
+  "Marks in {folder} could not be saved. Close again to close anyway": "无法保存“{folder}”中的标记。再次关闭即可直接退出",
+  "Marks in {n} folder could not be saved. Close again to close anyway": {
+    "other": "无法保存 {n} 个文件夹中的标记。再次关闭即可直接退出"
+  },
+  "Saving marks… Close again to close now": "正在保存标记… 再次关闭可立即退出",
+  "Saving marks in {n} folder… Close again to close now": {
+    "other": "正在保存 {n} 个文件夹中的标记… 再次关闭可立即退出"
+  },
+  "Not marked — {folder}'s review data couldn't be read": "未标记 — 无法读取“{folder}”中的筛选数据",
+  "Not marked in {n} folder — their review data couldn't be read": {
+    "other": "无法读取 {n} 个文件夹中的筛选数据 — 未标记其中的照片"
+  },
+  "Not rotated — {folder}'s review data couldn't be read": "未旋转 — 无法读取“{folder}”中的筛选数据",
+  "Not rotated in {n} folder — their review data couldn't be read": {
+    "other": "无法读取 {n} 个文件夹中的筛选数据 — 未旋转其中的照片"
+  },
+  "Clear re-applied on {applied} of {n} photos ({missing} no longer in the Library)": {
+    "other": "已重新清除 {n} 张照片中 {applied} 张的标记（{missing} 张已不在图库）"
+  },
+  "Clear reverted on {applied} of {n} photos ({missing} no longer in the Library)": {
+    "other": "已恢复 {n} 张照片中 {applied} 张的标记（{missing} 张已不在图库）"
+  },
+  "Flag re-applied on {applied} of {n} photos ({missing} no longer in the Library)": {
+    "other": "已重新标记 {n} 张照片中的 {applied} 张（{missing} 张已不在图库）"
+  },
+  "Flag reverted on {applied} of {n} photos ({missing} no longer in the Library)": {
+    "other": "已撤销 {n} 张照片中 {applied} 张的标记（{missing} 张已不在图库）"
+  },
+  "Rating re-applied on {applied} of {n} photos ({missing} no longer in the Library)": {
+    "other": "已重新应用 {n} 张照片中 {applied} 张的评分（{missing} 张已不在图库）"
+  },
+  "Rating reverted on {applied} of {n} photos ({missing} no longer in the Library)": {
+    "other": "已撤销 {n} 张照片中 {applied} 张的评分更改（{missing} 张已不在图库）"
+  },
+  "Reject re-applied on {applied} of {n} photos ({missing} no longer in the Library)": {
+    "other": "已重新弃选 {n} 张照片中的 {applied} 张（{missing} 张已不在图库）"
+  },
+  "Reject reverted on {applied} of {n} photos ({missing} no longer in the Library)": {
+    "other": "已撤销 {n} 张照片中 {applied} 张的弃选（{missing} 张已不在图库）"
+  },
+  "Rotation re-applied on {applied} of {n} photos ({missing} no longer in the Library)": {
+    "other": "已重新应用 {n} 张照片中 {applied} 张的旋转（{missing} 张已不在图库）"
+  },
+  "Rotation reverted on {applied} of {n} photos ({missing} no longer in the Library)": {
+    "other": "已撤销 {n} 张照片中 {applied} 张的旋转（{missing} 张已不在图库）"
+  },
+  "Calm": "保持原样",
+  "Snap": "立即压暗",
+  "Lift": "浮起"
 }

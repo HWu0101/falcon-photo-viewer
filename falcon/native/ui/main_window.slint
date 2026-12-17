@@ -2988,8 +2988,7 @@ import { CornerStub } from "panels.slint";
         property <bool> screen-filling: root.screen-w > 100.0
             && (root.width / 1px) >= root.screen-w * 0.90
             && (root.height / 1px) >= root.screen-h * 0.80;
-        // Lane F (13 November 2026): `out` so Rust reads it for the fullscreen backstop (fs_backstop.rs).
-        out property <bool> chrome-square: root.maximized || root.immersive || root.sticky-square;
+        property <bool> chrome-square: root.maximized || root.immersive || root.sticky-square;
         // ── v0.8.21 debug instrumentation (env-gated; SHIPS) ── Rust sets dbg-chrome from
         // FALCON_DEBUG_CHROME=1; every tap below guards on it, so unset = one false bool and the
         // callbacks never fire (zero steady-state cost). Rust timestamps the lines into falcon.log —
@@ -8808,14 +8807,14 @@ import { CornerStub } from "panels.slint";
                 property <int> jl-jumped: -1;   // the section a jump went to, until the user scrolls
                 // The captions by a fixed key k (0 LANGUAGE … 10 BASIC SHORTCUTS, and 11 LIBRARY, which stands
                 // after REVIEW, k = 5); the list leaves FILE ASSOCIATIONS (k = 7) out where the platform hides
-                // that section. LIBRARY is plain English, as its section.
+                // that section. The jump list and headings share their translated captions.
                 property <bool> jl-fav: root.file-assoc-visible;
                 property <[string]> jl-rows: self.jl-fav
                     ? [@tr("falcon" => "LANGUAGE"), @tr("falcon" => "INPUT"), @tr("falcon" => "COPY SHORTCUT"), @tr("falcon" => "PERFORMANCE"),
-                       @tr("falcon" => "DISPLAY"), @tr("falcon" => "REVIEW"), "LIBRARY", @tr("falcon" => "COLOUR"), @tr("falcon" => "FILE ASSOCIATIONS"),
+                       @tr("falcon" => "DISPLAY"), @tr("falcon" => "REVIEW"), @tr("falcon" => "LIBRARY"), @tr("falcon" => "COLOUR"), @tr("falcon" => "FILE ASSOCIATIONS"),
                        @tr("falcon" => "DEVELOPER"), @tr("falcon" => "CONTROLS"), @tr("falcon" => "BASIC SHORTCUTS")]
                     : [@tr("falcon" => "LANGUAGE"), @tr("falcon" => "INPUT"), @tr("falcon" => "COPY SHORTCUT"), @tr("falcon" => "PERFORMANCE"),
-                       @tr("falcon" => "DISPLAY"), @tr("falcon" => "REVIEW"), "LIBRARY", @tr("falcon" => "COLOUR"),
+                       @tr("falcon" => "DISPLAY"), @tr("falcon" => "REVIEW"), @tr("falcon" => "LIBRARY"), @tr("falcon" => "COLOUR"),
                        @tr("falcon" => "DEVELOPER"), @tr("falcon" => "CONTROLS"), @tr("falcon" => "BASIC SHORTCUTS")];
                 // A key's row in the list and a row's key: LIBRARY is row 6 and the rows after it are one lower.
                 pure function jl-row-of(k: int) -> int {
@@ -9869,8 +9868,7 @@ import { CornerStub } from "panels.slint";
                                 // user facing (and for the user facing one make it a simple 2-element seg
                                 // slider, and the detailed glass tweaks stay in dev)", then "It was display not
                                 // appearance". The words "Look", "New glass" and "Legacy blur" are the owner's,
-                                // picked on 17 November 2026; English only, as the new look's other words are until
-                                // they are translated together. The titled-card grammar of "Floating panels" below
+                                // picked on 17 November 2026. The titled-card grammar of "Floating panels" below
                                 // (title + stock full-width `Seg`), placed right above it because both are about the
                                 // floating panels. "New glass" = the glass on (cell 0), "Legacy blur" = off (cell 1):
                                 // one property and one callback (`glass-on`, `glass-toggled`), which the saved file follows.
@@ -9880,14 +9878,14 @@ import { CornerStub } from "panels.slint";
                                 // the 11 px group rhythm, a heading in `text-dim` over a stock full-width `Seg`). With
                                 // Legacy blur chosen the heading and the switch are not there at all (message 810: "glass
                                 // quality should be hidden in legacy looks"), so the cards under it move up; the level
-                                // stays. English only, as the card's other words.
+                                // stays.
                                 glassmatcard := SettingsGroup {
                                     blk: 25; // A7 batch 2
-                                    title: "Look";
+                                    title: @tr("falcon" => "Look");
                                     VerticalLayout {
                                         padding-left: 12px; padding-right: 12px; spacing: 11px;
                                         glassmatseg := Seg {
-                                            opts: ["New glass", "Legacy blur"];
+                                            opts: [@tr("falcon" => "New glass"), @tr("falcon" => "Legacy blur")];
                                             sel: root.glass-on ? 0 : 1;
                                             bg: Theme.well-on(BigGlass.set);
                                             changed(i) => {
@@ -9900,9 +9898,9 @@ import { CornerStub } from "panels.slint";
                                         }
                                         if root.glass-on : VerticalLayout {
                                             spacing: 11px;
-                                            Text { text: "Glass quality"; color: Theme.text-dim; font-size: Theme.font-md; }
+                                            Text { text: @tr("falcon" => "Glass quality"); color: Theme.text-dim; font-size: Theme.font-md; }
                                             glassqualityseg := Seg {
-                                                opts: ["Full", "Efficient"];
+                                                opts: [@tr("falcon" => "Full"), @tr("falcon" => "Efficient")];
                                                 sel: root.glass-quality;
                                                 bg: Theme.well-on(BigGlass.set);
                                                 // Every click on a cell is a pick by hand, the lit cell's too (Codex review
@@ -10287,15 +10285,14 @@ import { CornerStub } from "panels.slint";
                                 // it in the "In the background" card's GPU-limit row form (caption, 11px, the
                                 // control, 7px, the help; 11px between rows; 12px sides). Each count shows and
                                 // sends decimal text (`library-cache-make`, `library-cache-keep`; Rust's
-                                // `wire_limits` checks it and publishes both again). English only: the
-                                // Library's words are translated when it is released.
+                                // `wire_limits` checks it and publishes both again).
                                 lib-gap := Rectangle {
                                     height: 4px + body.spacing + libsec.height + body.spacing + 4px;
                                     libsec := Rectangle {
                                         y: 4px + body.spacing; width: parent.width; height: libcol.preferred-height;
                                         libcol := VerticalLayout {
                                             spacing: body.spacing;
-                                            SectionLabel { color: Theme.on-mute(BigGlass.set); text: "LIBRARY"; }
+                                            SectionLabel { color: Theme.on-mute(BigGlass.set); text: @tr("falcon" => "LIBRARY"); }
                                             libsetcard := SettingsGroup {
                                                 blk: 47;
                                                 VerticalLayout {
@@ -10303,14 +10300,14 @@ import { CornerStub } from "panels.slint";
                                                     libhelpersrow := ToggleRow {
                                                         opacity: self.row-opacity; // the dim of a switched-off row, set at the use (`ToggleRow`'s note)
                                                         glass: BigGlass.set;
-                                                        label: "Leave out helper folders and system files"; on: root.roll-hide-helpers;
+                                                        label: @tr("falcon" => "Leave out helper folders and system files"); on: root.roll-hide-helpers;
                                                         bg: transparent; bw: 0px;
                                                         toggled => { root.roll-hide-helpers = !root.roll-hide-helpers; }
                                                     }
                                                     VerticalLayout {
                                                         padding-left: 12px; padding-right: 12px; spacing: Theme.space-1h;
                                                         Text {
-                                                            text: "The Library skips the small copies a camera or a NAS keeps beside your photos, and hidden or system files.";
+                                                            text: @tr("falcon" => "The Library skips the small copies a camera or a NAS keeps beside your photos, and hidden or system files.");
                                                             color: Theme.in-mute(BigGlass.set); font-size: Theme.font-sm; wrap: word-wrap;
                                                         }
                                                     }
@@ -10318,7 +10315,7 @@ import { CornerStub } from "panels.slint";
                                                         padding-left: 12px; padding-right: 12px; padding-top: 11px; spacing: 11px;
                                                         VerticalLayout {
                                                             spacing: 11px;
-                                                            Text { text: "Remember dates for folders over"; color: Theme.text-dim; font-size: Theme.font-md; wrap: word-wrap; }
+                                                            Text { text: @tr("falcon" => "Remember dates for folders over"); color: Theme.text-dim; font-size: Theme.font-md; wrap: word-wrap; }
                                                             VerticalLayout {
                                                                 spacing: 7px;
                                                                 libmakeseg := CustomSeg {
@@ -10332,14 +10329,14 @@ import { CornerStub } from "panels.slint";
                                                                     custom-committed(t) => { if (t != "") { root.set-library-cache-make(t); } keys.focus(); }
                                                                 }
                                                                 Text {
-                                                                    text: "Falcon keeps the dates it has read in one small file at the top of the folder, so the Timeline opens at once next time.";
+                                                                    text: @tr("falcon" => "Falcon keeps the dates it has read in one small file at the top of the folder, so the Timeline opens at once next time.");
                                                                     color: Theme.in-mute(BigGlass.set); font-size: Theme.font-sm; wrap: word-wrap;
                                                                 }
                                                             }
                                                         }
                                                         VerticalLayout {
                                                             spacing: 11px;
-                                                            Text { text: "A folder keeps its own durable cache over"; color: Theme.text-dim; font-size: Theme.font-md; wrap: word-wrap; }
+                                                            Text { text: @tr("falcon" => "A folder keeps its own durable cache over"); color: Theme.text-dim; font-size: Theme.font-md; wrap: word-wrap; }
                                                             VerticalLayout {
                                                                 spacing: 7px;
                                                                 libkeepseg := CustomSeg {
@@ -10353,7 +10350,7 @@ import { CornerStub } from "panels.slint";
                                                                     custom-committed(t) => { if (t != "") { root.set-library-cache-keep(t); } keys.focus(); }
                                                                 }
                                                                 Text {
-                                                                    text: "A very large folder inside also gets its own durable cache, so it opens faster on its own.";
+                                                                    text: @tr("falcon" => "A very large folder inside also gets its own durable cache, so it opens faster on its own.");
                                                                     color: Theme.in-mute(BigGlass.set); font-size: Theme.font-sm; wrap: word-wrap;
                                                                 }
                                                             }
@@ -11081,9 +11078,8 @@ import { CornerStub } from "panels.slint";
                                 // theirs do (`dev-glass-open`). With legacy blur (`glass-on` false) nothing of it
                                 // is laid out: no header, no card, no entry, no gap in the column. The label and
                                 // its "(N changed)" (`dev-glass-changed`: the card's rows off their starting step
-                                // and the five entries off their default) are plain English strings, composed
-                                // here, as the card's other words are (those come from Rust, `glass_trial`): none
-                                // is in the language packs.
+                                // and the five entries off their default) are translated together. Rust supplies
+                                // the translated glass controls from `glass_trial`.
                                 if root.glass-on : devglasshead := Rectangle {
                                     height: 30px;
                                     border-radius: Theme.radius-ctrl;
@@ -11093,7 +11089,7 @@ import { CornerStub } from "panels.slint";
                                         padding-left: Theme.space-1; padding-right: 2px;
                                         spacing: Theme.space-1h;
                                         Text {
-                                            text: root.dev-glass-changed > 0 ? "Customize new glass UI (" + root.dev-glass-changed + " changed)" : "Customize new glass UI";
+                                            text: root.dev-glass-changed > 0 ? @tr("falcon" => "Customize new glass UI ({0} changed)", root.dev-glass-changed) : @tr("falcon" => "Customize new glass UI");
                                             color: Theme.on-dim(BigGlass.set); font-size: Theme.font-body;
                                             vertical-alignment: center;
                                             horizontal-stretch: 1; overflow: elide;
@@ -11174,16 +11170,16 @@ import { CornerStub } from "panels.slint";
                                 }
                                 // Settings, DEVELOPER, "Title bar" (22 November 2026; the owner compares the title bar's right part in the new
                                 // glass three ways, then two go: report "what to delete"). The grammar of "GPU backend": a card with its
-                                // title over a stock `Seg`. English only, as the section's other developer rows; saved with the settings
+                                // title over a stock `Seg`, saved with the settings
                                 // (`Settings::title_bar_way`). Under the Library's scroll bar row, in the fold.
                                 SettingsGroup {
                                     blk: 63; // A7 batch 2 (the last of Settings' block slots)
-                                    title: "Title bar";
+                                    title: @tr("falcon" => "Title bar");
                                     VerticalLayout {
                                         padding-left: 12px; padding-right: 12px; spacing: 7px;
                                         titlebarwayseg := Seg {
                                             bg: Theme.well-on(BigGlass.set);
-                                            opts: ["Today", "Glass pills", "Dark pills"];
+                                            opts: [@tr("falcon" => "Today"), @tr("falcon" => "Glass pills"), @tr("falcon" => "Dark pills")];
                                             sel: root.title-bar-way;
                                             changed(i) => { root.title-bar-way = i; }
                                         }
@@ -11192,17 +11188,17 @@ import { CornerStub } from "panels.slint";
                                 // Settings, DEVELOPER, "Menus' glass" (26 November 2026; the owner: "I want to try the big panel's glass
                                 // for the menus for better readability (it is not just contrast, also the complexity of content behind
                                 // the text)"; then, of the options shown, "frost 5 px at 5 : 1", the third step, its label the main
-                                // session's): the title bar's card's grammar, under it in the fold; English only, as the section's other
-                                // developer rows; saved with the settings (`Settings::menu_glass_way`). On every platform
+                                // session's): the title bar's card's grammar, under it in the fold, saved with the
+                                // settings (`Settings::menu_glass_way`). On every platform
                                 // (7 December 2026: the Mac draws the menus' glass as Windows does).
                                 SettingsGroup {
                                     blk: 62; // A7 batch 2 (a free slot of Settings', beside the title bar's 63)
-                                    title: "Menus' glass";
+                                    title: @tr("falcon" => "Menus' glass");
                                     VerticalLayout {
                                         padding-left: 12px; padding-right: 12px; spacing: 7px;
                                         menuglassseg := Seg {
                                             bg: Theme.well-on(BigGlass.set);
-                                            opts: ["Today", "Big panels' glass", "5 px, 5 : 1"];
+                                            opts: [@tr("falcon" => "Today"), @tr("falcon" => "Big panels' glass"), "5 px, 5 : 1"];
                                             sel: root.menu-glass-way;
                                             changed(i) => { root.menu-glass-way = i; }
                                         }
@@ -11210,16 +11206,16 @@ import { CornerStub } from "panels.slint";
                                 }
                                 // Settings, DEVELOPER, "Filmstrip: blue frame on a step" and "Grid: blue frame on a step" (1 December
                                 // 2026; the owner compares the current photo's blue frame two ways in a test build, then one goes): the
-                                // title bar's card's grammar, the fold's last two entries; English only, as the section's other developer
-                                // rows; saved with the settings (`Settings::strip_frame_way`, `Settings::grid_frame_way`).
+                                // title bar's card's grammar, the fold's last two entries, saved with the
+                                // settings (`Settings::strip_frame_way`, `Settings::grid_frame_way`).
                                 SettingsGroup {
                                     blk: 58; // a free slot of Settings' (0 to 63)
-                                    title: "Filmstrip: blue frame on a step";
+                                    title: @tr("falcon" => "Filmstrip: blue frame on a step");
                                     VerticalLayout {
                                         padding-left: 12px; padding-right: 12px; spacing: 7px;
                                         stripframeseg := Seg {
                                             bg: Theme.well-on(BigGlass.set);
-                                            opts: ["Fade", "At once"];
+                                            opts: [@tr("falcon" => "Fade"), @tr("falcon" => "At once")];
                                             sel: root.strip-frame-way;
                                             changed(i) => { root.strip-frame-way = i; }
                                         }
@@ -11227,12 +11223,12 @@ import { CornerStub } from "panels.slint";
                                 }
                                 SettingsGroup {
                                     blk: 59; // a free slot of Settings' (0 to 63)
-                                    title: "Grid: blue frame on a step";
+                                    title: @tr("falcon" => "Grid: blue frame on a step");
                                     VerticalLayout {
                                         padding-left: 12px; padding-right: 12px; spacing: 7px;
                                         gridframeseg := Seg {
                                             bg: Theme.well-on(BigGlass.set);
-                                            opts: ["Fade", "At once"];
+                                            opts: [@tr("falcon" => "Fade"), @tr("falcon" => "At once")];
                                             sel: root.grid-frame-way;
                                             changed(i) => { root.grid-frame-way = i; }
                                         }
@@ -11563,14 +11559,14 @@ import { CornerStub } from "panels.slint";
                                     opacity: self.row-opacity; // the dim of a switched-off row, set at the use (`ToggleRow`'s note)
                                     blk: 60; glass: BigGlass.set;
                                     bg: Theme.block;
-                                    label: "Faster RAW preview"; on: root.faster-raw-preview;
+                                    label: @tr("falcon" => "Faster RAW preview"); on: root.faster-raw-preview;
                                     toggled => { root.faster-raw-preview = !root.faster-raw-preview; root.set-faster-raw-preview(root.faster-raw-preview); }
                                 }
                                 fasterjpegrow := ToggleRow {
                                     opacity: self.row-opacity; // the dim of a switched-off row, set at the use (`ToggleRow`'s note)
                                     blk: 61; glass: BigGlass.set;
                                     bg: Theme.block;
-                                    label: "Faster thumbnails for progressive JPEGs"; on: root.faster-progressive-thumbnails;
+                                    label: @tr("falcon" => "Faster thumbnails for progressive JPEGs"); on: root.faster-progressive-thumbnails;
                                     toggled => { root.faster-progressive-thumbnails = !root.faster-progressive-thumbnails; root.set-faster-progressive-thumbnails(root.faster-progressive-thumbnails); }
                                 }
                                 Rectangle { height: 4px; }

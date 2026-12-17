@@ -173,14 +173,20 @@ fn helper_notice(progress: Progress, counts: HelperExclusions, hide: bool, shown
     if progress != Progress::Finished || hide || shown || (folders == 0 && photos == 0) {
         return None;
     }
-    let folder = if folders == 1 { "folder" } else { "folders" };
-    let photo = if photos == 1 { "photo" } else { "photos" };
-    let subject = match (folders, photos) {
-        (0, _) => format!("{photos} system or hidden {photo}"),
-        (_, 0) => format!("{folders} helper or system {folder}"),
-        _ => format!("{folders} helper or system {folder} ({photos} {photo})"),
-    };
-    Some(format!("Showing {subject}. To leave them out: Settings › Library"))
+    Some(match (folders, photos) {
+        (0, _) => tr_plural!(photos,
+            "Showing {n} system or hidden photo. To leave them out: Settings › Library",
+            "Showing {n} system or hidden photos. To leave them out: Settings › Library"),
+        (_, 0) => tr_plural!(folders,
+            "Showing {n} helper or system folder. To leave them out: Settings › Library",
+            "Showing {n} helper or system folders. To leave them out: Settings › Library"),
+        (_, 1) => tr_plural!(folders,
+            "Showing {n} helper or system folder ({photos} photo). To leave them out: Settings › Library",
+            "Showing {n} helper or system folders ({photos} photo). To leave them out: Settings › Library", photos = photos),
+        _ => tr_plural!(folders,
+            "Showing {n} helper or system folder ({photos} photos). To leave them out: Settings › Library",
+            "Showing {n} helper or system folders ({photos} photos). To leave them out: Settings › Library", photos = photos),
+    })
 }
 
 fn helper_notice_entry(app: &MainWindow, progress: Progress, counts: HelperExclusions, hide: bool) -> Option<NotifEntry> {

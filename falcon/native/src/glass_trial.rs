@@ -59,6 +59,7 @@ use crate::frame_governor::{self, FrameSample, Governor};
 use crate::glass_backdrop::{self, Backdrop, DSurface, Materials, Surface};
 use crate::glass_step::{GlassQuality, GlassStep};
 use crate::glass_registry::{self, GlassId, Patches, SceneHost};
+use crate::i18n;
 use crate::support::log_event;
 use crate::ui;
 
@@ -169,37 +170,37 @@ pub(crate) const ROWS: [RowSpec; N_ROWS] = [
     // steps of the second row are the owner's own codenames for sketches they have seen, and its starting
     // step is the owner's choice: "for the hover, keep my snap idea" (SNAP: the tint to `glass::SNAP_TINT`,
     // 45 % since 13 November, 75 % before, under the whole surface while the pointer is on it).
-    RowSpec { key: "panels", label: "Panels", steps: &["Today's", "Pills"], start: LAYOUT_PILLS },
-    RowSpec { key: "under_pointer", label: "Under the pointer", steps: &["Solid", "Calm", "Snap", "Lift"], start: UNDER_SNAP },
+    RowSpec { key: "panels", label: tr_noop!("Panels"), steps: &[tr_noop!("Today's"), tr_noop!("Pills")], start: LAYOUT_PILLS },
+    RowSpec { key: "under_pointer", label: tr_noop!("Under the pointer"), steps: &[tr_noop!("Solid"), tr_noop!("Calm"), tr_noop!("Snap"), tr_noop!("Lift")], start: UNDER_SNAP },
     // The selection glow under the right pill's marks (LIGHTBOX): starts at Larger, the owner's choice.
-    RowSpec { key: "selection_glow", label: "Selection glow", steps: &["Sketch", "Larger", "Largest"], start: 1 },
+    RowSpec { key: "selection_glow", label: tr_noop!("Selection glow"), steps: &[tr_noop!("Sketch"), tr_noop!("Larger"), tr_noop!("Largest")], start: 1 },
     // Brief 4, T2: the right pill's exposure values sit tighter so the file name has room (starts at Tighter).
-    RowSpec { key: "pill_values", label: "Pill values", steps: &["Sketch", "Tighter", "Tightest"], start: 1 },
+    RowSpec { key: "pill_values", label: tr_noop!("Pill values"), steps: &[tr_noop!("Sketch"), tr_noop!("Tighter"), tr_noop!("Tightest")], start: 1 },
     // Brief 4, T4: the two pills wear a thinner glass; starts at Thin 6, the owner's choice.
-    RowSpec { key: "pill_glass", label: "Pill glass", steps: &["As the panels", "Thin 8", "Thin 6", "Thin 4"], start: 2 },
-    RowSpec { key: "rim_width", label: "Rim width", steps: &["8 px", "11 px", "13 px", "22 px"], start: 1 },
-    RowSpec { key: "bend", label: "Bend", steps: &["Gentle", "Strong"], start: 1 },
-    RowSpec { key: "frost", label: "Frost", steps: &["None", "Half", "Two-way", "Five"], start: 1 },
-    RowSpec { key: "softness", label: "Softness", steps: &["Normal", "Soft"], start: 1 },
+    RowSpec { key: "pill_glass", label: tr_noop!("Pill glass"), steps: &[tr_noop!("As the panels"), tr_noop!("Thin 8"), tr_noop!("Thin 6"), tr_noop!("Thin 4")], start: 2 },
+    RowSpec { key: "rim_width", label: tr_noop!("Rim width"), steps: &["8 px", "11 px", "13 px", "22 px"], start: 1 },
+    RowSpec { key: "bend", label: tr_noop!("Bend"), steps: &[tr_noop!("Gentle"), tr_noop!("Strong")], start: 1 },
+    RowSpec { key: "frost", label: tr_noop!("Frost"), steps: &[tr_noop!("None"), tr_noop!("Half"), tr_noop!("Two-way"), tr_noop!("Five")], start: 1 },
+    RowSpec { key: "softness", label: tr_noop!("Softness"), steps: &[tr_noop!("Normal"), tr_noop!("Soft")], start: 1 },
     RowSpec {
         key: "frost_edge",
-        label: "Frost at the edge",
-        steps: &["Same", "45%", "30%", "15%", "10%", "0%"],
+        label: tr_noop!("Frost at the edge"),
+        steps: &[tr_noop!("Same"), "45%", "30%", "15%", "10%", "0%"],
         start: 4,
     },
     RowSpec {
         key: "frost_curve",
-        label: "Frost curve",
-        steps: &["Band, smooth", "Band, late", "Wide, smooth", "Wide, early"],
+        label: tr_noop!("Frost curve"),
+        steps: &[tr_noop!("Band, smooth"), tr_noop!("Band, late"), tr_noop!("Wide, smooth"), tr_noop!("Wide, early")],
         start: 3,
     },
-    RowSpec { key: "lit_edge", label: "Lit edge", steps: &["Full", "Half"], start: 1 },
-    RowSpec { key: "sheen", label: "Sheen", steps: &["On", "Off"], start: 1 },
+    RowSpec { key: "lit_edge", label: tr_noop!("Lit edge"), steps: &[tr_noop!("Full"), tr_noop!("Half")], start: 1 },
+    RowSpec { key: "sheen", label: tr_noop!("Sheen"), steps: &[tr_noop!("On"), tr_noop!("Off")], start: 1 },
     // Step 3: the owner, on the glass over bright foam, "the dim should happen earlier in the pipeline and
     // reacts directly to the image beneath it not a fill color", then "use dim first": "Dim first" (their
     // method, and the start by their choice) and "Dim first, thin tint" are new; the two step names and
     // offering the thin tint are the main session's; the built two stay to compare.
-    RowSpec { key: "tint", label: "Tint", steps: &["Fixed", "Follows brightness", "Dim first", "Dim first, thin tint"], start: 2 },
+    RowSpec { key: "tint", label: tr_noop!("Tint"), steps: &[tr_noop!("Fixed"), tr_noop!("Follows brightness"), tr_noop!("Dim first"), tr_noop!("Dim first, thin tint")], start: 2 },
     // 13 November 2026: the owner, on the glass over bright parts, "it should dim every brightness, using the
     // correct curve, just like how a darkened glass does in real life", then "GLASS 40; GLASS 15": the
     // darkened glass (40 % of the light through on panels and pills, 15 % on menus, at every brightness). A
@@ -209,18 +210,18 @@ pub(crate) const ROWS: [RowSpec; N_ROWS] = [
     // it is": "Adaptive" = the darkened glass that measures the brightest part, 24 px across, under each
     // surface (the row's start). The row's name and its words are the main session's stand-ins. An older
     // file has no such key: it starts at the row's start, so no restart is needed.
-    RowSpec { key: "dimming", label: "Dimming", steps: &["Tint row", "Fixed", "Adaptive"], start: DIMMING_ADAPTIVE },
+    RowSpec { key: "dimming", label: tr_noop!("Dimming"), steps: &[tr_noop!("Tint row"), tr_noop!("Fixed"), tr_noop!("Adaptive")], start: DIMMING_ADAPTIVE },
     // The owner on these two (12 November): "try 30% 18%".
-    RowSpec { key: "tint_edge", label: "Tint at the edge", steps: &["Same", "60%", "30%", "0%"], start: 2 },
-    RowSpec { key: "fringe", label: "Colour fringe", steps: &["Off", "On"], start: 0 },
-    RowSpec { key: "shadow", label: "Shadow", steps: &["55%", "40%", "28%", "18%"], start: 3 },
-    RowSpec { key: "load", label: "Load (stand-in for a weaker card)", steps: &["x1", "x16", "x56"], start: 0 },
+    RowSpec { key: "tint_edge", label: tr_noop!("Tint at the edge"), steps: &[tr_noop!("Same"), "60%", "30%", "0%"], start: 2 },
+    RowSpec { key: "fringe", label: tr_noop!("Colour fringe"), steps: &[tr_noop!("Off"), tr_noop!("On")], start: 0 },
+    RowSpec { key: "shadow", label: tr_noop!("Shadow"), steps: &["55%", "40%", "28%", "18%"], start: 3 },
+    RowSpec { key: "load", label: tr_noop!("Load (stand-in for a weaker card)"), steps: &["x1", "x16", "x56"], start: 0 },
     // Brief 6: the fullscreen line's linger (the row's name is the brief's; the steps `LINE_LINGER_SECS`).
     // Revision 4 (13 November 2026, the owner): it starts at 1 s.
-    RowSpec { key: "line_linger", label: "Fullscreen line lingers", steps: &["1 s", "2 s", "3 s", "5 s", "10 s"], start: 0 },
+    RowSpec { key: "line_linger", label: tr_noop!("Fullscreen line lingers"), steps: &["1 s", "2 s", "3 s", "5 s", "10 s"], start: 0 },
     // Lane G, G4: the big panels on the glass, starting at Glass (the owner asked to try them); the row's name
     // and its two words are the main session's stand-ins. An older file has no such key: it starts at Glass.
-    RowSpec { key: "big_panels", label: "Big panels", steps: &["Today's", "Glass"], start: 1 },
+    RowSpec { key: "big_panels", label: tr_noop!("Big panels"), steps: &[tr_noop!("Today's"), tr_noop!("Glass")], start: 1 },
 ];
 
 /// Tint row step -> the renderer's tint.
@@ -1196,12 +1197,12 @@ fn log_target(log: Option<&PathBuf>) -> Option<PathBuf> {
 /// only while Diagnostic logging is on (the owner, 3 December 2026, message 788: "The other way"), and after an error
 /// "see the log" only when the reason was written there.
 pub(crate) fn note_text(stopped: bool, stop_logged: bool) -> String {
-    let mut s = format!("Logs its cost to {LOG_NAME} in Falcon's log folder while Diagnostic logging is on.");
+    let mut s = tr_format!("Logs its cost to {log} in Falcon's log folder while Diagnostic logging is on.", log = LOG_NAME);
     if stopped {
         s.push_str(if stop_logged {
-            " Stopped for this session after an error: see the log."
+            i18n::tr(" Stopped for this session after an error: see the log.")
         } else {
-            " Stopped for this session after an error."
+            i18n::tr(" Stopped for this session after an error.")
         });
     }
     s
@@ -2753,7 +2754,7 @@ impl Glass {
     ) -> Rc<RefCell<Glass>> {
         let rows = Rc::new(slint::VecModel::<ui::GlassTrialRow>::default());
         for (i, r) in ROWS.iter().enumerate() {
-            rows.push(row_of(r, values.sel[i]));
+            rows.push(row_of(i, r, values.sel[i]));
         }
         app.set_glass_rows(rows.clone().into());
         app.set_glass_on(values.on);
@@ -2980,7 +2981,7 @@ impl Glass {
         self.window.start = Some(Instant::now());
         self.save();
         if let Some(r) = ROWS.get(row) {
-            self.rows.set_row_data(row, row_of(r, step));
+            self.rows.set_row_data(row, row_of(row, r, step));
         }
         publish_layout(app, &self.values);
         self.publish_note(app);
@@ -4346,8 +4347,12 @@ impl Glass {
 /// A step as its cell shows it. The Frost curve row's four two-word steps ("Band, smooth" is 80 px in
 /// Inter 12 semibold) cannot fit four cells of the 296 px Settings card (70 px each), and `Seg` neither
 /// elides nor wraps, so those steps break after their comma onto two lines; every word stays. The file
-/// and the log keep the one-line step.
-pub(crate) fn display_step(row: usize, step: &str) -> String {
+/// and the log keep the one-line step. A translation supplies its own line breaks where needed.
+pub(crate) fn display_step(row: usize, step: &'static str) -> String {
+    let translated = i18n::tr(step);
+    if translated != step {
+        return translated.to_string();
+    }
     if row == FROST_CURVE {
         step.replace(", ", ",\n")
     } else if row == TINT {
@@ -4362,11 +4367,10 @@ pub(crate) fn display_step(row: usize, step: &str) -> String {
     }
 }
 
-fn row_of(r: &RowSpec, sel: usize) -> ui::GlassTrialRow {
-    let row = ROWS.iter().position(|x| std::ptr::eq(x, r)).unwrap_or(0);
+fn row_of(row: usize, r: &RowSpec, sel: usize) -> ui::GlassTrialRow {
     let opts: Vec<slint::SharedString> = r.steps.iter().map(|s| display_step(row, s).into()).collect();
     ui::GlassTrialRow {
-        label: r.label.into(),
+        label: i18n::tr(r.label).into(),
         opts: Rc::new(slint::VecModel::from(opts)).into(),
         sel: sel as i32,
     }
@@ -4422,15 +4426,10 @@ pub(crate) fn light_for(rect: [f32; 4], size: (f32, f32, f32, f32), scale: f32) 
     }
 }
 
-/// The right pill's count while a selection is armed (step 3, the selection glow): the main session's
-/// stand-in for the counted labels ("Flag 12"), English only like the rest of the trial; one photo is
-/// "1 photo". `n` is the count today's armed labels show (`count-selected`).
+/// The right pill's photo count while a selection is armed. `n` matches the count on the
+/// armed action labels (`count-selected`).
 pub(crate) fn count_label(n: usize) -> String {
-    if n == 1 {
-        "1 photo".to_string()
-    } else {
-        format!("{n} photos")
-    }
+    tr_plural!(n, "1 photo", "{n} photos")
 }
 
 /// Step 3, the i key while the Pills layout shows (`operation_notices::apply_info_key`): it toggles between the pill

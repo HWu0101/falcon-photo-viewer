@@ -251,8 +251,8 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
     // immersive toggle — v0.8.25 (Windows): MANUAL borderless coverage, NOT winit fullscreen. The style
     // probe proved set_fullscreen(false) re-applies WS_CAPTION|WS_THICKFRAME on every exit
     // (0x16000000 → 0x16cf0000 in the dbg-style log) and the OS paints the basic decorated
-    // frame for a few frames — the user-reported "bright corner" root cause. Geometry-only
-    // enter/exit never touches the style (see immersive_enter/immersive_exit docs). v0.9.10 (Mac fix 1):
+    // frame for a few frames — the user-reported "bright corner" root cause. Moving the
+    // window and switching the drawing surface leave the style alone. v0.9.10 (Mac fix 1):
     // macOS diverges — it uses NATIVE fullscreen (async Spaces), gated by the transition latch below.
     let awz = app.as_weak();
     let cs_fs = chrome_settle.clone();
@@ -400,7 +400,7 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
             // v0.9.11: the Mac helpers take the ownership flag + the latch and arm the latch
             // THEMSELVES, only when an OS fullscreen transition was actually requested (a
             // chrome-only toggle inside green-button fullscreen must not hold F hostage for the
-            // latch timeout). Windows call byte-identical.
+            // latch timeout).
             #[cfg(target_os = "macos")]
             if on {
                 immersive_enter(&a, &imm_fs, &imm_owns, &imm_trans);
@@ -417,7 +417,7 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
     });
 
     // v0.8.125 (C5 / the M9 immersive question): LEAVE immersive, on the exact path Esc uses — the
-    // early DWM transition mask, the flag, then the geometry-only restore. It exists because a
+    // early DWM transition mask, the flag, then restore the window and its surface. It exists because a
     // BUTTON that says "Open Selection" has to open the Selection panel, and that panel's mount
     // gate carries `!immersive`: the rotation reminder (which does mount in immersive) offered it
     // as its primary action and it opened nothing at all. Slint cannot run this sequence — the
@@ -460,7 +460,7 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
         #[cfg(target_os = "macos")]
         immersive_exit(&a, &imm_xi, &imm_owns_xi, &imm_trans_xi);
         #[cfg(not(target_os = "macos"))]
-        immersive_exit(&a, &imm_xi); // v0.8.25: geometry-only (see the toggle)
+        immersive_exit(&a, &imm_xi);
         true
     });
 
@@ -600,21 +600,9 @@ fn escape_action(
                 #[cfg(target_os = "macos")]
                 immersive_exit(a, &imm_esc, &imm_owns_esc, &imm_trans_esc);
                 #[cfg(not(target_os = "macos"))]
-                immersive_exit(a, &imm_esc); // v0.8.25: geometry-only (see the toggle)
+                immersive_exit(a, &imm_esc);
     };
     Rc::new(exit_from_escape)
-}
-
-#[cfg(windows)]
-pub(crate) fn backstop_event(
-    aw_backstop: &slint::Weak<MainWindow>,
-    ev: &i_slint_backend_winit::winit::event::WindowEvent,
-) {
-    // Lane F: a shown fullscreen backstop hides at once when the window leaves the cover (before
-    // Slint handles the event), and is put back beneath the window when it takes the foreground.
-    if let Some(a) = aw_backstop.upgrade() {
-        fs_backstop::on_window_event(&a, ev);
-    }
 }
 
 pub(crate) fn record_geometry(
@@ -914,18 +902,6 @@ pub(crate) fn settle_transition(frame: &Frame<'_>, now: Instant) {
     }
 }
 
-#[cfg(windows)]
-pub(crate) fn fullscreen_backstop(frame: &Frame<'_>, now: Instant) {
-    let app = frame.app;
-    let chrome_settle_t = &frame.shared.window_chrome.chrome_settle;
-
-    // Lane F: the fullscreen backstop (show once the cover has landed and settled, asking for the
-    // frames it needs; hide when it is lost; re-assert its place slowly). Returns at once outside
-    // fullscreen. It counts its own frames (`fs_backstop::note_frame`), not `present_frames`.
-    #[cfg(windows)]
-    fs_backstop::step(app, chrome_settle_t.dwm_round.get(), now);
-}
-
 pub(crate) fn remax_watchdog(frame: &Frame<'_>, now: Instant) {
     let app = frame.app;
     let state = &frame.shared.window_chrome;
@@ -1126,5 +1102,23 @@ pub(crate) fn poll_native_fullscreen(frame: &Frame<'_>, now: Instant) {
         if os_fs_now == Some(true) {
             mac_apply_window_chrome(app, app.get_immersive());
         }
+    }
+}
+
+/// The renderer makes this choice before it creates any native child window. Presenting
+/// opaque on the original translucent HWND would cost the restored window its corners.
+#[cfg(all(test, windows))]
+#[test]
+fn only_transparent_vulkan_windows_request_an_opaque_fullscreen_target() {
+    use i_slint_renderer_femtovg::wgpu::falcon_fullscreen_mode;
+    use wgpu::Backend::{Dx12, Vulkan};
+    use wgpu::CompositeAlphaMode::{Auto, Opaque, PostMultiplied, PreMultiplied};
+
+    for normal in [PreMultiplied, PostMultiplied] {
+        assert_eq!(falcon_fullscreen_mode(Vulkan, normal), Some(Opaque));
+        assert_eq!(falcon_fullscreen_mode(Dx12, normal), None);
+    }
+    for normal in [Opaque, Auto] {
+        assert_eq!(falcon_fullscreen_mode(Vulkan, normal), None);
     }
 }

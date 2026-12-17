@@ -623,9 +623,6 @@ struct ChromeSettle {
 /// Open (or refresh) the settle window and raise the transient DWM ROUND mask (M-2). Idempotent
 /// per state: the DWM flip + log fire only on the OFF→ON edge; every call pushes the deadline.
 fn chrome_transition_begin(app: &MainWindow, cs: &ChromeSettle, dbg: bool, why: &str) {
-    // Lane F: the fullscreen backstop hides before the corner mask goes up and before any move.
-    #[cfg(windows)]
-    fs_backstop::hide_for_transition();
     cs.active.set(true);
     cs.deadline.set(Instant::now() + CHROME_SETTLE);
     let s = app.window().size();
@@ -992,9 +989,10 @@ fn immersive_enter(
                 mp.x, mp.y, ms.width, ms.height,
                 saved.get().map(|s| (s.pos, s.size))
             ));
-            // Lane F: the backstop's cover (shown by the tick only once the cover has landed and settled).
+            // On transparent Windows Vulkan, present the same scene on an opaque child.
+            // The original HWND keeps its translucent mode for the window's rounded corners.
             #[cfg(windows)]
-            fs_backstop::set_cover(Some(((mp.x, mp.y), (ms.width, ms.height))));
+            i_slint_backend_winit::falcon_fullscreen(app.window(), true, log_event);
             w.set_outer_position(PhysicalPosition::new(mp.x, mp.y));
             let _ = w.request_inner_size(PhysicalSize::new(ms.width, ms.height));
         }
@@ -1017,10 +1015,10 @@ fn immersive_exit(
     // pass shows the cluster, and the release's own Resized then hands it back to AppKit.
     #[cfg(target_os = "macos")]
     mac_apply_window_chrome(app, false);
-    // Lane F: the fullscreen backstop is hidden HERE, before the window is moved or resized below, so it
-    // is never visible on its own behind a shrinking window.
+    // Restore the normal presentation target on every exit, even without saved bounds.
+    // The child goes away only after the window presents a restored frame.
     #[cfg(windows)]
-    fs_backstop::set_cover(None);
+    i_slint_backend_winit::falcon_fullscreen(app.window(), false, log_event);
     let Some(s) = saved.take() else {
         log_event("immersive exit: no saved bounds (double exit?) — geometry left as-is");
         return;
@@ -1530,7 +1528,6 @@ mod confirm_dialog; // the clean-up's step 1.5 (a): the confirm dialog's spec, b
 mod dialog_stack; // the clean-up's step 1.4 (e): the window's modal layers in one table, and the facts the window reads from it (also compiled into platform-tests/stage_look.rs)
 #[cfg(test)]
 mod dialog_stack_tests; // step 1.4 (e): the dialog stack's facts and what Escape and Enter do, against the window
-mod fs_backstop; // 13 November 2026 (lane F): the fullscreen backstop, so other programs' overlays draw solid
 mod gpu_memory; // 2026-10-25 (graphics-memory sharing, round 1): Falcon's own and the whole card's graphics-memory use, measured on Windows
 mod menu_probe;
 mod float_drag_probe; // 15 November 2026 (drag-smoothness round): FALCON_DEBUG_FLOAT_DRAG, a no-click drag of the floating EXIF panel
@@ -7488,8 +7485,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     // sampled from the moment the rendering device exists (`gpu_memory`). The tick reads the clone.
     let gpu_memory = gpu_memory::GpuMemory::default();
     let gpu_memory_setup = gpu_memory.clone();
-    #[cfg(windows)]
-    fs_backstop::init();
     glass_renderer.observe_present(&app, boot_t, pre_main_ms);
     #[cfg(windows)]
     let report_shader_package = Cell::new(support::diagnostic_logging_enabled());
@@ -7980,8 +7975,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     // FALCON_DEBUG_IMMERSIVE_CYCLE=N drive N full F11 on/off cycles through the REAL
     //                                toggle-fullscreen handler (not a synthetic key event):
     //                                first toggle ~2.5 s after boot, one every ~2 s.
-    // FALCON_DEBUG_FS_AWAY=K:AT:FOR  Windows: cloak (K=cloak) or minimise (K=min) Falcon's own window
-    //                                AT ms after boot for FOR ms (the fullscreen backstop's away path)
     // FALCON_DEBUG_OPEN=A[;B[;…]]    open each folder in turn (first at ~2.5 s, then 3 s apart)
     //                                through the REAL dropped-folder path (v0.8.98: lets a headless
     //                                boot reach the "plain launch, then the user opens something"
@@ -8059,9 +8052,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             });
         }
     }
-    // Lane F: FALCON_DEBUG_FS_AWAY=cloak:<at_ms>:<for_ms> / min:<at_ms>:<for_ms> (fs_backstop.rs).
-    #[cfg(windows)]
-    fs_backstop::debug_away(&app);
     if let Some(n) = std::env::var("FALCON_DEBUG_SETTINGS")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
@@ -8275,8 +8265,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     ui_thread::mark();
     let run_outcome = app.run();
     ui_thread::unmark(); // the loop has ended: the closing flushes below wait for the writer on purpose
-    #[cfg(windows)]
-    fs_backstop::destroy(); // lane F: the fullscreen backstop goes with the app
 
     settings_shutdown.settings_quit.save_after_loop(
         #[cfg(not(target_os = "macos"))]

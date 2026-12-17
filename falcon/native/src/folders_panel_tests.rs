@@ -279,6 +279,20 @@ fn the_switch_is_dimmed_in_one_folder_and_picks_the_order_in_a_list() {
     assert_eq!(*picks.borrow(), vec![1], "a press on \"By folder\" picks folder by folder");
 }
 
+/// Falsifier: bypass the pack in either side of the Folders switch.
+#[test]
+fn chinese_folders_switch_uses_both_translated_labels() {
+    use i_slint_backend_testing::ElementHandle as E;
+    let app = shown();
+    slint::select_bundled_translation("zh-CN").unwrap();
+    frame(&app);
+    for (id, expected) in [("FolderTimelineSwitch::folder-word", "按文件夹"), ("FolderTimelineSwitch::timeline-word", "合并显示")] {
+        let text = E::find_by_element_id(&app, id).next().unwrap().accessible_label().unwrap();
+        assert_eq!(text.as_str(), expected);
+    }
+    slint::select_bundled_translation("en").unwrap();
+}
+
 /// HOW THE PANEL OPENS AND CLOSES, AND HIDING DROPS THE FEEDER: it closes with its × and with Escape (which is spent on
 /// it); it is one of the top-left panels (Settings opens in its place and closes it, and it closes the Review panel);
 /// once hidden the next tick drops the feeder (its requests retired) and the window holds no row.

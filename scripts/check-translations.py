@@ -25,6 +25,14 @@ PSEUDO_RULE = 'one_other'
 # Keep in step with falcon/native/src/i18n_rules.rs: category names in gettext form order.
 PLURAL_RULES = {'none': ['other'], 'one_other': ['one', 'other']}
 
+# Intentionally unchanged in Simplified Chinese. A template containing only
+# placeholders, numbers or punctuation needs no exception here.
+ZH_UNCHANGED = {
+    'End', 'Home', 'Tab', 'Falcon Photo Viewer', 'Falcon v{0}', 'v{0}',
+    'GPS', 'HDR', 'ISO', 'ISO {iso}', 'MB', 'px', '{0} GB', '{0} px', '{size} px',
+    '{fps} fps', '{kelvin} K', '{kelvin}K', '{name} [RAW+{format}]',
+}
+
 STRING = r'"(?:[^"\\]|\\.)*"'
 # Every marked Rust form starts with one of these; each is then read argument by argument, and a
 # form the reader cannot handle is reported, never skipped (round-1 review R3).
@@ -404,6 +412,9 @@ def check_pack(path, rule, messages, label):
             if not isinstance(text, str) or not text.strip():
                 problems.append(f'{label}: {key!r} ({name}) is empty')
                 continue
+            if (path.stem == 'zh-CN' and text.strip() in (key, msg['other'])
+                    and key not in ZH_UNCHANGED and re.search('[A-Za-z]', re.sub(r'\{[^{}]+\}', '', text))):
+                problems.append(f'{label}: {key!r} ({name}) still uses the English source text')
             try:
                 found = set(placeholders(text))
             except Problem as e:

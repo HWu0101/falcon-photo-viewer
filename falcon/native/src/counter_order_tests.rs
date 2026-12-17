@@ -636,6 +636,24 @@ fn folder_menu_rows_pick_one_setting_only_in_a_multifolder_folder_view() {
     assert!(row(&app, "Folders by name").is_none());
 }
 
+/// Falsifier: leave any folder order row in English or remove its translation binding.
+#[test]
+fn chinese_folder_sort_menu_distinguishes_folder_and_photo_order() {
+    let app = boot(1280.0, 800.0);
+    slint::select_bundled_translation("zh-CN").unwrap();
+    library(&app, true);
+    app.set_roll_counter(crate::ui::LibraryCounter { order: 1, ..Default::default() });
+    app.set_sort_open(true);
+    flush();
+    for label in [
+        "逐个文件夹", "合并显示", "文件夹按名称排序", "文件夹按最早照片日期排序",
+        "文件夹按最新照片日期排序", "文件夹升序", "文件夹降序", "升序", "降序",
+    ] {
+        assert!(row(&app, label).is_some(), "missing menu item {label}");
+    }
+    slint::select_bundled_translation("en").unwrap();
+}
+
 /// A PERSON OPENS THE SORT MENU IN THE LIBRARY'S FOLDER VIEW OVER SEVERAL FOLDERS (drift item 9, 2 December 2026; the
 /// owner, 18 November 2026, menu A1: the order "as a group of its own at the top", a rule, then the Sort menu's rows):
 /// its first two rows are "Folder by folder" and "Merged", above every other row, "Scroll to current" among them; then,

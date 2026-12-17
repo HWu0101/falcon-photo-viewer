@@ -1,6 +1,7 @@
 //! The displayed date state: bounded view reports and the note/reading line. No file reads.
 use crate::{
     head_service::PhotoKey,
+    i18n::tr,
     roll_layout::RollLayout,
     roll_model::{Cut, DateProgress, Progress, RollSnapshot},
     roll_thumbs::DateWork,
@@ -97,27 +98,29 @@ fn publication(input: &PublicationInput) -> Publication {
     let note = input.timeline && if input.shown_timeline { c.putting_in_order } else { c.unread != 0 };
     let on = input.timeline && input.active && c.unread != 0;
     if !on { return Publication { note, on, text: String::new(), cloud: String::new() }; }
-    let about = if input.discovery { "about " } else { "" };
-    let mut text = format!("Reading dates: {} of {about}{}", c.read, c.read + c.unread);
+    let total = c.read + c.unread;
+    let mut text = if input.discovery {
+        tr_format!("Reading dates: {read} of about {total}", read = c.read, total = total)
+    } else {
+        tr_format!("Reading dates: {read} of {total}", read = c.read, total = total)
+    };
     if let Some(estimate) = input.estimate { text.push_str(" · "); text.push_str(&estimate.words()); }
-    let cloud = match c.cloud {
-        0 => String::new(),
-        1 => "1 only in the cloud stays on its file date".into(),
-        n => format!("{n} only in the cloud stay on their file date"),
+    let cloud = if c.cloud == 0 { String::new() } else {
+        tr_plural!(c.cloud, "1 only in the cloud stays on its file date", "{n} only in the cloud stay on their file date")
     };
     Publication { note, on, text, cloud }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Estimate { LessMinute, Minute, FewMinutes, Minutes(u64), Hours(u64) }
-/// The main session's estimate wording, kept together for the owner's review.
+/// The minute and hour ranges with a numeric count always start above one.
 impl Estimate {
     fn words(self) -> String {
         match self {
-            Self::LessMinute => "less than a minute".into(),
-            Self::Minute => "about a minute".into(),
-            Self::FewMinutes => "a few minutes".into(),
-            Self::Minutes(n) => format!("about {n} minutes"),
-            Self::Hours(n) => format!("about {n} hours"),
+            Self::LessMinute => tr("less than a minute").into(),
+            Self::Minute => tr("about a minute").into(),
+            Self::FewMinutes => tr("a few minutes").into(),
+            Self::Minutes(n) => tr_format!("about {minutes} minutes", minutes = n),
+            Self::Hours(n) => tr_format!("about {hours} hours", hours = n),
         }
     }
 }
@@ -161,6 +164,27 @@ mod tests {
         i.active = true; i.timeline = false;
         assert!(!publication(&i).on);
         assert!(!publication(&i).note);
+    }
+    /// Falsifiers: leave a time unit or the cloud sentence in English, drop the count for one
+    /// cloud photo, or keep the approximate total after discovery ends.
+    #[test]
+    fn chinese_date_progress_keeps_discovery_and_cloud_counts_distinct() {
+        crate::i18n::use_test_pack("zh-CN", "none", include_str!("../translations/zh-CN.json"));
+        let mut i = input();
+        let p = publication(&i);
+        assert_eq!(p.text, "正在读取日期：18400 / 约 240000");
+        assert_eq!(p.cloud, "仅存于云端的 40 张照片沿用文件日期");
+        i.discovery = false;
+        i.counts.cloud = 1;
+        assert_eq!(publication(&i).cloud, "仅存于云端的 1 张照片沿用文件日期");
+        for (seconds, words) in [
+            (0.0, "不到 1 分钟"), (60.0, "约 1 分钟"), (120.0, "几分钟"),
+            (600.0, "约 10 分钟"), (5400.0, "约 2 小时"),
+        ] {
+            i.estimate = Some(estimate(seconds));
+            assert_eq!(publication(&i).text, format!("正在读取日期：18400 / 240000 · {words}"));
+        }
+        crate::i18n::use_english();
     }
     /// Falsifier: raise the note just because Timeline is requested, or ignore the first-view latch.
     #[test]

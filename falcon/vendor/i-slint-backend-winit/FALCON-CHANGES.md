@@ -2,6 +2,12 @@
 
 This copy preserves the locked upstream source and LICENSES directory.
 
+- `falcon_fullscreen.rs` (new), `lib.rs` and `renderer/femtovg.rs` (18 December 2026). The Windows
+  `falcon_fullscreen` entry point looks up the requested Slint window's own winit adapter and
+  FemtoVG renderer. Its Windows Vulkan target is a disabled, non-activating child of the real
+  window, created hidden on demand. It follows the client area. The parent owns input and its
+  normal window frame. Reapply the Windows-only export and the renderer field's crate visibility
+  with this module and the matching renderer change.
 - `event_loop.rs`: while Diagnostic logging is on, an active-animation request carries that cause at the decision that asks for it.
 - `winitwindowadapter.rs`: the real request seam records property or animation demand and any scoped Falcon caller. Draw entry takes pending diagnostic demand before clearing Slint's pending flag. Windows paint provenance comes from winit's actual delivery scope. Drop removes stale demand before an adapter address can be reused.
 - `winitwindowadapter.rs` and `lib.rs`: `falcon_draw_requested()` says whether the draw in progress followed a redraw request (Slint's or the app's) or is a paint the platform delivered with none pending (Windows delivers one after a present). It is set at draw entry from the pending flag and reset when the draw ends; it changes nothing the backend does. Falcon's glass ease reads it so such a paint never counts as a change under its glass.

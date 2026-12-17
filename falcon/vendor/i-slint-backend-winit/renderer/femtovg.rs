@@ -169,7 +169,8 @@ impl GlutinFemtoVGRenderer {
 
 #[cfg(all(feature = "renderer-femtovg-wgpu", not(target_family = "wasm")))]
 pub struct WGPUFemtoVGRenderer {
-    renderer: FemtoVGRenderer<i_slint_renderer_femtovg::wgpu::WGPUBackend>,
+    // Falcon patch: falcon_fullscreen.rs addresses this particular window's renderer.
+    pub(crate) renderer: FemtoVGRenderer<i_slint_renderer_femtovg::wgpu::WGPUBackend>,
     requested_graphics_api: Option<RequestedGraphicsAPI>,
 }
 
