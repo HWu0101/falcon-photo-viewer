@@ -374,6 +374,8 @@ pub(crate) fn wire(
         let input_ev = user_input_at.clone(); // 2026-10-25: the background release's input clock
         let judge_clock = judge_input_at.clone();
         let held_buttons = Cell::new(0);
+        #[cfg(target_os = "macos")]
+        let mut selection_keys = crate::mac_selection_keys::SelectionKeys::default();
         // v0.9.62 (B1.3 / N1): the LAST PHYSICAL SIZE this window reported, taken from Resized's own
         // payload. The hook runs BEFORE Slint updates its window state, so `win.size()` inside a
         // Resized handler answers the PRE-resize size — the read that made "achieved" lines quote the
@@ -401,6 +403,8 @@ pub(crate) fn wire(
                 posture_ev.note_activity(Instant::now(), "window event");
                 crate::first_use::note_input(); // LAG4: work done ahead waits for the person (until it has ended)
             }
+            #[cfg(target_os = "macos")]
+            selection_keys.observe(win, ev, &awz_ev);
             // Fix round 2 (`CS-7`): bare pointer movement is not in the list (see the predicate).
             let counts_as_use = background_memory::window_input_counts_as_use(ev);
             if counts_as_use {

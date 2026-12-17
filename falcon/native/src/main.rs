@@ -1584,6 +1584,8 @@ mod window_rows; // a window of a long list moved by its ends: a row that stays 
 mod late_frames_tests;
 mod l2; // v0.7.7 (§57): the RAM L2 keep-alive cache (stages 1–3) — pure, unit-tested
 mod mac_experiment;
+#[cfg(any(test, target_os = "macos"))]
+mod mac_selection_keys;
 #[cfg(target_os = "macos")]
 mod mac_assoc; // v0.9.16 (Round B): the LaunchServices default-handler machinery (Settings Mac card + first-launch popup)
 #[cfg(target_os = "macos")]

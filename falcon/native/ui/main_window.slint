@@ -1152,17 +1152,11 @@ import { CornerStub } from "panels.slint";
         // own modifier, so it can never teach a key this OS does not have).
         in property <string> sel-hint-selected: "";
         // Shift is physically held → the CURRENT photo's tile previews the range origin in the REST
-        // selection visual (owner ruling). Fed by the FocusScope's key handlers below. KNOWN
-        // LIMITATION, inherited from Slint (there is no ModifiersChanged event): Shift held ACROSS a
-        // focus switch into Falcon reads stale until the next key event. Low-frequency; the preview
-        // is decoration, and the gesture itself always reads the live pointer-event modifiers.
+        // selection visual (owner ruling). Fed by the FocusScope's key handlers below.
+        // Slint derives both key and pointer modifiers from individual key events. On Mac,
+        // mac_selection_keys supplies releases missed during a system shortcut.
         in-out property <bool> shift-held: false;
-        // v0.8.133 (the visual wave, D): the CTRL mirror, written beside both `shift-held` writes and
-        // reading `e.modifiers.control` — the same field `sel-gesture-kind` classifies with, so the
-        // day the Mac trunk swaps Ctrl for Cmd both move together. It inherits the same known
-        // limitation stated above (Slint has no ModifiersChanged, so a modifier held across a focus
-        // switch INTO Falcon reads stale until the next key event); the preview is decoration and the
-        // gesture itself always reads the live pointer-event modifiers.
+        // The same mirror for Ctrl (Command on Mac), using the same modifier as sel-gesture-kind.
         in-out property <bool> ctrl-held: false;
         // ...and the one place the previews' DORMANCY is decided, so the three tile surfaces do not
         // each carry the rule (addendum A-2: selection is fully dormant in compare and immersive).
