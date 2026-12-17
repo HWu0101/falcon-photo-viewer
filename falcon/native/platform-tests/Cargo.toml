@@ -79,7 +79,7 @@ mac-native-tests = []
 # The same winit, objc2 and objc2-* versions and features the app resolves (see
 # `falcon-native/Cargo.toml`), so `cargo test` builds each of them once.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-winit = { version = "=0.30.13", default-features = false, features = ["falcon-macos-hosted-view"] }
+winit = { version = "=0.30.13", default-features = false, features = ["falcon-macos-hosted-view", "rwh_06"] }
 objc2 = "0.5"
 objc2-foundation = { version = "0.2", features = ["NSGeometry", "NSRange"] }
 objc2-app-kit = { version = "0.2", features = ["NSResponder", "NSView", "NSWindow"] }

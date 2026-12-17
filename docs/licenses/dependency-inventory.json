@@ -12,7 +12,7 @@
     "falcon/crates/falcon-hwdec/Cargo.toml": "584810e6e132fbbf13b55a38101511e4aef65095e4ec0d616dde2c6d3361a97e",
     "falcon/crates/falcon-nvjpeg/Cargo.toml": "badca3289803b7858a364712c86fe2e2fb0a09ee42ad0313376059df6169f6a7",
     "falcon/native/Cargo.toml": "f224fa3e9e09a245c3eed7be5affd567bea25f6aa7954322866ecdf494a45c24",
-    "falcon/native/platform-tests/Cargo.toml": "85ab13e4a4b6535cc8849b37773c4d4d855b7dab756b29c10365a7899b5b9b6d",
+    "falcon/native/platform-tests/Cargo.toml": "93b401798e56d130f9f8a522de4f1f28a16b99cad3f9fb761e1133bcd86c6c60",
     "falcon/native/ui/Cargo.toml": "1ec9f6b4817ed527e994e1cb21a3a4cb97ea574aa9fdb168efe9164e7a441c94",
     "falcon/vendor/femtovg/Cargo.toml": "73df5722fea0b199007a6a73510918b3cab19a954f0742620fd0e9088568bdda",
     "falcon/vendor/i-slint-backend-winit/Cargo.toml": "89bf1922ceac60e65d2f61ebca2571de86a7319142fdd6d9e134860b6abfc5fa",
