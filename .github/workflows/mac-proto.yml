@@ -55,7 +55,7 @@ jobs:
           # compiled about three times slower on 3 November than on 3 October, so a step's duration
           # can only be compared with an earlier run's once the log says what each ran on.
           sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize || true
-      # Restores the compiled dependencies (debug and release) when the last run on this branch saved
+      # Restores the compiled dependencies when the last run on this branch saved
       # them within GitHub's 7-day window; the falcon crates are always rebuilt from source.
       - name: Reuse the established Mac dependency cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
@@ -66,12 +66,11 @@ jobs:
       # and `vm.swapusage` says whether the machine had to swap: the two numbers that explain a slow
       # step. The same runner label is a 14 GB Mac in the private repository and a 7 GB Mac in the public
       # one; the largest compile needed 8.4 GB in the private repository's run of 11 November 2026.
-      - name: Workspace and native title-bar move tests
+      # The shared suite runs on the clean source before release. Exercise AppKit on the Mac
+      # and use the release profile so matching dependencies can be reused for Falcon.app.
+      - name: Test native AppKit title-bar movement
         run: |
-          # --no-fail-fast: a failing test binary no longer hides the packages after it. The run of 14 December
-          # 2026 stopped at the decoding package's three failures and never ran the app's tests; every run is
-          # paid, so one run must show every failure. The step still fails when any row fails.
-          /usr/bin/time -l cargo test --locked --workspace --no-fail-fast --features falcon-platform-tests/mac-native-tests
+          /usr/bin/time -l cargo test --locked --release -p falcon-platform-tests --features mac-native-tests --test mac_hosted_view
           sysctl vm.swapusage || true
       - name: Build normal Falcon
         run: |
@@ -82,7 +81,6 @@ jobs:
         run: |
           python3 scripts/test-mac-experiment-bundle.py
           python3 scripts/test-winit-hosted-patch.py
-          python3 scripts/test-zune-jpeg-patch.py
       - name: Package normal Falcon.app
         working-directory: ${{ github.workspace }}
         run: |

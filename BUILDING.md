@@ -25,7 +25,7 @@ reproducible build.
 On macOS, run the native toolbar tests before a release build:
 
 ```text
-cargo test --locked --workspace --features falcon-platform-tests/mac-native-tests
+cargo test --locked --release -p falcon-platform-tests --features mac-native-tests --test mac_hosted_view
 ```
 
 Packaging requires macOS tools. From the source root, run:

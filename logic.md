@@ -13590,8 +13590,8 @@ Mac apps are built only on GitHub Actions (`macos-15`, Apple Silicon), and runs 
 1. validates the release notices (`scripts/release_materials.py`) before compiling;
 2. installs the pinned Rust toolchain and removes any other, stops unless the runner is a native Apple Silicon machine (`arm64`, host `aarch64-apple-darwin`), and records the source revision;
 3. overrides `CARGO_TARGET_DIR`, because the repository's `.cargo/config.toml` points at a Windows-only path, and restores the compiled libraries from the last run on the same branch if GitHub still keeps them (it drops a cache unused for 7 days). The cache's name includes every installed Rust version; until 11 November 2026 the runner's own Rust, which changes with GitHub's image updates, was left installed, so the 1.1.1 run found no cache;
-4. runs the whole workspace test suite with `--locked`, including the native title-bar move test, before the long release build;
-5. builds with `--locked --release`, then runs the packaging, icon, winit-patch and JPEG-patch script tests;
+4. runs the native AppKit title-bar test (`mac_hosted_view`) in the release profile. The shared workspace tests run separately on the clean source before release.
+5. builds Falcon with `--locked --release` and checks the Mac bundle and the winit changes used by the native window.
 6. packages the app with `scripts/mac-bundle.sh`;
 7. opens the packaged app with an isolated test profile (`scripts/test-mac-chrome-smoke.py`). The app download is published only if this launch check passes. The launch-check logs are uploaded either way.
 

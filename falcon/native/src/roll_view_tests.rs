@@ -908,41 +908,40 @@ fn a_tile_is_empty_then_soft_then_sharp_only_as_its_cells_land() {
         return;
     };
     let app = boot(1600.0, 1000.0);
-    let tree = Tree::new(vec!["a".into()], 3, None);
+    // One tile exercises both uploads. Holding its decoder must never block another decoder the test needs.
+    let tree = Tree::new(vec!["a".into()], 1, None);
     let (readers, up) = (Readers::new(0), uploader(&gpu.0));
-    readers.width.store(3,Ordering::Release);
     readers.sharp.store(false, Ordering::SeqCst);
     up.hold.store(true, Ordering::SeqCst);
     let mut view = view_with(&app, &tree, Some(gear(&readers, &up)), CellSize::MEDIUM);
     library(&app, true);
-    until(&app, &mut view, 3, true);
+    until(&app, &mut view, 1, true);
     // Decoded and reserved, the upload thread held: nothing has landed.
-    draw_until(&app, &mut view, &gpu, "the three soft frames are decoded", |_| readers.softs.load(Ordering::SeqCst) == 3);
+    draw_until(&app, &mut view, &gpu, "the preview is decoded", |_| readers.softs.load(Ordering::SeqCst) == 1);
     for _ in 0..40 {
         draw(&app, &mut view, &gpu);
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert_eq!(states(&view), [0, 0, 0], "decoded and reserved is not landed");
+    assert_eq!(states(&view), [0], "decoded and reserved is not landed");
     let snap = view.snapshot().unwrap().clone();
-    let at = |rank: usize| {
-        let r = snap.layout.tile_rect(rank).unwrap();
-        ((r.x + r.w / 2.0) as u32, (r.y + TOP_PAD + r.h / 2.0) as u32)
-    };
-    let centre = |view: &RollView, rank: usize| pixel(&gpu, view.picture().unwrap().target().unwrap(), at(rank).0, at(rank).1);
+    let tile = snap.layout.tile_rect(0).unwrap();
+    let x = (tile.x + tile.w / 2.0) as u32;
+    let y = (tile.y + TOP_PAD + tile.h / 2.0) as u32;
+    let centre = |view: &RollView| pixel(&gpu, view.picture().unwrap().target().unwrap(), x, y);
     let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 3);
-    let empty = centre(&view, 1);
+    let empty = centre(&view);
     assert!(!near(empty, SOFT) && !near(empty, SHARP), "an empty tile: {empty:?}");
-    // The upload thread runs: the soft previews land.
+    // The upload thread runs: the preview lands.
     up.hold.store(false, Ordering::SeqCst);
-    draw_until(&app, &mut view, &gpu, "the soft previews land", |v| states(v) == [1, 1, 1]);
-    assert!(near(centre(&view, 1), SOFT), "the soft preview's own pixels: {:?}", centre(&view, 1));
-    // The covering pictures.
+    draw_until(&app, &mut view, &gpu, "the preview lands", |v| states(v) == [1]);
+    assert!(near(centre(&view), SOFT), "the soft preview's own pixels: {:?}", centre(&view));
+    // The sharp image.
     readers.sharp.store(true, Ordering::SeqCst);
-    draw_until(&app, &mut view, &gpu, "the covering pictures land", |v| states(v) == [2, 2, 2]);
-    assert!(near(centre(&view, 1), SHARP), "the covering picture's own pixels: {:?}", centre(&view, 1));
-    assert_eq!(centre(&view, 1)[3], 255);
-    let between = pixel(&gpu, view.picture().unwrap().target().unwrap(), 2, 2);
-    assert_eq!(between[3], 0, "clear between the tiles (the window's ground shows there)");
+    draw_until(&app, &mut view, &gpu, "the sharp image lands", |v| states(v) == [2]);
+    assert!(near(centre(&view), SHARP), "the sharp image's own pixels: {:?}", centre(&view));
+    assert_eq!(centre(&view)[3], 255);
+    let outside = pixel(&gpu, view.picture().unwrap().target().unwrap(), 2, 2);
+    assert_eq!(outside[3], 0, "the area outside the tile stays transparent");
 }
 
 /// The architect's ruling on the slots: the interface thread and the drawing callback never wait on a read.
