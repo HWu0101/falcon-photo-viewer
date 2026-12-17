@@ -8,7 +8,7 @@ I am a photographer and a designer, and I built Falcon for my own shoots. This p
 
 **Windows 10 and 11 · Apple Silicon Macs · [Download](https://github.com/HWu0101/falcon-photo-viewer/releases)**
 
-![Falcon workflow: browse bursts, view RAW and EXIF, check focus at 1:1, rate and flag, and export picks.](docs/images/falcon-workflow.png)
+![Falcon workflow: open a folder, see the whole shoot, fly through bursts, check focus at 1:1, rate and hand off.](docs/images/falcon-workflow.png)
 
 [Watch the video on YouTube](https://youtu.be/8WgWWsSTLuU).
 
