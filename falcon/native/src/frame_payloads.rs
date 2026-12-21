@@ -1325,7 +1325,7 @@ pub(crate) struct Pump {
     /// online-only (`main.rs::run_fast_job_with`, [`speculative_read_refused`]).
     pub(crate) local_only_q: HashSet<usize>,
     /// Checked requests waiting for working room, by place in this generation.
-    pub(crate) deferred: HashMap<usize, crate::work_room::Pending>,
+    pub(crate) deferred: HashMap<usize, (crate::work_room::Pending, crate::PreviewDemand)>,
 }
 
 impl Pump {

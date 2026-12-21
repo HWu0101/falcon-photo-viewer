@@ -9,10 +9,13 @@ use falcon_color::Gamut;
 
 /// A folder of `n` folders and no photo of its own: a year folder, whose front page opens.
 fn front_page_folder(n: usize) -> PathBuf {
+    // Several leaving tests can reach a cold fixture at once. Do not let a second
+    // builder remove a directory while the first is about to write its picture.
+    static CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CREATE.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("falcon_landing_front_{n}"));
     let done = dir.join(".complete");
     if !done.exists() {
-        let _ = std::fs::remove_dir_all(&dir);
         for i in 0..n {
             let sub = dir.join(format!("event {i:03}"));
             std::fs::create_dir_all(&sub).unwrap();

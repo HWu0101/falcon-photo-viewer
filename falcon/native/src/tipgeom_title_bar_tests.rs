@@ -1072,9 +1072,9 @@ fn the_cache_meter_leaves_cloud_only_photos_out() {
     app.set_hud_pos("501/1000".into());
     let img = slint::Image::from_rgba8(slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(1, 1));
     let blur: std::sync::Arc<[u8]> = std::sync::Arc::from(vec![0u8; 4]);
-    let cache: RefCell<crate::tick::FastCache> = RefCell::new(Default::default());
+    let fast = crate::FastTier::new();
     for i in 497..=504 {
-        cache.borrow_mut().insert(
+        fast.cache.borrow_mut().insert(
             i,
             crate::tick::FastEntry { rendition: Default::default(), img: img.clone(), w: 2, h: 1, blur: blur.clone(), bw: 1, bh: 1, dim: 2048, turns: 0 },
         );
@@ -1099,7 +1099,7 @@ fn the_cache_meter_leaves_cloud_only_photos_out() {
     let (eff_win, pf_win) = (Cell::new((78usize, 26usize)), Cell::new((8usize, 3usize)));
     let last = crate::browse_limits::MeterLast::default();
     crate::browse_limits::step_cache_meter(
-        &app, 500, 1000, None, &cache, &detail, &eff_win, &pf_win, "", &last, &shots, &notes, 4, false,
+        &app, 500, 1000, None, &fast, &detail, &eff_win, &pf_win, "", &last, &shots, &notes, 4, false, &crate::RotState::new(true),
     );
     hover(&app, 600.0, 300.0);
     assert_eq!(app.get_cache_meter_tip().to_string(), "Cache: behind 3/3, ahead 4/6");
@@ -1146,12 +1146,12 @@ fn cache_meter_holds_its_reading_through_a_window_collapse() {
     app.set_count_all(1000);
     app.set_hud_pos("501/1000".into());
 
-    // A 1×1 placeholder frame — the meter only ever asks `contains_key`, so the pixels are inert.
+    // A 1×1 placeholder frame — the meter reads the preview metadata, so the pixels are inert.
     let img = slint::Image::from_rgba8(slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(1, 1));
     let blur: std::sync::Arc<[u8]> = std::sync::Arc::from(vec![0u8; 4]);
-    let cache: RefCell<crate::tick::FastCache> = RefCell::new(Default::default());
+    let fast = crate::FastTier::new();
     let bank = |i: usize| {
-        cache.borrow_mut().insert(
+        fast.cache.borrow_mut().insert(
             i,
             crate::tick::FastEntry {
                 rendition: Default::default(),
@@ -1177,14 +1177,14 @@ fn cache_meter_holds_its_reading_through_a_window_collapse() {
 
     let step = || {
         crate::browse_limits::step_cache_meter(
-            &app, C, LEN, None, &cache, &detail, &eff_win, &pf_win,
+            &app, C, LEN, None, &fast, &detail, &eff_win, &pf_win,
             // v0.8.196: this row is about the meter's own honesty, so it drives the RELEASED
             // posture — the leaf's arm gets its own rows. v0.8.196 fix tail: the step takes the
             // COMPOSED sentence now, and a released posture composes nothing.
             "",
             &last,
             // The cloud-only round: nothing noted, so nothing is left out.
-            &[], &Default::default(), 0, false,
+            &[], &Default::default(), 0, false, &crate::RotState::new(true),
         );
     };
     // Everything the user can see: the four published bar properties, the tip sentence, the

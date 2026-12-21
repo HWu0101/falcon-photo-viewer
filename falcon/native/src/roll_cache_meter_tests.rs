@@ -44,25 +44,25 @@ fn photo_view(app: &ui::MainWindow, last: &Last, behind: (usize, usize), ahead: 
 fn photo_view_with(app: &ui::MainWindow, last: &Last, behind: (usize, usize), ahead: (usize, usize), leaf: &str) {
     let img = slint::Image::from_rgba8(slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(1, 1));
     let blur: Arc<[u8]> = Arc::from(vec![0u8; 4]);
-    let cache: RefCell<crate::tick::FastCache> = RefCell::new(Default::default());
+    let fast = crate::FastTier::new();
     for i in 500 - behind.0..=500 + ahead.0 {
-        cache.borrow_mut().insert(i, crate::tick::FastEntry {
+        fast.cache.borrow_mut().insert(i, crate::tick::FastEntry {
             rendition: Default::default(),
             img: img.clone(), w: 2, h: 1, blur: blur.clone(), bw: 1, bh: 1, dim: 2048, turns: 0,
         });
     }
     let detail: RefCell<crate::tick::DetailCache> = RefCell::new(Default::default());
     let win = Cell::new((ahead.1, behind.1));
-    crate::browse_limits::step_cache_meter(app, 500, 1000, None, &cache, &detail, &win, &win, leaf, last, &[],
-        &Default::default(), 0, false);
+    crate::browse_limits::step_cache_meter(app, 500, 1000, None, &fast, &detail, &win, &win, leaf, last, &[],
+        &Default::default(), 0, false, &crate::RotState::new(true));
 }
 /// The photo view's tick over a list of `len` photos with no prefetch window (`support::meter_available`'s pause: the
 /// first ticks of a list, before its first reading), with the Eco leaf's sentence `leaf`.
 fn photo_view_no_window(app: &ui::MainWindow, last: &Last, len: usize, leaf: &str) {
-    let (cache, detail) = (RefCell::new(Default::default()), RefCell::new(Default::default()));
+    let (fast, detail) = (crate::FastTier::new(), RefCell::new(Default::default()));
     let win = Cell::new((0, 0));
-    crate::browse_limits::step_cache_meter(app, 0, len, None, &cache, &detail, &win, &win, leaf, last, &[],
-        &Default::default(), 0, false);
+    crate::browse_limits::step_cache_meter(app, 0, len, None, &fast, &detail, &win, &win, leaf, last, &[],
+        &Default::default(), 0, false, &crate::RotState::new(true));
 }
 /// The photo view with three previews behind and three ahead, all prepared: "Cache: behind 3/3, ahead 3/3".
 const PHOTO: LibraryMeter = LibraryMeter { above: (3, 3), below: (3, 3), drawn: (0, 0) };

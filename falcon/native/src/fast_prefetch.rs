@@ -186,12 +186,12 @@ pub(crate) fn costly_prefetch_window(full: (usize, usize)) -> (usize, usize) {
 ///
 /// Cost is ≤ `full.0 + full.1` classifier calls per tick (~140 worst case, each a slice index + a
 /// match) — the meter itself already does that many `HashMap` probes.
-pub(crate) fn meter_attempted<F: Fn(usize) -> bool>(
+pub(crate) fn meter_attempted<F: FnMut(usize) -> bool>(
     full: (usize, usize),
     win: (usize, usize),
     c: usize,
     len: usize,
-    costly: F,
+    mut costly: F,
 ) -> (usize, usize) {
     let ahead = (1..=full.0.min(len.saturating_sub(1).saturating_sub(c)))
         .filter(|&k| !costly(c + k) || prefetch_admits(c + k, c, win))

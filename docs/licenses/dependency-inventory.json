@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "tool": "cargo-about 0.9.2",
-  "lock_sha256": "c89917a5c63fd994b23516237209493bbb7f1f45cd3a4f24c1f8f2981b9e34c4",
+  "lock_sha256": "a5f6b2f9dda1dfebd195bd0e412cb0bc5646b40471ff28be43e891837160ffd1",
   "text_hash_format": "UTF-8, LF line endings",
   "project_inputs": {
     "falcon/Cargo.toml": "5cb2cdf90e4e170dcadaa71a11de3f566138c3f243a20d5a8b5afe9f24185e5e",
@@ -11,7 +11,7 @@
     "falcon/crates/falcon-gpu/Cargo.toml": "6be3ffaf6dfd3d45e27c5535eea4ff1403290746818352b278a2078ca67cafc4",
     "falcon/crates/falcon-hwdec/Cargo.toml": "584810e6e132fbbf13b55a38101511e4aef65095e4ec0d616dde2c6d3361a97e",
     "falcon/crates/falcon-nvjpeg/Cargo.toml": "badca3289803b7858a364712c86fe2e2fb0a09ee42ad0313376059df6169f6a7",
-    "falcon/native/Cargo.toml": "614266cdd92c5263f5f726dd89984bc3fc67d23c57260bcc29e1e75e971f6f45",
+    "falcon/native/Cargo.toml": "ed44aba37e01b88acea276e4509ffe72ff02e5fa901e2aab6ffa5201bb43c64b",
     "falcon/native/platform-tests/Cargo.toml": "93b401798e56d130f9f8a522de4f1f28a16b99cad3f9fb761e1133bcd86c6c60",
     "falcon/native/ui/Cargo.toml": "1ec9f6b4817ed527e994e1cb21a3a4cb97ea574aa9fdb168efe9164e7a441c94",
     "falcon/vendor/femtovg/Cargo.toml": "73df5722fea0b199007a6a73510918b3cab19a954f0742620fd0e9088568bdda",
@@ -895,7 +895,7 @@
     },
     {
       "name": "falcon-native",
-      "version": "2.0.1",
+      "version": "2.0.2",
       "declared": "Apache-2.0",
       "selected": [
         "Apache-2.0"
@@ -3544,5 +3544,5 @@
       ]
     }
   ],
-  "notices_sha256": "19102c6c6bd7e2a4716a14bdd5ce31203e44ca11fcc3b526d1912868b1553c99"
+  "notices_sha256": "9807fcce2a51e572a773f48c28bba8712be7cf54b58970b8f11a0fe132d2a068"
 }

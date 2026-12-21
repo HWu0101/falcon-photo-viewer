@@ -174,6 +174,9 @@ impl Read for Extent<'_> {
         }
         let n = self.len.saturating_sub(self.at).min(out.len() as u64) as usize;
         if n == 0 { return Ok(0); }
+        // A streamed JPEG refills inside the decoder. Separate its I/O from CPU time
+        // in the existing optional stage breakdown, including waits on shared storage.
+        let _io = crate::stage_timing::begin(crate::stage_timing::Part::CodecIo);
         self.file.seek(SeekFrom::Start(self.at))?;
         let n = self.file.read(&mut out[..n])?;
         self.at += n as u64;

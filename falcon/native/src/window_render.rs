@@ -134,7 +134,6 @@ struct Local {
     last_cloud_sweep: RefCell<Instant>,
     last_restore_t: Cell<Option<Instant>>,
     vram_restore_mem_t: Cell<support::VramRestoreMemory>,
-    drain_buf: RefCell<VecDeque<Decoded>>,
     det_last_nav: Cell<(usize, Instant, bool)>,
     det_nav_rate: Cell<f32>,
     eff_win: Cell<(usize, usize)>,
@@ -208,11 +207,6 @@ impl State {
         // and how many of those restores the card answered with another OOM inside their own band.
         let last_restore_t: Cell<Option<Instant>> = Cell::new(None);
         let vram_restore_mem_t: Cell<support::VramRestoreMemory> = Cell::new(Default::default());
-        // Decoded-but-not-yet-uploaded fast frames. A folder-open / filmstrip-jump can deliver dozens of
-        // decoded frames in one tick; uploading them ALL (a GPU texture each) stalls render to ~10 fps.
-        // We drain the channel into here, then upload a BOUNDED number per tick (smooth), and the
-        // prefetch treats buffered ids as in-progress so it never re-requests them.
-        let drain_buf: RefCell<VecDeque<Decoded>> = RefCell::new(VecDeque::new());
         // U1: ids currently in flight on the upload thread — prefetch/readiness treat them as in-progress;
         // the drain (or a Failed reply) always clears them (stamped, replied, retryable). v0.8.26 (§64):
         // this set lives in FastTier now — reached via `fast_t.uploading`. v0.8.30 (§64): the DETAIL upload
@@ -309,7 +303,6 @@ impl State {
             last_cloud_sweep,
             last_restore_t,
             vram_restore_mem_t,
-            drain_buf,
             det_last_nav,
             det_nav_rate,
             eff_win,
@@ -1287,7 +1280,7 @@ fn vram_recovery(
         let roi_base = frame.shared.render.cells.roi_base;
         let last_restore_t = &local.last_restore_t;
         let vram_restore_mem_t = &local.vram_restore_mem_t;
-        let drain_buf = &local.drain_buf;
+        let drain_buf = &frame.shared.thumbnails.fast.drain_buf;
         let fast_budget_t = &frame.shared.render.cells.fast_budget;
         let detail_budget_t = &frame.shared.render.cells.detail_budget;
         let detail_cap_t = &frame.shared.render.cells.detail_cap;
@@ -1340,7 +1333,7 @@ pub(crate) fn publish_posture(
         let c = view.current;
         let len = view.len;
         let local = frame.shared.render.local();
-        let drain_buf = &local.drain_buf;
+        let drain_buf = &frame.shared.thumbnails.fast.drain_buf;
         let det_sent = &frame.shared.render.cells.detail.sent;
         let parked_full = &local.parked_full;
         let panel_vp_seen = &local.panel_vp_seen;
@@ -1601,9 +1594,8 @@ fn upload_fast(
         let c = view.current;
         let len = view.len;
         let gen_now = view.generation;
-        let local = frame.shared.render.local();
         let upload_job_tx = &frame.shared.render.cells.upload_job_tx;
-        let drain_buf = &local.drain_buf;
+        let drain_buf = &frame.shared.thumbnails.fast.drain_buf;
         let fast_super_t = &frame.shared.render.cells.fast_super;
         let rot_t = &frame.shared.photos.rot;
         let fast_t = &frame.shared.thumbnails.fast;
@@ -1870,6 +1862,7 @@ pub(crate) fn arm_prime(
         // through an active scrub and only rebalances to symmetric once stopped.
         let split_ahead =
             momentum_split_ahead(now, c, gen_now, moving, vel_gen, vel_c, vel_t, scrub_vel, split_committed);
+        frame.shared.thumbnails.fast.camera.velocity.set(if moving { scrub_vel.get() } else { 0.0 });
         // v0.8.111 (lever 3): arm the open-priming hold on every folder land — the generation is the
         // signal, so the boot scan and every swap get it without a second latch. Then ask whether it
         // still holds: the DISPLAYED shot's full-res decode being underway ends it, and so does
@@ -2230,7 +2223,7 @@ fn prefetch_fast(
         let local = frame.shared.render.local();
         let upload_job_tx = &frame.shared.render.cells.upload_job_tx;
         let l2_hits = &local.l2_hits;
-        let drain_buf = &local.drain_buf;
+        let drain_buf = &frame.shared.thumbnails.fast.drain_buf;
         let eff_win = &local.eff_win;
         let pf_win = &local.pf_win;
         let meter_win = &local.meter_win;
@@ -2963,7 +2956,7 @@ fn perf_log(
         let local = frame.shared.render.local();
         let fast_uploads = &local.fast_uploads;
         let l2_hits = &local.l2_hits;
-        let drain_buf = &local.drain_buf;
+        let drain_buf = &frame.shared.thumbnails.fast.drain_buf;
         let eff_win = &local.eff_win;
         let pf_win = &local.pf_win;
         let fast_budget_t = &frame.shared.render.cells.fast_budget;

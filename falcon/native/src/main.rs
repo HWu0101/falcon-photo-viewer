@@ -2877,7 +2877,7 @@ fn run_fast_in(ctx: &FastWorkerCtx, requested: usize, regime_at_pop: u32, local_
         // hit or a supersession ends the job before the main-image decode.
         let saved = {
             let mut pump = ctx.pump.0.lock().unwrap_or_else(|e| e.into_inner());
-            if pump.list.0 == live_gen { pump.deferred.remove(&here) } else { None }
+            if pump.list.0 == live_gen { pump.deferred.remove(&here).map(|(job, _)| job) } else { None }
         };
         // v1.0.0-rc (FIX 2026-09-07): ONE predicate, and it knows about the hover preview.
         // The chase-latest skip is the PREFETCH WINDOW's rule; the hover preview's ask is far
@@ -2897,8 +2897,9 @@ fn run_fast_in(ctx: &FastWorkerCtx, requested: usize, regime_at_pop: u32, local_
             // The photo's id is read in the same lock: the list, its ids and the generation belong
             // together, and what this job keeps or looks up for the photo is kept under that id.
             let g = gen_at_pop;
-            let dim = ctx.scrub_dim_atomic.load(Ordering::Relaxed);
-            let sup = ctx.fast_super.load(Ordering::Relaxed);
+            let demand = ctx.preview_demand(here);
+            let dim = demand.dim;
+            let sup = demand.sup;
             if let Some(shot) = snap.get(idx) {
                 if stale && (!camera_view::eligible(shot) || ctx.raw_mode.load(Ordering::Relaxed) && shot.has_raw) {
                     return false;
@@ -3140,8 +3141,20 @@ fn run_fast_in(ctx: &FastWorkerCtx, requested: usize, regime_at_pop: u32, local_
                         job.run(|| falcon_decode::first_picture::while_sharing(shot, long, cap, offer));
                         if job.request.stop().load(Ordering::Acquire) { return false; }
                     }
-                    deferred = Some(job);
+                    deferred = Some((job, demand));
                     return false;
+                }
+                // Only main-picture work measures JPEG pressure. Camera hits and memory
+                // deferrals returned above. Never wait for a permit with working room held.
+                let mut jpeg = None;
+                if let Some((worker, gen, place, _)) = camera_request {
+                    let explicit = support::fast_frame_exempt(place,
+                        !local_only || place == ctx.cur_atomic.load(Ordering::Relaxed),
+                        ctx.hover_ask.load(Ordering::Relaxed));
+                    let Some(start) = worker.start_main(gen, width, explicit, place, &job.request.stop()) else {
+                        return false;
+                    };
+                    jpeg = Some(start);
                 }
                 let decoded = if let Some(cap) = first_cap {
                     job.request.follow_visible(&ticket, priority);
@@ -3151,6 +3164,9 @@ fn run_fast_in(ctx: &FastWorkerCtx, requested: usize, regime_at_pop: u32, local_
                     job.run(|| browse_frame_or_superseded(shot, ask.0, ask.1, Lane::Fast))
                 };
                 if job.request.stop().load(Ordering::Acquire) { return false; }
+                if let Some(start) = jpeg {
+                    start.finish(matches!(decoded, Ok(Some(_))));
+                }
                 drop(job);
                 if let Ok(None) = decoded {
                     // ABORTED mid-grid. The obligation here is short and it is all
@@ -3504,7 +3520,28 @@ fn preview_position(p: &Pump, current: usize, hover: i64) -> Option<usize> {
         id == current || !p.local_only_q.contains(&id), hover))
 }
 
+/// A deferred job can be waiting on a price for a larger decode. Let a worker
+/// re-price it after a resize or mode change, without file access under the queue lock.
+#[derive(PartialEq, Eq)]
+pub(crate) struct PreviewDemand {
+    dim: u32,
+    sup: bool,
+    detail: u32,
+    raw: bool,
+    camera: Option<(bool, bool)>,
+}
+
 impl FastWorkerCtx {
+    fn preview_demand(&self, idx: usize) -> PreviewDemand {
+        PreviewDemand {
+            dim: self.scrub_dim_atomic.load(Ordering::Relaxed),
+            sup: self.fast_super.load(Ordering::Relaxed),
+            detail: self.detail_dim.load(Ordering::Relaxed),
+            raw: self.raw_mode.load(Ordering::Relaxed),
+            camera: self.camera.as_ref().map(|w| w.sampling_state(idx)),
+        }
+    }
+
     fn preview_position(&self, p: &Pump, restricted: bool, width: usize) -> Option<usize> {
         let current = self.cur_atomic.load(Ordering::Relaxed);
         let hover = self.hover_ask.load(Ordering::Relaxed);
@@ -3514,9 +3551,9 @@ impl FastWorkerCtx {
         }
         p.queue.iter().position(|&id| {
             let explicit = support::fast_frame_exempt(id, id == current || !p.local_only_q.contains(&id), hover);
-            (!restricted || explicit) && p.deferred.get(&id).is_none_or(|j| {
+            (!restricted || explicit) && p.deferred.get(&id).is_none_or(|(j, demand)| {
                 j.request.set_priority(work_room::Priority::frame(id == current, explicit));
-                j.request.ready(width)
+                j.request.ready(width) || *demand != self.preview_demand(id)
             })
         })
     }

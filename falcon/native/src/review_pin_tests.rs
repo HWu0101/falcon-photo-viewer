@@ -2174,13 +2174,13 @@ fn the_sharp_bar_fills_at_rest_after_a_backward_step() {
     let rig = Sharp::new(3_339, c);
     rig.nav_dir.set(-1);
     let last = crate::browse_limits::MeterLast::default();
-    let fast = RefCell::new(crate::tick::FastCache::default());
+    let fast = crate::FastTier::new();
     let win = Cell::new((95, 47));
     let window = crate::render_prefetch::SharpWindow::new(c, rig.shots.len(), rig.nav_dir.get(), 16, 2, 18);
     let read = |window: &crate::render_prefetch::SharpWindow| {
         let m = crate::browse_limits::step_cache_meter(
             &app, c, rig.shots.len(), Some(window), &fast, &rig.detail.cache, &win, &win,
-            "", &last, &rig.shots, &rig.cloud, 1, false,
+            "", &last, &rig.shots, &rig.cloud, 1, false, &crate::RotState::new(true),
         ).unwrap();
         (m.before, m.after)
     };
@@ -2228,16 +2228,16 @@ fn the_cache_meter_counts_the_lists_neighbours_while_pinned() {
     let app = boot(1400.0, 900.0);
     let shots = photos(2_000);
     let list: Vec<usize> = (0..40).map(|i| i * 50).collect();
-    let cache: RefCell<crate::tick::FastCache> = RefCell::new(Default::default());
+    let fast = crate::FastTier::new();
     for i in [350, 400, 450, 500, 550, 600, 650, 700] {
-        cache.borrow_mut().insert(i, ready_frame());
+        fast.cache.borrow_mut().insert(i, ready_frame());
     }
     let detail: RefCell<crate::tick::DetailCache> = RefCell::new(Default::default());
     let (eff_win, meter_win) = (Cell::new((4usize, 3usize)), Cell::new((4usize, 3usize)));
     let notes: support::CloudNotes = Mutex::new(HashSet::new());
     let read = |app: &ui::MainWindow| {
         let last = crate::browse_limits::MeterLast::default();
-        crate::browse_limits::step_cache_meter(app, 500, 2_000, None, &cache, &detail, &eff_win, &meter_win, "", &last, &shots, &notes, 1, false);
+        crate::browse_limits::step_cache_meter(app, 500, 2_000, None, &fast, &detail, &eff_win, &meter_win, "", &last, &shots, &notes, 1, false, &crate::RotState::new(true));
         app.get_cache_meter_tip().to_string()
     };
     assert_eq!(read(&app), "Cache: behind 0/3, ahead 0/4", "nothing pinned: the folder's neighbours are not ready");

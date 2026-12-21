@@ -49,6 +49,10 @@ impl Rendition {
 
 /// Only a finished JPEG can have a camera rendition that counts as final.
 /// Temporary-only offers are independent of this permission.
+pub(crate) fn uses_camera(s: &Shot, raw: bool) -> bool {
+    eligible(s) && !(raw && s.has_raw)
+}
+
 pub(crate) fn eligible(s: &Shot) -> bool {
     s.has_jpg && s.sniffed.unwrap_or(s.kind) == SrcKind::Jpeg
 }
@@ -150,8 +154,12 @@ impl Policy {
     }
 }
 
+mod pressure;
+use pressure::JpegPressure;
+
 #[derive(Default)]
 pub(crate) struct Dispatch {
+    pressure: JpegPressure,
     gen: u64,
     policy: Policy,
     main: HashSet<usize>,
@@ -189,6 +197,15 @@ impl LandingPolicy {
 }
 
 impl Dispatch {
+    // An evicted first picture still needs the larger copy. Keep this decision
+    // identical for pressure admission and dispatch to the JPEG worker.
+    fn needs_main(&self, i: usize, entry: Option<&FastEntry>) -> bool {
+        match entry {
+            Some(e) => e.rendition.source().is_some() || !self.wants_stored(i, e.turns),
+            None => self.stored.get(&i).is_some_and(|&(_, _, turns)| !self.wants_stored(i, turns)),
+        }
+    }
+
     fn wants_stored(&self, i: usize, turns: u8) -> bool {
         let p = self.policy;
         if p.allowance == 0 || p.displayed(i) && !p.fit || self.deferred.contains(&i) {
@@ -230,6 +247,11 @@ impl Worker {
         let main = s.main.contains(&idx);
         let probe = !main && !s.miss.contains(&idx) && (!p.displayed(idx) || p.fit);
         Some((p, probe, main && p.sharp_at_rest(idx)))
+    }
+
+    pub(crate) fn sampling_state(&self, idx: usize) -> (bool, bool) {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (s.policy.ultra, s.main.contains(&idx) && s.policy.sharp_at_rest(idx))
     }
 
     pub(crate) fn displayed(&self, gen: u64, idx: usize) -> bool {
@@ -303,6 +325,7 @@ impl Policy {
 #[derive(Default)]
 pub(crate) struct CameraViews {
     policy: Cell<Policy>,
+    pub(crate) velocity: Cell<f32>,
     dispatch: Arc<Mutex<Dispatch>>,
 }
 
@@ -365,6 +388,7 @@ impl CameraViews {
         let mut s = self.dispatch.lock().unwrap_or_else(|e| e.into_inner());
         if s.gen != gen {
             s.gen = gen;
+            s.pressure = Default::default();
             s.main.clear();
             s.resident.clear();
             s.miss.clear();
@@ -372,6 +396,12 @@ impl CameraViews {
             s.stored.clear();
             s.deferred.clear();
         }
+        if policy.fit && s.policy.fit && s.stored.len() >= 8
+            && (policy.stage_px[0] > s.policy.stage_px[0] || policy.stage_px[1] > s.policy.stage_px[1])
+        {
+            s.pressure.grew(std::time::Instant::now());
+        }
+        s.pressure.retarget(policy.stage, policy.hover);
         s.policy = policy;
     }
 
@@ -391,20 +421,9 @@ impl CameraViews {
         s.main.retain(|i| inflight.contains(i));
         s.resident.retain(|i| inflight.contains(i));
         for &i in indices {
-            if let Some(e) = cache.get(&i) {
-                s.resident.insert(i);
-                if e.rendition.source().is_some() || !s.wants_stored(i, e.turns) {
-                    s.main.insert(i);
-                }
-            } else if s
-                .stored
-                .get(&i)
-                .is_some_and(|&(_, _, turns)| !s.wants_stored(i, turns))
-            {
-                // A temporary first frame can be evicted before its replacement runs.
-                // Finish the ordinary decode rather than reading and evicting it in a loop.
-                s.main.insert(i);
-            }
+            let entry = cache.get(&i);
+            if entry.is_some() { s.resident.insert(i); }
+            if s.needs_main(i, entry) { s.main.insert(i); }
         }
     }
 
@@ -437,6 +456,19 @@ impl CameraViews {
         p.window = [win.width, win.height];
         p.hover = shown;
         self.policy.set(p);
+    }
+
+    /// Count a neighbour at browsing quality, never at the hover card's smaller size.
+    /// A temporary picture can become sufficient after shrinking, so recheck its fit.
+    pub(crate) fn browse_ready(&self, idx: usize, entry: &FastEntry, turns: u8, camera: bool) -> bool {
+        if entry.turns != turns { return false; }
+        let policy = self.policy.get();
+        if entry.rendition.source().is_some() {
+            camera && policy.covers(idx, entry, false)
+        } else {
+            (!camera || policy.sampling_matches(idx, entry.rendition))
+                && crate::l2::dim_satisfies(entry.dim, policy.request)
+        }
     }
 
     pub(crate) fn stage(&self, idx: usize, cache: &FastCache) -> Option<(Image, bool)> {

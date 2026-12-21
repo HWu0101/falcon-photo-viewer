@@ -163,9 +163,9 @@ pub(crate) fn fast_peek(
     Some((e.img.clone(), e.w, e.h))
 }
 
-/// F4: missing frames precede stale upgrades. Within each class, displayed frames go first.
-/// Compare the fraction each speculative frame would fill on its side, rank / target, by
-/// cross-multiplying. Equal fractions favor the larger side, then ahead when the sizes tie.
+/// Always serve the displayed photos first. Inside the near part of each side, a missing
+/// picture and an upgrade compete by the same directional rank. Farther away, first pictures
+/// still beat upgrades so a resize cannot starve the incoming end of the strip.
 #[inline]
 fn fast_prefetch_key(
     place: usize, here: usize, is_upgrade: bool, displayed: bool, rank: usize,
@@ -173,11 +173,14 @@ fn fast_prefetch_key(
 ) -> (bool, bool, usize, bool, bool, usize) {
     let distance = place.abs_diff(here);
     if displayed {
-        return (is_upgrade, false, distance, false, place > here, 0);
+        return (false, is_upgrade, distance, false, place > here, 0);
     }
     let is_behind = place < here;
     let (side, other) = if is_behind { (behind, ahead) } else { (ahead, behind) };
-    (is_upgrade, true, rank * other.max(1), side < other, is_behind, distance)
+    // About one eighth of the runway, with a small floor for short lists. Both sides
+    // shrink and grow with the existing momentum split, including on a reversal.
+    let near = side.div_ceil(8).clamp(2, 12);
+    (true, is_upgrade && rank > near, rank * other.max(1), side < other, is_behind, distance)
 }
 
 /// Refill the fast-tier preview window around `current` with one request per photo. Follow the cache
@@ -376,6 +379,8 @@ pub(crate) fn step_prefetch_fast(
     };
     // V5: empty folder → nothing to prefetch. Without this the [lo..=hi] window still spans index 0
     // (hi clamps to len-1 = 0), queueing a doomed index-0 decode every tick that the pool discards.
+    let mut skipped = fast.meter_skipped.borrow_mut();
+    skipped.clear();
     if len == 0 {
         // No shots, so nothing genuinely costly — and `cap_eff` must still be written on EVERY tick,
         // including this exit, because an instrument that names a cap must name the one in force.
@@ -493,9 +498,9 @@ pub(crate) fn step_prefetch_fast(
         // narrowed. Narrowing it would evict already-decoded HEIC frames, so a step backwards would
         // pay a multi-second decode for a frame the app had just thrown away. What narrows is the
         // DECODE runway below, and only for shots whose format is costly.
-        // v0.8.196 (WAVE 2, §A): …and while the posture is engaged that window follows the RATE
-        // rather than the format — 1.5 s of browsing ahead, 0.5 s behind, at the ceiling this box is
-        // actually sustaining. `support::efficiency_runway_window` is where the two are reconciled,
+        // In an efficiency mode the decode window also follows the browsing rate. Balanced
+        // targets two seconds ahead and half a second behind, within the mode's limits.
+        // `support::efficiency_runway_window` is where the two are reconciled,
         // and it can never widen a window that genuinely carries a costly format: the `any_genuine`
         // term below is the pre-round `is_costly` predicate's own right-hand side, asked over the
         // window once. (Folder-grain, like `pf_win`'s own `any()` directly below and for the same
@@ -605,7 +610,13 @@ pub(crate) fn step_prefetch_fast(
             // snapshot. `pf_win`'s folder-grain `any()` above is right for the log field and wrong
             // here — see `support::meter_attempted`.
             // A5: counted along the lane (its places and its length), each place judged by its photo.
-            meter_win.set(support::meter_attempted((pa, pb), costly_win, here, lane.len(), |place| is_costly(lane.photo(place))));
+            meter_win.set(support::meter_attempted((pa, pb), costly_win, here, lane.len(), |place| {
+                let costly = is_costly(lane.photo(place));
+                if costly && !support::prefetch_admits(place, here, costly_win) {
+                    skipped.insert(place);
+                }
+                costly
+            }));
         }
         let buffered: HashSet<usize> = drain_buf.borrow().iter().map(|d| d.id).collect();
         let uploading = fast.uploading.borrow(); // U1: in flight on the upload thread = in progress
@@ -647,16 +658,19 @@ pub(crate) fn step_prefetch_fast(
         let available = support::meter_available((pa, pb), meter_win.get(), here, lane.len());
         let (ahead, behind) = available.unwrap_or_default();
         let noted = support::cloud_noted_in(cloud, gen_now, shots, support::ReadTier::Fast, window());
-        let cached = |i| cache.contains_key(&i);
+        let uses_camera = |i: usize| shots.get(i).is_some_and(|s| crate::camera_view::uses_camera(s, rot.raw_mode.get()));
+        let cached = |i: usize| cache.get(&i).is_some_and(|e|
+            fast.camera.browse_ready(i, e, rot.effective_from(i, false), uses_camera(i)));
+        let admitted_place = |place: &usize| !skipped.contains(place);
         let ahead_target = if noted.is_empty() {
             ahead
         } else {
-            support::meter_side((1..=ahead).map(|k| lane.photo(here + k)), cached, &noted).0
+            support::meter_side((here+1..=hi).filter(admitted_place).take(ahead).map(|at| lane.photo(at)), cached, &noted).0
         };
         let behind_target = if noted.is_empty() {
             behind
         } else {
-            support::meter_side((1..=behind).map(|k| lane.photo(here - k)), cached, &noted).0
+            support::meter_side((lo..here).rev().filter(admitted_place).take(behind).map(|at| lane.photo(at)), cached, &noted).0
         };
         let in_decode_runway = |place, i| !is_costly(i) || support::prefetch_admits(place, here, costly_win);
         let behind_ready = || {
@@ -666,7 +680,10 @@ pub(crate) fn step_prefetch_fast(
                 .filter(|&place| in_decode_runway(place, lane.photo(place)))
                 .take(behind)
                 .map(|place| lane.photo(place))
-                .all(|i| cached(i) || noted.contains(&i) || !can_prepare(i))
+                .all(|i| noted.contains(&i) || !can_prepare(i) || cached(i)
+                    // Eco can intentionally leave ordinary size upgrades until later.
+                    || eff.quiet && cache.get(&i).is_some_and(|e|
+                        e.turns == rot.effective_from(i, false) && e.rendition.source().is_none()))
         };
         // A collapsed window has no reading, so a pause cannot use up the step's priority.
         if preview_priority.behind_first() && available.is_some() && behind_ready() {
@@ -693,6 +710,7 @@ pub(crate) fn step_prefetch_fast(
         let extra_halves = outside_kept.into_iter().chain(off_lane)
             .map(|i| (i, lane.place(i).unwrap_or(here), 0));
         let mut camera_tags = Vec::new();
+        let mut stale_upgrades = HashSet::new();
         let mut wanted: Vec<_> = ranked_window
             .chain(extra_halves)
             // The same ordered wanted list feeds RAM and the pool. "Behind first" is an order, not a
@@ -717,9 +735,13 @@ pub(crate) fn step_prefetch_fast(
                 // (the fast tier is the JPG even in RAW mode). Asking `effective` here meant that
                 // the moment a RAW-mode full-res landed with a disagreeing RAW tag, every cached
                 // fast frame for that shot read stale and re-decoded.
-                let class = if shots.get(i).is_some_and(|s| crate::camera_view::eligible(s) && !(rot.raw_mode.get() && s.has_raw)) {
+                let class = if uses_camera(i) {
                     fast.camera.class(i, cache.get(&i), scrub_dim, rot.effective_from(i, false))
-                } else { fast_want_class(cache.get(&i), scrub_dim, rot.effective_from(i, false)) };
+                } else {
+                    // In RAW mode the JPEG partner's embedded preview cannot serve the stage.
+                    fast_want_class(cache.get(&i).filter(|e| e.rendition.source().is_none() || e.rendition.rough()),
+                        scrub_dim, rot.effective_from(i, false))
+                };
                 // A resize or a rest can change whether the very same texture is waiting
                 // for replacement. The RAM store evicts that temporary class first; the preview cache does so
                 // only inside the window (`render_upload::evict_fast_window_aware`).
@@ -740,6 +762,10 @@ pub(crate) fn step_prefetch_fast(
                     c_serves.set(class.is_none() || in_hand);
                 }
                 let is_upgrade = class?;
+                // The Eco hold is based on what the picture needs, independent of sort rank.
+                if eff.quiet && is_upgrade && cache.get(&i).is_some_and(|e| e.rendition.source().is_none()) {
+                    stale_upgrades.insert(i);
+                }
                 let ahead_waits = behind_first && place > here && !displayed(i);
                 (!in_hand && can_prepare(i))
                     .then(|| ((ahead_waits, fast_prefetch_key(place, here, is_upgrade, displayed(i), rank, targets)), i))
@@ -751,41 +777,9 @@ pub(crate) fn step_prefetch_fast(
             cache.update_at(i, |entry| entry.rendition = tag);
             l2.borrow_mut().retag_camera(i, tag);
         }
-        // F4 priority: fresh-missing frames block DISPLAY, so they sort ahead of stale-
-        // upgrades (already showing a soft stand-in) — upgrades only take LEFTOVER pool capacity. With
-        // "behind first" on, this holds within each side: every photo behind sorts before every photo ahead
-        // that is not on screen. The
-        // pool queue below is rebuilt from this order every tick (`p.clear_queue()` then push in
-        // order), so it preserves this priority among the admitted requests. When stopped, the
-        // current shot's sharpness is owned by the detail tier, so a distance-0 upgrade needn't
-        // outrank anything here. (Pre-F4: half the pool re-sharpened frames BEHIND a fast forward
-        // browse right after a maximize → the measured 0→8→17→8 fps oscillation.)
+        // A temporary camera picture is visible but may still say Loading. Keep it
+        // on screen while its replacement moves ahead of distant background requests.
         wanted.sort_by_key(|&(key, _)| key);
-        // ── v0.8.195 (EFFICIENCY MODE, consumer 5): WHICH ASKS ARE THE GROW RE-DECODE ──────────
-        //
-        // A STALE-UPGRADE is an index whose cached frame still displays but whose decode bucket no
-        // longer satisfies the live want — which, given a shrink keeps a strict quality superset and
-        // a tier flip clears both caches outright, is precisely the post-GROW sweep
-        // (`step_adaptive_res`'s "grow, stale kept for re-decode"). Those frames are already on
-        // screen, image-fit upscaled and slightly soft; re-decoding the whole window to sharpen
-        // them is the single most deferrable thing the fast tier does.
-        //
-        // CAPTURED HERE, SUPPRESSED AT THE ASK. The set is built off the classifier's own answer,
-        // and the ask is filtered below beside the gesture hold and the upload backpressure — which
-        // means the MARKING is untouched (`fast_want_class` still answers `Some(true)`, the entry
-        // still reads stale, `pf-diag` below still reports what the prefetcher WANTS) and only the
-        // DISPATCH is held. That shape is the whole L43 story for this cut: disengage and the very
-        // next tick rebuilds the identical want set and re-sharpens through the ordinary path, with
-        // no re-scan, no invalidation pass and no machinery to stand down. It is also why L45 does
-        // not bite: nothing about the present/dedup records changes, because nothing was produced
-        // and nothing was recorded.
-        // (Round 2a: Power saver's cut, as it was Efficiency mode's; Balanced does not hold it.)
-        let stale_upgrades: HashSet<usize> = if eff.quiet {
-            wanted.iter().filter(|&&((_, (up, ..)), i)| up &&cache.get(&i).is_none_or(|e| e.rendition.source().is_none()))
-                .map(|&(_, i)| i).collect()
-        } else {
-            HashSet::new()
-        };
         let wanted: Vec<usize> = wanted.into_iter().map(|(_, i)| i).collect();
         // Churn forensics (FALCON_TICK_PROF only, ≤1 Hz): WHAT does the prefetcher still want?
         // A steady-state non-empty wanted-set = the perpetual decode loop — this names the ids.
@@ -884,6 +878,7 @@ pub(crate) fn step_prefetch_fast(
                 let hit = l2
                     .borrow()
                     .browsing_entry(i, bucket)
+                    .filter(|e| e.rendition.source().is_none() || e.rendition.rough() || uses_camera(i))
                     .filter(|e| cache.get(&i).is_none_or(|resident| {
                         if resident.rendition.rough() != e.rendition.rough() {
                             return resident.rendition.rough();
@@ -940,6 +935,12 @@ pub(crate) fn step_prefetch_fast(
                 });
             }
         }
+        // RAM can serve the full kept window. For decoding, skip the same places
+        // the meter excluded before they can spend every JPEG slot and then fail
+        // final admission. Keep explicit requests, including off-lane Compare halves.
+        if !skipped.is_empty() {
+            pool_wanted.retain(|&i| exempt(i) || lane.place(i).is_none_or(|at| admitted_place(&at)));
+        }
         let (m, cv) = &*fast.pump; // v0.8.26 (§64): deref the Arc to the (Mutex, Condvar) tuple
         let mut p = m.lock().unwrap_or_else(|e| e.into_inner());
         // v0.8.111: the COSTLY-decode share of the pool, enforced HERE rather than in the workers.
@@ -976,6 +977,7 @@ pub(crate) fn step_prefetch_fast(
         // dispatch decision.
         let mut ready = pool_wanted;
         ready.retain(|i| !p.inflight.contains(i));
+        fast.camera.pace_jpegs(&mut ready, shots, &cache, exempt, &lane, &p.inflight, costly_cap);
         let inflight_costly = p.costly_count() - usize::from(p.costly_inflight.contains(&c));
         // 2026-10-26 (round 2a): the pause while the on-screen photo's full-resolution decode is
         // pending (`interactive_busy`) holds for everything Performance pauses for and for all of
@@ -1026,7 +1028,7 @@ pub(crate) fn step_prefetch_fast(
         }
         // A separate first picture can be in transit while another worker
         // still owes us the proper size. Keep that subscription through upload.
-        deferred.retain(|i,job| p.queue.contains(i) || ((buffered.contains(i)
+        deferred.retain(|i,(job,_)| p.queue.contains(i) || ((buffered.contains(i)
             || fast.uploading.borrow().contains(i)) && (job.request.sharing_bands() || job.request.has_output())));
         p.deferred = deferred;
         fast.camera.schedule_queue(&p.queue, &p.inflight, &cache);
@@ -1672,15 +1674,13 @@ mod momentum_tests {
 mod prefetch_priority_tests {
     use super::*;
 
-    /// F4: a FRESH-MISSING frame (no cache entry — the stage shows blur there) must out-prioritise a
-    /// STALE-UPGRADE (already displaying, merely soft), even when the upgrade is far nearer. This is
-    /// the exact case that oscillated fps right after a first maximize.
+    /// A far upgrade still cannot crowd out a first picture at the edge of the runway.
     #[test]
-    fn fresh_missing_outranks_upgrade_even_when_farther() {
+    fn distant_upgrades_leave_space_for_first_pictures() {
         let c = 100;
-        let missing_far = fast_prefetch_key(110, c, false, false, 10, (40, 10));
-        let upgrade_near = fast_prefetch_key(101, c, true, false, 1, (40, 10));
-        assert!(missing_far < upgrade_near, "fresh-missing@10 must sort before upgrade@1");
+        let key = |d, up| fast_prefetch_key(c + d, c, up, false, d, (40, 10));
+        assert!(key(1, true) < key(10, false));
+        assert!(key(10, false) < key(6, true));
     }
 
     /// Within each class, aim for the nearest photo on each side. Break equal fractions by size.
@@ -1694,14 +1694,14 @@ mod prefetch_priority_tests {
         assert!(key(99, false) < key(105, false));
     }
 
-    /// Sorting a mixed set preserves the missing-frame priority as well as the cache-bar order.
+    /// Visible first, then directional shares, leaving distant upgrades until last.
     #[test]
     fn mixed_set_partitions_missing_then_upgrades() {
         let c = 50;
         let mut items = vec![(60usize, true), (48, false), (51, true), (55, false), (50, false)];
         items.sort_by_key(|&(i, up)| fast_prefetch_key(i, c, up, i == c, i.abs_diff(c), (40, 10)));
         let order: Vec<usize> = items.into_iter().map(|(i, _)| i).collect();
-        assert_eq!(order, vec![50, 55, 48, 51, 60]);
+        assert_eq!(order, vec![50, 51, 55, 48, 60]);
     }
 
     /// The filter's contract, pinned via `fast_want_class`: an equal-or-larger-bucket resident entry
@@ -3414,8 +3414,8 @@ mod pool_posture_enqueue_tests {
             assert!(missing.is_empty(), "split {split}: never prepared: {missing:?}");
             assert!(prepared.is_subset(&want), "split {split}: nothing outside the kept window: {prepared:?}");
             let reading = crate::browse_limits::step_cache_meter(
-                &app, 100, shots.len(), None, &rig.fast.cache, &RefCell::new(Default::default()),
-                &rig.eff_win, &rig.meter_win, "", &Default::default(), &shots, &rig.cloud, 1, false,
+                &app, 100, shots.len(), None, &rig.fast, &RefCell::new(Default::default()),
+                &rig.eff_win, &rig.meter_win, "", &Default::default(), &shots, &rig.cloud, 1, false, &rig.rot,
             ).unwrap();
             assert_eq!((reading.before, reading.after), ((kept.1, kept.1), (kept.0, kept.0)));
             assert_eq!(app.get_cache_meter_tip().as_str(), format!("Cache: behind {0}/{0}, ahead {1}/{1}", kept.1, kept.0));

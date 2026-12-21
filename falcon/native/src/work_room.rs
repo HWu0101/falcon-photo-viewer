@@ -65,6 +65,7 @@ static HEADS: LazyLock<Mutex<Heads>> = LazyLock::new(Default::default);
 pub(crate) struct Plan {
     pub cost: Cost,
     pub source_long: Option<u32>,
+    priced_long: u32,
     input: Option<Input>,
     path: PathBuf,
     stamp: Option<Stamp>,
@@ -76,7 +77,7 @@ impl Plan {
     }
     pub fn with_input(shot: &Shot, target: Target, input: Option<Input>) -> Self {
         let Some(path) = crate::roll_thumbs::picture_path(shot) else { return Self::unknown() };
-        let mut plan = Self { path: path.to_owned(), ..Self::unknown() };
+        let mut plan = Self { path: path.to_owned(), priced_long: target.long, ..Self::unknown() };
         if !shot.has_jpg {
             // Library facts may describe a smaller picture or a sensor directory.
             // Only the photo reader knows the camera JPEG this job will use.
@@ -133,7 +134,7 @@ impl Plan {
     /// The drive has already read the local header. No file access from
     /// the queue, including when a photo worker already has this pass.
     pub fn library(path: &std::path::Path, stamp: Option<Stamp>, target: Target, header: &HeadFacts) -> Self {
-        let mut plan = Self { path: path.to_owned(), stamp, ..Self::unknown() };
+        let mut plan = Self { path: path.to_owned(), stamp, priced_long: target.long, ..Self::unknown() };
         plan.price(target, header, stamp.map_or(0, |s| s.0));
         plan
     }
@@ -148,10 +149,11 @@ impl Plan {
         }
     }
     pub fn unknown() -> Self {
-        Self { cost: Cost::UNKNOWN, source_long: None, path: PathBuf::new(), input: None, stamp: None, tiff: None }
+        Self { cost: Cost::UNKNOWN, source_long: None, priced_long: 0, path: PathBuf::new(), input: None, stamp: None, tiff: None }
     }
     pub fn matches(&self, shot: &Shot, long: u32) -> bool {
-        if self.tiff.as_ref().is_some_and(|(_, t)| t.long != long) { return false; }
+        // JPEG working planes also change when a resize crosses a sampling boundary.
+        if self.priced_long != long { return false; }
         crate::roll_thumbs::picture_path(shot).is_some_and(|p| p == self.path) && self.current()
     }
     pub fn current(&self) -> bool {

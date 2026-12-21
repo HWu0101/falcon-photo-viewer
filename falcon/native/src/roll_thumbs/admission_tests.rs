@@ -653,3 +653,25 @@ fn round276_camera_picture_is_ordinary_beside_visible_work() {
     assert_eq!(ahead.run(|| falcon_decode::jpeg_bytes(&shot)).unwrap(), jpg);
     std::fs::remove_file(path).unwrap();
 }
+
+/// A queued JPEG that crosses a decoder scale boundary needs its new working size.
+#[test]
+fn resize_deferred_jpeg_must_be_repriced_before_another_attempt() {
+    use crate::work_room::Plan;
+    use falcon_decode::admission::Target;
+    let root = std::env::temp_dir().join(format!("falcon-resize-price-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("resize.jpg");
+    let jpg = falcon_decode::encode_jpeg_rgb(&[32, 180, 64].repeat(1600 * 1200), 1600, 1200, 89).unwrap();
+    std::fs::write(&path, jpg).unwrap();
+    let shot = falcon_decode::scan_folder(&root).unwrap().remove(0);
+    let small = Plan::local(&shot, Target::picture(400, false));
+    let big = Plan::local(&shot, Target::picture(1200, false));
+    assert!(big.cost.peak > small.cost.peak);
+    assert!(small.matches(&shot, 400));
+    assert!(!small.matches(&shot, 1200));
+    assert!(!big.matches(&shot, 400));
+    drop((small, big));
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}

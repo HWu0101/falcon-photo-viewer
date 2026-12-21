@@ -8,6 +8,10 @@ pub(crate) struct FastTier {
     pub(crate) uploads: RefCell<crate::photo_flight::Claims>,
     pub(crate) camera: crate::camera_view::CameraViews,
     pub(crate) cache: RefCell<tick::FastCache>,
+    /// Positions omitted by the per-format window this tick. A count alone loses gaps.
+    pub(crate) meter_skipped: RefCell<HashSet<usize>>,
+    /// Decoded pictures waiting for the uploader. Jumps and hovers share this with prefetch.
+    pub(crate) drain_buf: RefCell<VecDeque<Decoded>>,
     /// v1.0.0-rc (queue item 31, §3.C.2) — **THE ONE INDEX THE EVICTION MAY NOT TAKE WHILE THE
     /// POINTER IS ON IT.**
     ///
@@ -58,6 +62,8 @@ impl FastTier {
             uploads: Default::default(),
             camera: Default::default(),
             cache: RefCell::new(Default::default()),
+            meter_skipped: Default::default(),
+            drain_buf: Default::default(),
             hover_pin: Cell::new(None), // v1.0.0-rc (item 31): nothing hovered at birth
             // v1.0.0-rc (FIX 2026-09-07): …and nothing asked for either.
             hover_ask: Arc::new(AtomicI64::new(-1)),
@@ -76,6 +82,13 @@ impl FastTier {
                 Condvar::new(),
             )),
         }
+    }
+
+    /// Reissuing this request would revoke the buffered frame's receipt. Only
+    /// consider the current list. A memory-deferred request still needs a worker.
+    pub(crate) fn awaiting_upload(&self, idx: usize, gen: u64) -> bool {
+        self.uploading.borrow().contains(&idx)
+            || self.drain_buf.borrow().iter().any(|d| d.gen == gen && d.id == idx)
     }
 
     /// Called after the queue and worker claims move with the live list.

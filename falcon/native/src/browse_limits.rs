@@ -1836,10 +1836,11 @@ pub(crate) fn frame_cache_meter(
         meter
     };
     let photo = || {
-        if let Some(meter) = step_cache_meter(app, c, len, sharp, &fast_t.cache, &detail_t.cache, eff_win, meter_win,
+        if let Some(meter) = step_cache_meter(app, c, len, sharp, fast_t, &detail_t.cache, eff_win, meter_win,
             &leaf_tip, cache_meter_last,
             // The cloud-only round (owner answer 8): found-cloud photos are left out of both numbers.
-            shots_now, &film_t.cloud_skipped, gen_now, raw_t.load(Ordering::Relaxed))
+            shots_now, &film_t.cloud_skipped, gen_now, raw_t.load(Ordering::Relaxed),
+            &frame.shared.photos.rot)
         {
             reading.set(Some(meter));
         }
@@ -2019,7 +2020,7 @@ pub(crate) fn step_cache_meter(
     c: usize,
     len: usize,
     sharp: Option<&render_prefetch::SharpWindow>,
-    cache: &RefCell<FastCache>,
+    fast: &FastTier,
     detail: &RefCell<DetailCache>,
     eff_win: &Cell<(usize, usize)>,
     // v0.8.112 (R6) / v0.8.114 (V4): how many frames each side `step_prefetch_fast` is actually
@@ -2044,6 +2045,7 @@ pub(crate) fn step_cache_meter(
     cloud: &support::CloudNotes,
     gen_now: u64,
     raw_mode: bool,
+    rot: &RotState,
 ) -> Option<MeterReading> {
     if len < 2 {
         // One photo or none: the bar hides and the Eco leaf keeps its place (7B; the owner, message 852).
@@ -2099,10 +2101,19 @@ pub(crate) fn step_cache_meter(
             hold_cache_meter(app, last, MeterFeed::Photo, leaf_tip);
             return None;
         };
-        let cache = cache.borrow();
-        let noted = support::cloud_noted_in(cloud, gen_now, shots, support::ReadTier::Fast, ((here - ba)..=(here + aa)).map(|at| lane.photo(at)));
-        let (aa, ac) = support::meter_side((1..=aa).map(|k| lane.photo(here + k)), |i| cache.contains_key(&i), &noted);
-        let (ba, bc) = support::meter_side((1..=ba).map(|k| lane.photo(here - k)), |i| cache.contains_key(&i), &noted);
+        let cache = fast.cache.borrow();
+        let skipped = fast.meter_skipped.borrow();
+        let (a, b) = eff_win.get();
+        let lo = here.saturating_sub(b);
+        let hi = here.saturating_add(a).min(lane.len() - 1);
+        let noted = support::cloud_noted_in(cloud, gen_now, shots, support::ReadTier::Fast, (lo..=hi).map(|at| lane.photo(at)));
+        let ready = |i: usize| cache.get(&i).is_some_and(|entry| {
+            fast.camera.browse_ready(i, entry, rot.effective_from(i, false),
+                shots.get(i).is_some_and(|s| crate::camera_view::uses_camera(s, raw_mode)))
+        });
+        let admitted = |place: &usize| !skipped.contains(place);
+        let (aa, ac) = support::meter_side((here + 1..=hi).filter(admitted).take(aa).map(|at| lane.photo(at)), ready, &noted);
+        let (ba, bc) = support::meter_side((lo..here).rev().filter(admitted).take(ba).map(|at| lane.photo(at)), ready, &noted);
         (aa, ba, ac, bc)
     };
     // "Sharp" while zoomed (full-res banking), "Cache" otherwise (fast-scrub proxies).

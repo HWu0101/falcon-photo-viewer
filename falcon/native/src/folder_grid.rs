@@ -1323,7 +1323,7 @@ pub(crate) fn step_hover_preview(
                 .costly_by_prior(shots.get(i).map_or(SrcKind::Jpeg, |s| s.kind));
             // The cloud-only round: nobody is looking at a hovered photo yet, so its worker reads the
             // file only if it is on this device (`support::Pump::local_only_q`).
-            if !fast.uploading.borrow().contains(&i) && support::pump_push_front(&mut p, i, capped, true) {
+            if !fast.awaiting_upload(i, gen_now) && support::pump_push_front(&mut p, i, capped, true) {
                 fast.camera.schedule(i, fast.cache.borrow().contains_key(&i));
                 cv.notify_one();
             }
@@ -1334,7 +1334,7 @@ pub(crate) fn step_hover_preview(
     if let Some(i) = want_req {
         // A frame already decoded and waiting on the upload thread is coming too — the word
         // "Loading…" is about the picture, not about which worker happens to hold it.
-        in_flight = in_flight || fast.uploading.borrow().contains(&i);
+        in_flight = in_flight || fast.awaiting_upload(i, gen_now);
     }
 
     // ── THE EVICTION PIN. One writer, and it follows the PUBLISHED card rather than the state

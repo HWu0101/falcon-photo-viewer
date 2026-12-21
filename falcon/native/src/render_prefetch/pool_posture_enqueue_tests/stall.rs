@@ -97,7 +97,14 @@ fn a_stand_in_behind_at_the_count_limit_no_longer_stalls_the_photos_ahead() {
     let rig = rig_with(stand_in, cached);
     assert_eq!(rig.fast.cache.borrow().len(), crate::FAST_CACHE_MAX, "the premise: the cache at its count limit");
     rig.preview_priority.note_step(-1, "wheel", 47);
-    let ticks: Vec<Tick> = (0..6).map(|_| tick(&rig, &shots, stand_in)).collect();
+    let ticks: Vec<Tick> = (0..6).map(|step| {
+        // A temporary picture keeps backward priority until its usable copy arrives.
+        if step == 2 {
+            assert!(rig.preview_priority.behind_first());
+            rig.fast.cache.borrow_mut().insert(stand_in, entry(Rendition::Main));
+        }
+        tick(&rig, &shots, stand_in)
+    }).collect();
     assert_eq!(rig.eff_win.get(), (95, 47), "the premise: the owner's window");
     let served = ticks.iter().flat_map(|t| t.served.iter()).filter(|&&i| i == stand_in).count();
     assert!(
@@ -295,4 +302,198 @@ fn round279_first_and_equal_size_final_share_one_receipt_and_never_go_backwards(
         assert!(rig._rx.try_recv().is_err());
         assert_eq!(rig.fast.cache.borrow().get(&C).unwrap().rendition, resident);
     }
+}
+
+/// Count only usable previews. Reverting the photo meter to contains_key counts all four.
+#[test]
+fn resize_meter_rechecks_fit_bucket_and_camera_quality() {
+    let app = crate::test_rig::boot(1400.0, 900.0);
+    let rig = Rig::new();
+    let shots: Vec<_> = (0..5).map(jpeg).collect();
+    let win = Cell::new((4, 0));
+    let read = |width, height, want, ultra| {
+        rig.fast.camera.configure_for_test([Some(0), None], [width, height], want, true, ultra, false);
+        crate::browse_limits::step_cache_meter(
+            &app, 0, shots.len(), None, &rig.fast, &RefCell::new(Default::default()),
+            &win, &win, "", &Default::default(), &shots, &rig.cloud, 1, false, &rig.rot,
+        ).unwrap().after
+    };
+    {
+        let mut cache = rig.fast.cache.borrow_mut();
+        cache.insert(1, entry(Rendition::Camera { source: SOURCE }));
+        cache.insert(2, entry(Rendition::Main));
+        cache.insert(3, entry(Rendition::Rough { source: SOURCE }));
+        cache.insert(4, FastEntry { dim: 3264, ..entry(Rendition::Main) });
+    }
+    assert_eq!(read(3200, 2200, 3264, false), (1, 4));
+    assert_eq!(read(1500, 1000, 2048, false), (3, 4));
+    assert_eq!(read(3200, 2200, 3264, true), (1, 4));
+    rig.fast.cache.borrow_mut().insert(1, FastEntry { dim: 3264, ..entry(Rendition::Main) });
+    assert_eq!(read(3200, 2200, 3264, false), (2, 4));
+}
+
+/// With missing-first ordering the neighbours without pictures bury both visible upgrades.
+#[test]
+fn resize_current_and_compare_partner_precede_missing_neighbours() {
+    let shots: Vec<_> = (0..300).map(jpeg).collect();
+    let rig = rig_with(C, []);
+    rig.compare.set(true);
+    rig.cmp_a.set(C);
+    rig.cmp_b.set(C + 6);
+    rig.fast.camera.configure_for_test([Some(C), Some(C + 6)], [3400, 2200], 2048, true, false, false);
+    for i in [C, C + 6] {
+        rig.fast.cache.borrow_mut().insert(i, entry(Rendition::First { source: SOURCE }));
+    }
+    let queue = rig.tick(C, &shots, relaxed_view(), 8, false);
+    assert_eq!(&queue[..2], &[C, C + 6]);
+}
+
+/// Removing the near upgrade band puts the next photo behind every far-away cache miss.
+#[test]
+fn resize_next_photos_sharpen_before_distant_misses_in_both_directions() {
+    let shots: Vec<_> = (0..300).map(jpeg).collect();
+    for (split, next, far) in [(0.80, C + 1, C + 25), (0.20, C - 1, C - 25)] {
+        let rig = rig_with(next, [C]);
+        rig.split.set(split);
+        rig.fast.cache.borrow_mut().insert(next, entry(Rendition::Camera { source: SOURCE }));
+        let queue = rig.tick(C, &shots, relaxed_view(), 8, false);
+        let at = |id| queue.iter().position(|&i| i == id).unwrap();
+        assert!(at(next) < at(far), "next photo {next}: {queue:?}");
+    }
+}
+
+/// Balanced keeps more photos than it decodes. After browsing away and back, the
+/// camera sizes of evicted photos are still known. They must not spend the JPEG
+/// allowance outside the decode window while nearby photos need larger copies.
+#[test]
+fn resize_balanced_keeps_sharpening_past_the_first_two_neighbours() {
+    use slint::ComponentHandle;
+    let app = crate::test_rig::boot(1400.0, 900.0);
+    app.set_zoom(1.0);
+    app.set_ultrafast(false);
+    let shots: Vec<_> = (0..50).map(jpeg).collect();
+    let rig = Rig::new();
+    let balanced = support::mode_limits(
+        support::MODE_BALANCED, support::CustomLimits::BALANCED_COPY, Some(500.0),
+        18, 4.0, None, None, None,
+    );
+    let configure = || rig.fast.camera.configure(&app, [Some(0), None], 1, 2048, true, false, rig.budget.get());
+    let tick = || rig.tick_mode(0, &shots, costly_view(), support::costly_prefetch_cap(18), false, balanced);
+    configure();
+    let worker = rig.fast.camera.worker(Default::default());
+    for i in 0..=12 {
+        worker.found(1, i, SOURCE, 1620, 0);
+    }
+    for i in 0..=8 {
+        rig.fast.cache.borrow_mut().insert(i, entry(Rendition::Camera { source: SOURCE }));
+    }
+    assert!(tick().is_empty());
+    assert_eq!(rig.pf_win.get().0, 8);
+    assert!(rig.eff_win.get().0 >= 12);
+
+    app.window().set_size(slint::LogicalSize::new(3400.0, 2200.0));
+    configure();
+    let first = tick();
+    assert_eq!(&first[..3], &[0, 1, 2]);
+    for i in 0..=2 {
+        rig.fast.cache.borrow_mut().insert(i, entry(Rendition::Main));
+    }
+    let next = [tick(), tick()];
+    assert!(next.iter().all(|q| q.first() == Some(&3)), "first {first:?}, next {next:?}");
+    for i in 3..=8 {
+        assert_eq!(tick().first(), Some(&i));
+        rig.fast.cache.borrow_mut().insert(i, entry(Rendition::Main));
+    }
+    assert!(tick().is_empty());
+}
+
+/// Reverting to counting every Main by the JPEG sampling rule makes the first two vanish.
+#[test]
+fn resize_ultrafast_still_counts_other_formats_and_raw_pairs() {
+    let app = crate::test_rig::boot(1400.0, 900.0);
+    let rig = Rig::new();
+    let mut shots: Vec<_> = (0..4).map(jpeg).collect();
+    shots[1].kind = SrcKind::Png;
+    shots[2].has_raw = true;
+    let win = Cell::new((3, 0));
+    rig.fast.camera.configure_for_test([Some(0), None], [3200, 2200], 2048, true, true, false);
+    for i in 1..4 { rig.fast.cache.borrow_mut().insert(i, entry(Rendition::Main)); }
+    let meter = crate::browse_limits::step_cache_meter(
+        &app, 0, 4, None, &rig.fast, &RefCell::new(Default::default()),
+        &win, &win, "", &Default::default(), &shots, &rig.cloud, 1, true, &rig.rot,
+    ).unwrap();
+    assert_eq!(meter.after, (2, 3));
+}
+
+/// When RAW is selected the camera stand-in cannot be displayed. A size-only check
+/// would accept it forever, including when it comes back from RAM.
+#[test]
+fn resize_raw_pair_replaces_embedded_camera_picture_even_at_same_bucket() {
+    let mut shots: Vec<_> = (0..300).map(jpeg).collect();
+    shots[C].has_raw = true;
+    let rig = rig_with(C, []);
+    rig.rot.raw_mode.set(true);
+    rig.fast.cache.borrow_mut().insert(C, entry(Rendition::Camera {source: SOURCE}));
+    assert_eq!(tick(&rig, &shots, C).queue.first(), Some(&C));
+    rig.fast.cache.borrow_mut().remove(&C);
+    let next = tick(&rig, &shots, C);
+    assert!(!next.served.contains(&C));
+    assert_eq!(next.queue.first(), Some(&C));
+    rig.fast.cache.borrow_mut().insert(C, entry(Rendition::Main));
+    assert!(!tick(&rig, &shots, C).queue.contains(&C));
+}
+
+/// A count of nine cannot be used as a contiguous distance across a gap at offset four.
+#[test]
+fn resize_meter_uses_exact_neighbours_in_a_mixed_window() {
+    let app = crate::test_rig::boot(1400.0, 900.0);
+    let rig = Rig::new();
+    let mut shots: Vec<_> = (0..51).map(jpeg).collect();
+    shots[6] = heic(6);
+    for i in (0..10).filter(|&i| i != 6) {
+        rig.fast.cache.borrow_mut().insert(i, entry(Rendition::Main));
+    }
+    let read = || {
+        rig.tick(10, &shots, costly_view(), 6, false);
+        crate::browse_limits::step_cache_meter(
+            &app, 10, shots.len(), None, &rig.fast, &RefCell::new(Default::default()),
+            &rig.eff_win, &rig.meter_win, "", &Default::default(), &shots, &rig.cloud, 1, false, &rig.rot,
+        ).unwrap().before
+    };
+    assert_eq!(read(), (9, 9));
+    rig.fast.cache.borrow_mut().remove(&0);
+    rig.fast.cache.borrow_mut().insert(6, entry(Rendition::Main));
+    assert_eq!(read(), (8, 9));
+}
+
+/// A backward step across stale previews must still favour the direction of travel.
+#[test]
+fn resize_behind_first_waits_for_usable_copies() {
+    let rig = Rig::new();
+    let shots: Vec<_> = (0..300).map(jpeg).collect();
+    rig.fast.camera.configure_for_test([Some(C), None], [2048, 1366], 2048, true, false, false);
+    for i in 0..=C {
+        rig.fast.cache.borrow_mut().insert(i, FastEntry { dim: 1024, ..entry(Rendition::Main) });
+    }
+    rig.preview_priority.note_step(-1, "key", 10);
+    let q = rig.tick(C, &shots, relaxed_view(), 6, false);
+    assert!(rig.preview_priority.behind_first());
+    assert_eq!(q[..2], [C, C - 1]);
+    assert!(q.contains(&(C+1)));
+}
+
+/// A jump or hover must leave an intermediate frame's upload receipt alone, while
+/// a new generation at the same slot must still be able to ask for its own pixels.
+#[test]
+fn resize_upload_wait_survives_hover_and_jump_without_aliasing_another_list() {
+    let fast = FastTier::new();
+    fast.drain_buf.borrow_mut().push_back(fast_frame(4, 2));
+    assert!(fast.awaiting_upload(4, 2));
+    assert!(!fast.awaiting_upload(4, 3));
+    assert!(!fast.awaiting_upload(3, 2));
+    fast.drain_buf.borrow_mut().clear();
+    fast.uploading.borrow_mut().insert(4);
+    assert!(fast.awaiting_upload(4, 2));
+    fast.uploading.borrow_mut().clear();
+    assert!(!fast.awaiting_upload(4, 2));
 }

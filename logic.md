@@ -3863,7 +3863,7 @@ The title bar's preload meter (`CacheMeter` in `hud.slint`) counts what the view
   reading its file again; a tile still showing its smaller first picture is not ready yet. The bar counts whatever the
   Library shows: photo tiles, or the pictures on the Timeline's month and year cards. The Library asks for about one screen
   above and one below what is shown (`roll_thumbs::window`) and keeps those its graphics pages have a place for; the bar
-  counts those, not the screen's own thumbnails (`Picture::cache_meter`). In the photo view a photo whose file was found only in the cloud is left out of both numbers unless its browsing preview (its full-resolution copy while zoomed) is already in the cache: then it counts, as ready (`fast_prefetch::meter_side`). In the Library a thumbnail reported as cloud-only is left out when the Library has no sharp picture for its current slot; a sharp picture already in its place still counts as ready.
+  counts those, not the screen's own thumbnails (`Picture::cache_meter`). In the photo view a photo whose file was found only in the cloud is left out of both numbers unless its browsing preview (its full-resolution copy while zoomed) is ready for this window at the current rotation (`fast_prefetch::meter_side`). In the Library a thumbnail reported as cloud-only is left out when the Library has no sharp picture for its current slot; a sharp picture already in its place still counts as ready.
 - A pause publishes nothing, so the meter does not flash off and on: it holds its last reading (in the photo view while
   the preview window is shut for a moment, `support::meter_available`; in the Library while it has no window yet, a
   layout settling or a folder opening). It holds only its own view's reading: the Library never shows the photo view's
@@ -6395,17 +6395,52 @@ To avoid jitter, the committed split moves only when the target differs by at le
 motion stops it relaxes back to 2:1. A move of more than 12 photos in one tick counts as a jump, not as
 speed, and a folder change resets everything.
 
+**The photo view's cache bar counts usable browsing previews.** After a window grows,
+Falcon keeps smaller copies visible. They count again when they cover the fitted photo or the
+requested size and sampling, with the current rotation. A temporary camera picture can
+qualify again if the window shrinks. The zoomed bar still counts full-size copies, and the
+Library counts its own tiles.
+
+**Visible photos get the first available preview work.** For nearby photos, sharpening a
+temporary copy competes with filling gaps by distance and browsing direction. This applies to
+the nearest eighth of each side, rounded up and bounded to 2–12 places. Farther out,
+missing pictures still come before sharpening existing ones.
+
 **A step back prepares the photos behind first.** A click in the filmstrip or grid dock also counts
 as a step back when the destination is behind the photo that moves and within the number of photos the
 cache bar's behind half counts at that moment. With the Review panel pinned, the distance is counted
 in that list. The next queue rebuild puts the previews for the cache bar's behind half first and the
-previews ahead after them in the same queue (on each side, missing previews before sharper copies of ones already
-shown, nearest first), so one photo behind that cannot be
+previews ahead after them in the same queue, so one photo behind that cannot be
 prepared does not hold up the side ahead. Photos on screen keep their priority, and reads already
 running can finish. When those previews behind are ready, the queue resumes the bar's pace. A step
 forward, a jump to a photo, a Back or Forward trip, a
 folder opening or swap, or a return from the Library also restores that pace. The momentum split
 and the shorter runway for slower formats determine how far the queue reaches.
+
+**When JPEG reads fall behind.** Camera previews can be quick even when reading the main
+JPEG takes seconds. If enlarging the window leaves at least eight camera pictures needing
+replacement at once, Falcon starts with a small batch. A first main read under 400 ms
+releases the whole pool straight away. In other circumstances three consecutive main-picture
+reads of at least 1.2 seconds with at least three workers overlapping trigger the same
+separate limit on background JPEG work. A gap of over
+five seconds between samples breaks the run. The limit starts at a quarter of the pool
+(between two and six workers). Eight reads under 400 ms without another slow read
+double the allowance. After 24 steady but more moderate reads, Falcon tries one extra
+worker. A single read under 400 ms with no other reads running after five seconds idle also lets it double
+the allowance, up to the full pool. Work started before a change cannot steer the next
+adjustment. A new photo list starts with a fresh measurement.
+
+Balanced can keep more photos in memory than it prepares at once. Falcon first looks for
+copies in memory across that wider range. Only photos close enough to prepare can use
+the limited background JPEG reads. This leaves the next photos free to sharpen after
+you return to an earlier part of a folder and enlarge the window.
+
+Falcon still asks for the photo on screen, both Compare photos, hover previews and quick
+camera pictures. When overloaded, it can stop reading a photo that has left the screen.
+If browsing is outrunning the measured speed, background upgrades aim for the photos
+likely to be on screen when they finish, within the existing window. This changes neither
+the order of the photos nor the chosen preview quality. The optional diagnostic log reports
+streamed JPEG reads separately under `codec_io`.
 
 **The preview window never asks for more frames than the cache holds.**
 `support::fast_window_split(byte_cap, cache_max, split_ahead, max_side)` sizes the window:
@@ -8017,7 +8052,10 @@ FastCostView::costly(kind)          = the RUNWAY class (how far ahead to decode)
     no measurement landed yet         -> the prior
     FALCON_CLASSIC_POSTURE=1          -> both answer Cheap: the posture is off
 
-A shot is CAPPED this tick (step_prefetch_fast) when any of these holds:
+JPEG pressure is a separate limit on concurrent main JPEG reads (camera_view::pressure).
+    The window stays the same. Camera probes do not spend that allowance.
+
+A shot is CAPPED by the format and mode rules (step_prefetch_fast) when any of these holds:
     costly_by_prior(kind)
     the Settings sheet is open (every format, so the sheet scrolls smoothly)
     the folder is hardware-served HEIC and a HEIC lane cap is set (default 4)

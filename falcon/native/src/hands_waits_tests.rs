@@ -147,8 +147,8 @@ fn set_photo_window(app: &ui::MainWindow, full: bool) {
         });
     }
     let target = Cell::new((1, 0));
-    crate::browse_limits::step_cache_meter(app, 0, 2, None, &fast.cache, &detail.cache,
-        &target, &target, "", &Default::default(), &[], &Default::default(), 0, false);
+    crate::browse_limits::step_cache_meter(app, 0, 2, None, &fast, &detail.cache,
+        &target, &target, "", &Default::default(), &[], &Default::default(), 0, false, &crate::RotState::new(true));
     assert_eq!(app.get_cache_frac_after(), if full { 1.0 } else { 0.0 });
 }
 

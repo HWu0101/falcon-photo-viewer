@@ -257,7 +257,7 @@ impl State {
                     let (m, cv) = &*fast.pump;
                     let mut p = m.lock().unwrap_or_else(|e| e.into_inner());
                     // The cloud-only round: the jump target is the photo now on screen, so it may download.
-                    if support::pump_push_front(&mut p, idx, capped, false) {
+                    if !fast.awaiting_upload(idx, p.list.0) && support::pump_push_front(&mut p, idx, capped, false) {
                         fast.camera.schedule(idx, false);
                         cv.notify_one();
                     }

@@ -15,9 +15,9 @@ ends, the same save runs after it and the process exits cleanly.
 
 1.1.0 (issue #11 batch B1): the final saves write only what changed since the window last loaded or
 saved it. So before the quit each case moves to the second photo (`FALCON_DEBUG_STEP=1`, the arrow-tap
-path, at about 6 s), which changes the folder's remembered photo (`resume_shot`). Nothing writes that
-before the final save but the ~15 s backstop, which is counted in ticks from boot and cannot come
-first; so the review data must be written during the save, holding the new photo. The settings may
+path, at about 6 s). The step log follows the change to the current photo. On quit Falcon records
+that photo (`resume_shot`) before taking its save snapshots. Send quit as soon as the step appears,
+while the change is still unsaved, and require the review file to change during shutdown. Settings may
 have nothing new: they pass if written during the save or if the log says they were unchanged.
 
 1.1.0, owner-approved after Codex's and Claude's reviews of the fix:
@@ -25,7 +25,7 @@ have nothing new: they pass if written during the save or if the log says they w
   photos' ratings and `seeded_kept` shows those survive the save; before, `test-02.png`-style keys
   matched no photo and only showed that unmatched entries are kept;
 - the change must still be unsaved when the quit goes: if the review data was written after the step
-  (a late folder load's own save, or a slow runner reaching the backstop), the run fails as SETUP
+  (an ordinary review save during setup), the run fails as SETUP
   FAILED instead of reporting a Falcon fault.
 
 If the check cannot run as designed (the folder never opens, the sender fails or is refused
@@ -123,6 +123,7 @@ def run_case(app, executable_name, sender, out, name, reason):
     env["HOME"] = str(home)
     env["FALCON_DEBUG_STEP"] = "1"  # 1.1.0: one arrow-tap step, so the final save has a change to write
     proc = None
+    step_at = None
     # Review R3: everything from the launch on is inside this try, so whatever fails, the Falcon this
     # case started is stopped and reaped before anything deletes its photos.
     try:
@@ -141,11 +142,10 @@ def run_case(app, executable_name, sender, out, name, reason):
                     if "dbg: FALCON_DEBUG_STEP 1/1" in case_log(case)[1]:
                         result["stepped"] = True
                         break
-                    time.sleep(0.25)
+                    time.sleep(0.02)  # catch the step before an ordinary review save
                 if not result.get("stepped"):
                     result["setup_error"] = "the photo step never ran (no `FALCON_DEBUG_STEP 1/1` line)"
             if result["setup_error"] is None:
-                time.sleep(1)  # the next settled tick records the new photo; the backstop comes seconds later
                 # 1.1.0 (owner-approved): the step's change must still be unsaved when the quit goes, or
                 # this run cannot show the quit's own save. Both stamps are wall-clock milliseconds.
                 now_log = case_log(case)[1]
@@ -153,7 +153,7 @@ def run_case(app, executable_name, sender, out, name, reason):
                 result["scan_to_step_ms"] = None if step_at is None or scan_at is None else step_at - scan_at
                 if step_at is None or int(review.stat().st_mtime * 1000) >= step_at:
                     result["setup_error"] = ("the review data was saved after the photo step, before the quit "
-                                             "(a late folder load or the backstop), so the quit's save cannot be shown")
+                                             "so the quit's save cannot be shown")
             if result["setup_error"] is None:
                 try:
                     sent = subprocess.run([str(sender), str(proc.pid), reason],
@@ -191,6 +191,12 @@ def run_case(app, executable_name, sender, out, name, reason):
             return False
         mtime = int(path.stat().st_mtime * 1000)
         return begin is not None and complete is not None and begin - 5 <= mtime <= complete + 50
+
+    # A normal save can also race the sender between the preflight and the
+    # event reaching AppKit. This is still an invalid setup, and still fails.
+    if (result["setup_error"] is None and step_at is not None and begin is not None
+            and review.is_file() and step_at <= int(review.stat().st_mtime * 1000) < begin - 5):
+        result["setup_error"] = "the photo step was saved before the shutdown save began"
 
     settings = json.loads((config / "settings.json").read_text())
     saved_review = json.loads(review.read_text()) if review.is_file() else {}
