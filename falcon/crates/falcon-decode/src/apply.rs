@@ -922,6 +922,45 @@ pub fn sidecar_orientation_from(file: std::fs::File) -> Option<u8> {
     xmp_read_orientation(&read_bounded_handle(file, XMP_READ_CAP).ok()?)
 }
 
+/// The display base for one side of a pending turn. The caller has opened both inputs
+/// locally and distinguished an absent sidecar from one it cannot read. Unlike display's
+/// best-effort fallback, an unreadable instruction must not erase a manual turn.
+pub fn review_base_turns(
+    shot: &crate::Shot,
+    raw: bool,
+    mut source: std::fs::File,
+    sidecar: Option<std::fs::File>,
+) -> Option<u8> {
+    let side = if let Some(file) = sidecar {
+        let text = read_bounded_handle(file, XMP_READ_CAP).ok()?;
+        let orientation = xmp_read_orientation(&text);
+        if orientation.is_none() && text.contains("tiff:Orientation") { return None; }
+        orientation
+    } else { None };
+    if raw {
+        let o = side.map(u32::from).or_else(|| crate::raw_orientation(shot.raw.as_deref()?))?;
+        return Some(crate::orientation_to_turns(o));
+    }
+    let checked = crate::shot_by_bytes(shot);
+    let path = checked.jpg.as_deref().filter(|_| checked.has_jpg)?;
+    let orientation = match side {
+        Some(absolute) => Some(u32::from(orientation_minus_turns(
+            absolute, crate::decoder_consumed_turns_at(&checked, path),
+        ))),
+        None if checked.kind == crate::SrcKind::Jpeg => crate::jpeg_orientation_from(&source),
+        None => crate::decoded_base_orientation(&checked, path),
+    };
+    if let Some(o) = orientation {
+        return Some(crate::orientation_to_turns(o));
+    }
+    // A readable image with no orientation instruction has the usual upright base.
+    // A failed open or an unrecognised header is not a checked orientation.
+    let len = source.metadata().ok()?.len();
+    let head = crate::head::read_head_facts(&mut source, len);
+    (head.kind_by_bytes.is_some() && head.orientation.is_none()
+        && !matches!(head.date, crate::head::DateState::Unavailable)).then_some(0)
+}
+
 /// Extract `tiff:Orientation` (1..=8) from an existing sidecar's text — the READ-ONLY twin of
 /// `xmp_surgical_set`'s two locate forms (attribute `="N"` / `'N'`, or element `<tiff:Orientation>N</…>`);
 /// any absent / malformed / out-of-range value → `None`. Falls through attribute→element so a malformed

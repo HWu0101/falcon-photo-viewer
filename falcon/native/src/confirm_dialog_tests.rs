@@ -255,6 +255,22 @@ fn reads(kind: ConfirmKind, f: &Facts, lang: Lang) -> ConfirmSpec {
             vec![cancel(), button(s("Reveal"), Tone::Plain, true, true)],
             false,
         ),
+        K::LeaveFolder => card(
+            None,
+            s("Leave without saving?"),
+            s("Falcon couldn’t read this folder’s review data. If you leave, your changes to ratings, flags, rejects and rotations will be lost."),
+            Vec::new(),
+            vec![button(s("Stay"), Tone::Quiet, false, true), button(s("Leave without saving"), Tone::Destructive, true, true)],
+            false,
+        ),
+        K::ReviewRotations => card(
+            Some((f.told.rotation_review.photos, Ink::Warn)),
+            n("pending rotation", "pending rotations", f.told.rotation_review.photos),
+            f.told.rotation_review.body.clone(),
+            f.told.rotation_review.warnings.clone(),
+            vec![cancel(), button(s("Turn on and review"), Tone::Warn, true, true)],
+            false,
+        ),
     }
 }
 
@@ -283,6 +299,7 @@ fn write_facts(app: &MainWindow, state: &State, f: &Facts) {
     state.tell_cloud(t.web_cloud_count);
     state.tell_overwrite(t.overwrite_confirm_body.clone());
     state.tell_reveal(t.reveal_question.photos, t.reveal_question.title.clone(), t.reveal_question.body.clone());
+    state.tell_rotation_review(t.rotation_review.clone());
     match t.sidecars {
         SidecarsAsked::Folder => state.tell_folder_sidecars(),
         SidecarsAsked::Folders { photos, folders } => state.tell_folders_sidecars(photos, folders, t.sidecars_unread.clone()),
@@ -431,6 +448,15 @@ fn rows() -> Vec<Row> {
         let reveal = |t: &mut Told| t.reveal_question = crate::confirm_dialog::RevealAsked { photos, title: title.into(), body: body.into() };
         add(format!("k10 {photos} in {folders}, {manager}"), ConfirmKind::RevealFolders, with(Facts::default(), reveal), 0, 0);
     }
+    add("k11 unsaved marks".into(), ConfirmKind::LeaveFolder, Facts::default(), 0, 0);
+    for photos in [1, 5] {
+        let review = |t: &mut Told| t.rotation_review = crate::confirm_dialog::RotationReview {
+            photos,
+            body: "Auto-orient is off.".into(),
+            warnings: vec!["Check these photos.".into()],
+        };
+        add(format!("k12 {photos}"), ConfirmKind::ReviewRotations, with(Facts::default(), review), 0, 0);
+    }
     for r in &mut rows {
         r.facts.can_copy = r.facts.count_out_col1 > 0;
     }
@@ -465,6 +491,11 @@ fn changed(f: &Facts) -> Facts {
                 RotationsAsked::Library { photos, folders } => RotationsAsked::Library { photos: photos + 10, folders: folders + 10 },
             },
             files: f.told.files.clone(),
+            rotation_review: crate::confirm_dialog::RotationReview {
+                photos: f.told.rotation_review.photos + 10,
+                body: more(&f.told.rotation_review.body),
+                warnings: f.told.rotation_review.warnings.iter().map(more).collect(),
+            },
             reveal_question: crate::confirm_dialog::RevealAsked {
                 photos: f.told.reveal_question.photos + 10,
                 title: more(&f.told.reveal_question.title),
@@ -714,7 +745,7 @@ fn the_dialog_reads_as_each_kind_must() {
         let (app, state) = rig();
         speak(lang);
         let rows = rows();
-        assert_eq!(rows.len(), 44, "premise: the table's rows (seven of them the Library's rotation pair, two the reveal's question, five the sidecar catch-up over several folders, two of them with folders that could not be read)");
+        assert_eq!(rows.len(), 47, "include unsaved marks and both rotation-review counts");
         for row in rows {
             app.set_confirm_kind(0);
             crate::test_rig::frame(&app); // the last row's card is taken down
@@ -743,7 +774,7 @@ fn the_dialog_reads_as_each_kind_must() {
         app.set_confirm_kind(0);
     }
     speak(Lang::En);
-    assert_eq!(seen, langs().len() * 44, "premise: every row of every language ran");
+    assert_eq!(seen, langs().len() * 47, "premise: every row of every language ran");
     assert!(faults.is_empty(), "{} difference(s) between the drawn dialog and what it must read:\n{}", faults.len(), faults.join("\n"));
 }
 
@@ -881,6 +912,7 @@ fn a_closed_dialogs_step_reads_one_property() {
             rotations: RotationsAsked::Library { photos: 6, folders: 2 },
             files: FilesAsked::Library(LibraryFiles { count: 8, title: "o".into(), list: vec!["p".into()], ..LibraryFiles::default() }),
             reveal_question: crate::confirm_dialog::RevealAsked { photos: 9, title: "q".into(), body: "r".into() },
+            rotation_review: crate::confirm_dialog::RotationReview { photos: 2, body: "t".into(), warnings: vec!["u".into()] },
             sidecars: SidecarsAsked::Folders { photos: 10, folders: 3 },
             sidecars_unread: "s".into(),
         },

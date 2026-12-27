@@ -1,4 +1,4 @@
-//! Read-only reconciliation for the ordinary photo folder when Falcon regains focus.
+//! Reconcile ordinary review data on return or an explicit retry after a failed read.
 use crate::folder_table::FolderRow;
 use crate::review_peek::{self, CountStamp, ReviewPeek, ReviewSnapshot};
 use crate::review_store::ReviewStore;
@@ -101,7 +101,17 @@ impl ReturnCheck {
     }
 
     pub(crate) fn read(self, dir: &Path) -> support::ListingReview {
-        self.base.read(dir).unwrap_or_else(|_| support::ListingReview {
+        self.read_checked(dir, false)
+    }
+
+    /// Only a deliberate reopen can accept that the person moved the unreadable
+    /// file aside. Still require a safe folder and check both names twice.
+    pub(crate) fn retry_open(self, dir: &Path) -> support::ListingReview {
+        self.read_checked(dir, true)
+    }
+
+    fn read_checked(self, dir: &Path, reopen: bool) -> support::ListingReview {
+        self.base.read(dir, reopen).unwrap_or_else(|_| support::ListingReview {
             snapshot: self.base.snapshot.as_ref().clone(),
             origin: Origin::Other,
             had_file: self.had_file,
@@ -137,7 +147,7 @@ pub(crate) struct Change {
 impl Base {
     /// The listing worker checks the actual target on both sides of a bounded, local-only
     /// read. Neither legacy conversion nor corrupt-file preservation belongs to a return.
-    fn read(&self, dir: &Path) -> Result<support::ListingReview, review_peek::PeekWhy> {
+    fn read(&self, dir: &Path, reopen: bool) -> Result<support::ListingReview, review_peek::PeekWhy> {
         let stamp = review_peek::return_stamp(dir)?;
         let had_file = stamp != CountStamp::Absent;
         let from_ledger = support::review_final_status(dir)
@@ -149,7 +159,7 @@ impl Base {
             let snapshot = match stamp {
                 // A replacement can briefly remove both names. Only a fresh open accepts
                 // that as deletion of a file this visit had previously read.
-                CountStamp::Absent if !self.from_ledger => return Err(review_peek::PeekWhy::ReadError),
+                CountStamp::Absent if !self.from_ledger && !reopen => return Err(review_peek::PeekWhy::ReadError),
                 CountStamp::Absent => ReviewSnapshot::default(),
                 CountStamp::File(..) => {
                     let peek = review_peek::writable_disk_peek(dir)?;
@@ -196,6 +206,23 @@ impl Change {
         shots: &[Shot],
         store: &ReviewStore,
         rot: &RotState,
+    ) -> bool {
+        self.merge(row, shots, store, |turns| rot.load_rotations(&turns, shots))
+    }
+
+    /// A changed listing still has to flush the old list and carry its values by name.
+    /// Save the merged turns with those names, but keep the old positions' display turns
+    /// until the landing has compared them with the new ones for reusing prepared pictures.
+    pub(crate) fn before_swap(self, row: &FolderRow, shots: &[Shot], store: &ReviewStore) {
+        self.merge(row, shots, store, |turns| row.rotations.install(turns.into_iter().collect()));
+    }
+
+    fn merge(
+        self,
+        row: &FolderRow,
+        shots: &[Shot],
+        store: &ReviewStore,
+        install_turns: impl FnOnce(std::collections::BTreeMap<String, u8>),
     ) -> bool {
         let mut tracked = row.photo_review.borrow_mut();
         let current = tracked.base(Path::new(&row.spelling));
@@ -264,7 +291,7 @@ impl Change {
             support::selection_dirty_json_on_ui(&disk.photos, &disk.rotations, &disk.attrs).into();
         *row.leftovers.borrow_mut() = support::selection_leftover(merged.photos, shots);
         *row.attrs.borrow_mut() = merged.attrs;
-        rot.load_rotations(&merged.rotations, shots);
+        install_turns(merged.rotations);
         row.had_file.set(present);
         row.review_load.set(load);
         support::note_review_load(Path::new(&row.spelling), load);

@@ -1,7 +1,7 @@
 // Shared titlebar, extracted from MainWindow without changing its geometry or design.
 // All actions execute against the owning MainWindow; this component holds no review/settings state.
 import { Theme, Tip } from "theme.slint";
-import { IconBtn, DialogDim } from "controls.slint";
+import { IconBtn, DialogDim, TbPart } from "controls.slint";
 import { AaHairline, ChevronGlyph, FlagGlyph, SpeedGlyph, CompareGlyph, BellGlyph, AsteriskGlyph, FolderGlyph, MinimiseGlyph, MaximiseGlyph, RestoreGlyph, CloseGlyph } from "glyphs.slint";
 import { CacheMeter, SectionChip, HudChip, NavPair } from "hud.slint";
 import { ViewSwitch } from "library_bar.slint";
@@ -36,27 +36,6 @@ import { TbGlass, TbGlassPiece, TbRow, TbItem } from "structs.slint";
 // THE FILE'S NAME AND THE "…" (the names that left) take the pointer's one wash on their own rounded share (the words
 // and 6 px each side), white at 15 % (`name-hover`; the owner, 24 November 2026: "yes for the white 15% hover"); the
 // "…" keeps it while its list is open (`held`). The "›" after a "…" stands where a folder's does and is no button.
-// One of a folder's two highlights (`TbRowItem`): the bright one (the pointer is on it, or its menu is open) or the
-// quiet one, its outer corners rounded (`left`: the name's part; else the arrow's). Each is its own element, so the
-// rig's tests can tell which part is the bright one.
-component TbPart inherits Rectangle {
-    in property <bool> bright;
-    in property <bool> left;
-    property <length> ro: Theme.radius-sm;
-    property <length> lr: root.left ? root.ro : 0px;
-    property <length> rr: !root.left ? root.ro : 0px;
-    if root.bright : bright := Rectangle {
-        background: rgba(255, 255, 255, 0.24);
-        border-top-left-radius: root.lr; border-bottom-left-radius: root.lr;
-        border-top-right-radius: root.rr; border-bottom-right-radius: root.rr;
-    }
-    if !root.bright : quiet := Rectangle {
-        background: rgba(255, 255, 255, 0.1);
-        border-top-left-radius: root.lr; border-bottom-left-radius: root.lr;
-        border-top-right-radius: root.rr; border-bottom-right-radius: root.rr;
-    }
-}
-
 component TbRowItem inherits Rectangle {
     in property <TbItem> it;
     in property <int> way;
@@ -263,8 +242,9 @@ export component MainToolbar inherits Rectangle {
     // and whether it has an active folder.
     in property <[TbItem]> tb-row;
     in property <bool> tb-row-active;
+    in property <bool> photo-on-path;
     // A press on a folder's name (the owner, 22 November 2026: "2, but right click on it can copy the path until the
-    // clicked folder level"): 0 open that folder, 1 copy that folder's path.
+    // clicked folder level"): 0 open at this photo when one is shown, 1 copy that folder's path.
     callback crumb(int, string);
     callback row-photo(string);
     in property <bool> bar-menu-open;
@@ -1211,7 +1191,7 @@ export component MainToolbar inherits Rectangle {
                     // Back's and Forward's tooltips: where each goes.
                     property <string> back-tip: @tr("falcon" => "Back to {0}", root.nav-back-label);
                     property <string> forward-tip: @tr("falcon" => "Forward to {0}", root.nav-forward-label);
-                    // A folder's name: its path and "Open folder"; the active folder's name: its path alone (it is open
+                    // A folder's name: its path and action; the active folder's name: its path alone (it is open
                     // already). A "…" and a folder's "›" have no tooltip: their click opens a list.
                     // And no tooltip of the row at all while a menu of it or a list is open (it would lie over the menu,
                     // which hangs where the tooltip shows; the pointer may also rest on the row with no item under it,
@@ -1229,7 +1209,7 @@ export component MainToolbar inherits Rectangle {
                         ? @tr("falcon" => "Copy path")
                         : @tr("falcon" => "{0}\nCopy path", root.path-tip-text);
                     // Folder names remain the user's own text.
-                    property <string> open-folder-word: @tr("falcon" => "Open folder");
+                    property <string> open-folder-word: root.photo-on-path ? @tr("falcon" => "Show all in photo view") : @tr("falcon" => "Open folder");
                     // M7 (v0.8.19): the chips' POP decisions stay BINARY + INSTANT — the mount
                     // conditions below and the path's cap (`pill-cap`: `cap-nums` with the numbers,
                     // `cap-free` without) follow the TARGET state the same frame, so the HUD text reflows once and never slides. ONLY chip
@@ -1651,7 +1631,7 @@ export component MainToolbar inherits Rectangle {
                                 // it applied to the dock: toasts draw UNDER the welcome scrim, so a copy
                                 // made through the first-run panel would confirm itself invisibly.
                                 // Ways A and B, the row (the owner, 22 November 2026: "2, but right click on it can copy the path until
-                                // the clicked folder level"): a folder's name opens that folder (the active folder's needs
+                                // the clicked folder level"): a folder name opens it at the photo on screen, if any (the active folder needs
                                 // a double click to connect its photos), a folder's "›" toggles that folder's menu and nothing else, a "…"
                                 // toggles the list of the names it stands for, the file's name (and the rest of the piece)
                                 // copies the full path as today; a right click on a folder's name (the active folder's too)

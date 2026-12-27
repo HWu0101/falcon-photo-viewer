@@ -387,6 +387,19 @@ fn panel_rig() -> (crate::MainWindow, FolderFacts) {
 }
 
 #[test]
+fn ancestor_name_compares_the_scope_after_a_panel_reveal() {
+    let mut f = Fixture::new(MergeLayer::default());
+    f.grow();
+    let open = Rc::new(std::cell::RefCell::new(std::mem::replace(&mut f.open, OpenSession::for_counter_test())));
+    crate::library_open::bind(&open);
+    crate::library_open::install_context(true, Arc::new(f.shots.clone()), f.index.clone());
+    assert!(!crate::roll_open::already_connected(&f.dir.join("Day2/B")));
+    assert_eq!(open.borrow().scope_root(), Some(f.dir.join("Day2").as_path()));
+    assert!(!crate::roll_open::already_connected(&f.dir.join("Day2")));
+    crate::library_open::install_context(false, Arc::default(), Arc::default());
+}
+
+#[test]
 fn shown_levels_include_the_neighbours_already_beside_the_library_root() {
     let mut f = Fixture::at_root();
     let (app, facts) = panel_rig();

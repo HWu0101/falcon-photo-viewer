@@ -26,35 +26,9 @@ slint::slint! {
 
 pub mod badge_art {
     slint::slint! {
-        import { CullBadge, TileBadge } from "filmstrip.slint";
-        import { CloudGlyph } from "glyphs.slint";
-        import { Chip, ChipRole } from "widgets.slint";
+        import { Sheet } from "badge_sheet.slint";
         import { Theme } from "theme.slint";
-        export { Theme }
-        export component Sheet inherits Window {
-            background: transparent;
-            default-font-family: "Inter";
-            in property <length> inset;
-            in property <length> pitch;
-            out property <length> file-date-width: file-date.width;
-            in property <length> cloud-x;
-            CullBadge { x: root.inset; y: root.inset; flag: true; }
-            CullBadge { x: root.inset + root.pitch; y: root.inset; reject: true; }
-            for i in 5 : Chip {
-                x: root.inset + (i + 2) * root.pitch;
-                y: root.inset;
-                role: ChipRole.badge;
-                text: i + 1;
-            }
-            file-date := TileBadge {
-                x: root.inset + 7 * root.pitch; y: root.inset;
-                text: "File date";
-            }
-            CloudGlyph {
-                x: root.cloud-x; y: root.inset;
-                width: 22px; height: 22px; tint: Theme.icon;
-            }
-        }
+        export { Sheet, Theme }
     }
 }
 

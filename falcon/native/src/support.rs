@@ -69,7 +69,7 @@ impl OpSeverity {
 
 /// What a worker (or the folder-open read) hands the events-centre drain: the message, its
 /// severity, and the result-folder kind (`-1` = no folder to reveal).
-// The optional source folder is captured with long-running web results, before any folder switch.
+/// Copy, Move and Export carry their source folder even if another folder has opened by then.
 pub(crate) type OpResult = (String, OpSeverity, i32, Option<String>);
 
 /// Panic-safe reset for a worker-threaded cull file op (copy/move/export). Constructed at the

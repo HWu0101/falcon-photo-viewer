@@ -213,8 +213,11 @@ pub(super) fn copy_via_part(src: &Path, to: &Path) -> std::io::Result<()> {
 /// the source. `claimed` is the placeholder handle, dropped up front.
 fn move_via_part(src: &Path, to: &Path, claimed: std::fs::File) -> std::io::Result<()> {
     drop(claimed);
-    if std::fs::rename(src, to).is_ok() {
-        return Ok(());
+    let Err(rename_error) = std::fs::rename(src, to) else { return Ok(()) };
+    // A rename can move a placeholder without reading it. A copy would download
+    // it, and neither Move nor Undo has permission for that. Recheck at fallback.
+    if falcon_decode::metadata_is_cloud_placeholder(&std::fs::metadata(src)?) {
+        return Err(rename_error);
     }
     // Cross-device (or a transient refusal). Make sure the placeholder is still ours — a failed
     // rename may or may not have consumed it — then copy, then drop the original.
@@ -1234,10 +1237,78 @@ pub(crate) fn export_marked_counted(
 }
 
 
+type MoveStamp = (u64, std::time::SystemTime);
+
+// A placeholder has the same listing stamp as a local file. Never open either.
+fn move_stamp(path: &Path) -> std::io::Result<Option<MoveStamp>> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    Ok(Some((meta.len(), meta.modified()?)))
+}
+
+enum MoveMember {
+    Photo(String),
+    // A sidecar can outlast its photo in Rejected. Keep the identity established at
+    // the successful return, never a fresh guess from a name on the next attempt.
+    Side { photo: PathBuf, returned: Option<MoveStamp> },
+}
+
+/// Captured by the move worker while it still has the original shot names. Keyed by the
+/// original path, with the same length and modification-time check as Library Undo.
+#[derive(Default)]
+pub(crate) struct MoveTracking(HashMap<PathBuf, (Option<MoveStamp>, MoveMember)>);
+
+impl MoveTracking {
+    pub(crate) fn capture(shots: &[Shot], pairs: &[(PathBuf, PathBuf)]) -> Self {
+        let mut files = HashMap::with_capacity(pairs.len());
+        for (i, (from, to)) in pairs.iter().enumerate() {
+            let member = if is_side_file(from) {
+                // export_marked records a sidecar immediately after its own file. The
+                // RAW and finished file can share a stem, even when one fails to return.
+                let Some((photo, _)) = i.checked_sub(1).and_then(|at| pairs.get(at)) else { continue };
+                if ![true, false].iter().any(|&raw| falcon_decode::sidecar_path_for(photo, raw) == *from) {
+                    continue;
+                }
+                MoveMember::Side { photo: photo.clone(), returned: None }
+            } else {
+                MoveMember::Photo(String::new())
+            };
+            files.insert(from.clone(), (move_stamp(to).ok().flatten(), member));
+        }
+        for shot in shots {
+            for path in [&shot.raw, &shot.jpg].into_iter().flatten() {
+                if let Some((_, MoveMember::Photo(name))) = files.get_mut(path) {
+                    name.clone_from(&shot.name);
+                }
+            }
+        }
+        Self(files)
+    }
+
+    pub(crate) fn pending_names(&self) -> HashSet<&str> {
+        self.0.values().filter_map(|(_, member)| match member {
+            MoveMember::Photo(name) => Some(name.as_str()),
+            MoveMember::Side { .. } => None,
+        }).collect()
+    }
+
+    pub(crate) fn pending(&self, path: &Path) -> bool {
+        self.0.contains_key(path)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn undo_moves(moves: &[(PathBuf, PathBuf)]) -> (usize, usize, usize, usize) {
+    restore_moves(moves, &mut MoveTracking::capture(&[], moves), &mut HashMap::new())
+}
+
 /// Move a recorded set of (original → moved-to) pairs BACK to their originals — the in-app Undo for
 /// "Move rejected" (#11). Reverses each move: `to` (in ./Rejected) → `from` (the folder). Never
-/// overwrites a reclaimed original (atomic create-new claim), falls back to copy+delete across volumes,
-/// and logs every step (a file-mutating op). Returns (restored, skipped, failed).
+/// overwrites a reclaimed original (atomic create-new claim), falls back to copy+delete for local files,
+/// and logs every step. Only temporary failures and collisions stay on the retry. A sidecar can return only
+/// alongside its own restored photo, including when the sidecar itself needs a retry.
 ///
 /// v0.8.128 (WAVE B ADDENDUM B4-b): the cross-volume fallback goes through [`move_via_part`] like
 /// every other move in this file. It used to be a bare `copy(to, from)` streaming bytes straight
@@ -1248,22 +1319,61 @@ pub(crate) fn export_marked_counted(
 ///
 /// Fix round 1 (1 November, CS-26): the record also holds the XMP sidecars the move carried. Photo
 /// files are restored first, then the sidecars, so a sidecar never comes back before its photo. The
-/// three counts stay counts of photo files; the fourth is the sidecars not restored (a sidecar whose
-/// ./Rejected copy is gone is logged only).
-pub(crate) fn undo_moves(moves: &[(PathBuf, PathBuf)]) -> (usize, usize, usize, usize) {
+/// three counts stay counts of photo files; the fourth is the sidecars not restored.
+pub(crate) fn restore_moves(
+    moves: &[(PathBuf, PathBuf)], tracking: &mut MoveTracking, lost: &mut HashMap<PathBuf, String>,
+) -> (usize, usize, usize, usize) {
     let (mut ok, mut skipped, mut failed, mut side_not) = (0usize, 0usize, 0usize, 0usize);
     let (sides, photos): (Vec<_>, Vec<_>) = moves.iter().partition(|(from, _)| is_side_file(from));
     log_event(&format!("undo-move: restoring {} file(s) and {} side file(s)", photos.len(), sides.len()));
+    let mut returned = HashMap::new();
     for (from, to) in photos.into_iter().rev() {
-        match undo_one_move(from, to) {
-            UndoStep::Restored => ok += 1,
-            UndoStep::Gone | UndoStep::Exists => skipped += 1,
+        let expected = tracking.0.get(from).and_then(|(stamp, _)| *stamp);
+        match undo_one_move(from, to, expected) {
+            UndoStep::Restored => {
+                ok += 1;
+                tracking.0.remove(from);
+                if !sides.is_empty() {
+                    // A local copy can change mtime. A temporarily unreadable
+                    // rename can still be verified against the original stamp.
+                    returned.insert(from, move_stamp(from).ok().flatten().or(expected));
+                }
+            }
+            reason @ (UndoStep::Gone | UndoStep::Changed) => {
+                if matches!(reason, UndoStep::Gone) { skipped += 1 } else { failed += 1 }
+                if let Some((_, MoveMember::Photo(name))) = tracking.0.remove(from) {
+                    lost.insert(from.clone(), name);
+                }
+            }
+            UndoStep::Exists => skipped += 1,
             UndoStep::Failed => failed += 1,
         }
     }
     for (from, to) in sides.into_iter().rev() {
-        match undo_one_move(from, to) {
-            UndoStep::Restored | UndoStep::Gone => {}
+        let Some((expected, MoveMember::Side { photo, returned: stamp })) = tracking.0.get_mut(from) else {
+            side_not += 1;
+            continue;
+        };
+        if let Some(current) = returned.get(&*photo) {
+            *stamp = *current;
+        }
+        let step = if lost.contains_key(photo) {
+            UndoStep::Gone
+        } else if stamp.is_none() {
+            // The photo is waiting for its name or a lock. Don't keep a
+            // missing or replaced sidecar even if its photo can still return.
+            verify_move(to, *expected).err().unwrap_or(UndoStep::Exists)
+        } else if let Err(reason) = verify_move(photo, *stamp) {
+            reason
+        } else {
+            undo_one_move(from, to, *expected)
+        };
+        match step {
+            UndoStep::Restored => { tracking.0.remove(from); }
+            UndoStep::Gone | UndoStep::Changed => {
+                tracking.0.remove(from);
+                side_not += 1;
+            }
             UndoStep::Exists | UndoStep::Failed => side_not += 1,
         }
     }
@@ -1273,21 +1383,42 @@ pub(crate) fn undo_moves(moves: &[(PathBuf, PathBuf)]) -> (usize, usize, usize, 
     (ok, skipped, failed, side_not)
 }
 
-/// One pair's outcome in [`undo_moves`].
+/// One pair's outcome in [`restore_moves`].
 enum UndoStep {
     Restored,
     /// The ./Rejected copy is gone.
     Gone,
+    /// Not the recorded file, or no original stamp to prove its identity.
+    Changed,
     /// The original name is taken again (never clobbered).
     Exists,
     Failed,
 }
 
-/// Move one recorded file back (`to` → `from`) — the body `undo_moves` always had, per pair.
-fn undo_one_move(from: &Path, to: &Path) -> UndoStep {
-    if !to.exists() {
-        log_event(&format!("undo-move: source gone (skipped) {}", to.display()));
-        return UndoStep::Gone;
+/// Only a definitive absence or identity failure retires the file. A temporary
+/// inability to read metadata must leave the original stamp available to retry.
+fn verify_move(path: &Path, expected: Option<MoveStamp>) -> Result<(), UndoStep> {
+    match move_stamp(path) {
+        Ok(Some(actual)) if Some(actual) == expected => Ok(()),
+        Ok(_) => {
+            log_event(&format!("undo-move: cannot verify moved file {}", path.display()));
+            Err(UndoStep::Changed)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            log_event(&format!("undo-move: file gone (skipped) {}", path.display()));
+            Err(UndoStep::Gone)
+        }
+        Err(e) => {
+            log_event(&format!("undo-move: cannot check {} ({e})", path.display()));
+            Err(UndoStep::Failed)
+        }
+    }
+}
+
+/// Move one recorded file back (`to` → `from`).
+fn undo_one_move(from: &Path, to: &Path, expected: Option<MoveStamp>) -> UndoStep {
+    if let Err(reason) = verify_move(to, expected) {
+        return reason;
     }
     // Claim the ORIGINAL path atomically — never clobber a file that reappeared there since.
     // The handle is handed to `move_via_part`, which owns it from here (it drops it up front:

@@ -553,6 +553,35 @@ impl ThumbService {
         self.device_size = Some(device_size);
         self.date_visible = snapshot.photo_range(visible.clone());
         let fill = snapshot.card_groups().is_some();
+        // Priorities belong to the requested photos, independently of which
+        // atlas held them. Move the old work before any reviews, file checks or
+        // cache expansion for this view can keep the worker busy.
+        let wanted: HashMap<_, _> = demand.iter().map(|d| (d.key, d)).collect();
+        let mut give_way = false;
+        for (&key, entry) in &mut self.entries {
+            let visible = wanted.get(&key).is_some_and(|d| {
+                // A larger ticket kept across a switch to the shared base is
+                // only for the cache. Its pixels cannot land in the smaller slot.
+                d.visible && !(d.tier == Tier::Medium && entry.job.tier.side() > d.tier.side())
+            });
+            if entry.visible == visible { continue; }
+            entry.visible = visible;
+            if entry.finished || entry.yielded { continue; }
+            let class = if visible { ReadClass::Tile } else { ReadClass::Rest };
+            let moved = if entry.queued {
+                self.reads.raise(&entry.job, class)
+            } else {
+                self.heads.raise(key, class)
+            };
+            give_way |= visible && moved;
+        }
+        // A header can be waiting for a date alone, before it has a tile entry.
+        for d in demand.iter().filter(|d| d.visible && !self.entries.contains_key(&d.key)) {
+            if self.head_asked.contains(&d.key) {
+                give_way |= self.heads.raise(d.key, ReadClass::Tile);
+            }
+        }
+        if give_way { self.reads.yield_for_visible(); }
         if crate::hands_clock::enabled() {
             let mut shown: HashSet<_> = demand.iter().filter(|d| d.visible).map(|d| d.key.folder).collect();
             if let Some(groups) = snapshot.card_groups() {
@@ -579,22 +608,16 @@ impl ThumbService {
             }
         }
         slots.set_view(&demand.iter().filter(|d| d.visible).map(|d| (d.slot(), d.rank as u64)).collect::<Vec<_>>());
-        let wanted: HashSet<_> = demand.iter().map(|d| d.key).collect();
         self.entries.retain(|key, e| {
             let current = slots.is_current(e.job.reservation);
-            let keep = wanted.contains(key) || (current && e.finished)
+            let keep = wanted.contains_key(key) || (current && e.finished)
                 // Cancel queued and expensive work. An ordinary started read can
                 // still land in the cache or be reattached to a new reservation.
                 || (e.queued && !e.finished && !self.reads.drop_request(&e.job));
-            if !current { e.visible = false; }
-            if !keep {
-                self.reads.drop_request(&e.job);
-                if !e.queued && !e.finished {
-                    self.heads.raise(*key, ReadClass::Rest);
-                }
-            }
+            if !keep { self.reads.drop_request(&e.job); }
             keep
         });
+        let mut kept_upgrades = HashSet::new();
         for picture in demand {
             let Demand { key, rank, visible, size: device_size, tier } = *picture;
             let Some(reservation) = slots.reserve(picture.slot(), rank as u64) else {
@@ -620,6 +643,7 @@ impl ThumbService {
             if tier == Tier::Medium && slots.restored(reservation) && self.entries.get(&key).is_some_and(|entry|
                 entry.queued && !entry.finished && entry.job.tier.side() > tier.side()
                     && entry.job.cache_key.compatible(cache_key)) {
+                kept_upgrades.insert(key);
                 continue;
             }
             if let Some(e) = self
@@ -653,18 +677,6 @@ impl ThumbService {
                 // The immutable job already on a drive worker is identified by ticket, not by
                 // its former slot. Pixel delivery resolves this current reservation instead.
                 e.job.reservation = reservation;
-                if e.visible == visible { continue; }
-                e.visible = visible;
-                let class = if e.visible {
-                    ReadClass::Tile
-                } else {
-                    ReadClass::Rest
-                };
-                if e.queued {
-                    self.reads.raise(&e.job, class);
-                } else if !e.finished {
-                    self.heads.raise(key, class);
-                }
                 continue;
             }
             let Some(node) = snapshot.folders.get(&key.folder) else {
@@ -746,7 +758,10 @@ impl ThumbService {
                 },
             );
             if !cloud && !available {
-                if visible { self.reads.yield_for_visible(); }
+                if visible && !give_way {
+                    self.reads.yield_for_visible();
+                    give_way = true;
+                }
                 if let Some(near) = kept_facts.or_else(|| self.heads.near(key).cloned()) {
                     self.queue(key, near, visible);
                 } else {
@@ -756,9 +771,9 @@ impl ThumbService {
                         let file = self.entries[&key].job.picture_file.clone();
                         self.heads.request_picture(key, class, &node.record, &node.path, key.folder, file);
                         self.head_asked.insert(key);
-                    } else {
+                    } else if visible {
                         // A sample/quiet head is already queued or active. Its completion supplies
-                        // these same near facts; promote the queued job, never open a second copy.
+                        // these same near facts. Preserve a date's priority for offscreen work.
                         self.heads.raise(key, class);
                     }
                 }
@@ -767,7 +782,8 @@ impl ThumbService {
         // Reservations made later in this batch may replace a resident entry outside the new view.
         self.entries.retain(|key, e| {
             let current = slots.is_current(e.job.reservation);
-            let keep = current || (e.queued && !e.finished && !self.reads.drop_request(&e.job));
+            let keep = current || kept_upgrades.contains(key)
+                || (e.queued && !e.finished && !self.reads.drop_request(&e.job));
             if !current { e.visible = false; }
             if !keep {
                 self.reads.drop_request(&e.job);

@@ -335,15 +335,9 @@ fn zoom_one_to_one_waits_through_a_zoom_falcon_refuses_before_the_picture() {
     }
 }
 
-/// A WHEEL NOTCH THE RANGE SWALLOWS (the main session's reading of "14A", 13 December 2026: a notch outwards at Fit
-/// changes nothing, so it is not a zoom Falcon carries out): with the picture there and Zoom 1:1 pressed in the Library
-/// still waiting (before the tick), a notch outwards at Fit leaves the photo at Fit and the 1:1 waiting, and the tick
-/// does it once, at the stage's centre.
-///
-/// RED on the unchanged code: `zoom-at` called `roll_open::own_zoom()` before `zoom_notch_target`, so the swallowed
-/// notch dropped the wait.
+/// An outward wheel notch now goes below Fit. It takes precedence over a queued Library 1:1.
 #[test]
-fn zoom_one_to_one_waits_through_a_wheel_notch_the_range_swallows() {
+fn zoom_one_to_one_yields_to_a_wheel_notch_below_fit() {
     let rig = menu_rig(&["a", "b"], 4);
     let log = record(&rig);
     let _sizes = zoom_handlers(&rig);
@@ -353,8 +347,10 @@ fn zoom_one_to_one_waits_through_a_wheel_notch_the_range_swallows() {
     rig.app.set_photo_ready(true);
     rig.app.invoke_zoom_at(rig.app.get_stage_w() / 3.0, rig.app.get_stage_h() / 3.0, -1.0);
     flush();
-    assert!(at_fit(&rig), "a notch outwards at Fit changes nothing");
-    done_once_at_the_centre(&rig, r, "a notch outwards at Fit");
+    let smaller = rig.app.get_zoom();
+    assert!(smaller < 1.);
+    roll_open::photo_shown(&rig.app, r, GENERATION);
+    assert_eq!(rig.app.get_zoom(), smaller);
 }
 
 /// A zoom of the person's own that Falcon carries out and that ends back at Fit (`there`, then `back`), on the app's own

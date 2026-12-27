@@ -44,7 +44,7 @@ use std::{
 pub(crate) struct Edit {
     pub(crate) folder: FolderIx,
     pub(crate) name: String,
-    /// The manager's id when the edit was made (only for the pinned last-action sentence's `UndoEntry`).
+    /// The id at recording or handover (only for the pinned last-action sentence's `UndoEntry`).
     pub(crate) id: ShotId,
     restore: Restore,
     revealed_from: Option<FolderIx>,
@@ -71,6 +71,9 @@ pub(crate) struct Act {
 struct History {
     undo: Vec<Act>,
     redo: Vec<Act>,
+    /// Library turns now on the folder's stacks, by stamp. Only the folder holds the
+    /// restore values. Remember the owner and size so a partial group cannot transfer.
+    folder_turns: HashMap<u64, (FolderIx, usize)>,
     /// The act counter when the redo side was last written; another value means a new act was made since.
     redo_at: u64,
     act_seq: Weak<Cell<u64>>,
@@ -81,8 +84,9 @@ thread_local! {
     static HISTORY: RefCell<History> = RefCell::new(History::default());
 }
 
-/// The held notice for Ctrl+Z or Ctrl+Y whose newest act is a delete or a move (P5): `roll_events`'s, under its
-/// once-per-visit rule (`main.rs` takes the engine's events in one place, `roll_events_tests`).
+/// The held notice for Ctrl+Z or Ctrl+Y whose newest act is a delete or a move of the photo view's (P5):
+/// `roll_events`'s, under its once-per-visit rule (`main.rs` takes the engine's events in one place,
+/// `roll_events_tests`).
 pub(crate) use crate::roll_events::say_held;
 
 /// The same cap as the photo view's stack (`support::push_undo`).
@@ -240,7 +244,8 @@ pub(crate) fn record(marked: &Marked, verb: &'static str, group: bool) -> Option
     })
 }
 
-/// The stamp of the action Ctrl+Z would take back from the Library's side (`None`: none).
+/// The stamp of the marking or turning action Ctrl+Z would take back from the Library's side (`None`: none). The
+/// Library's newest delete or move is `library_file_ops::undo_top`'s; `transfers::library_top` orders the two.
 pub(crate) fn undo_top() -> Option<u64> {
     HISTORY.with(|h| h.borrow().undo.last().map(|a| a.seq))
 }
@@ -405,20 +410,102 @@ pub(crate) fn drop_newest(back: bool) -> Option<Act> {
     })
 }
 
+/// An action can use the ordinary writer only when every member has a live photo id there.
+/// The last-action sentence uses the editing session's own ids and never writes.
+fn photo_entry(act: &Act, id: impl Fn(&Edit) -> Option<ShotId>) -> Option<UndoEntry> {
+    let first = act.edits.first()?;
+    Some(match (first.restore, act.group) {
+        (Restore::Marks(v), false) => UndoEntry::Cull { id: id(first)?, rating: v.rating, mark: v.mark },
+        (Restore::Turn(delta), false) => UndoEntry::Rot { id: id(first)?, name: first.name.clone(), delta },
+        (Restore::Marks(_), true) => UndoEntry::Bulk { edits: act.edits.iter().map(|e| match e.restore {
+            Restore::Marks(v) => Some((id(e)?, v.rating, v.mark)), _ => None,
+        }).collect::<Option<_>>()?, verb: act.verb },
+        (Restore::Turn(_), true) => UndoEntry::BulkRot { turns: act.edits.iter().map(|e| match e.restore {
+            Restore::Turn(t) => Some((e.name.clone(), id(e)?, t)), _ => None,
+        }).collect::<Option<_>>()? },
+    })
+}
+
+/// Back from a combined list can leave no Library snapshot. Move complete actions for the
+/// returning folder to the ordinary writer while the landing still knows which photos stayed.
+/// Never reuse a Library editing id or split a group between two histories.
+pub(crate) fn return_to_folder(photo: &mut UndoRedo, shots: &[falcon_decode::Shot], landing: &crate::identity::LandingVerdict) {
+    crate::photo_open::prune_history(photo, landing);
+    if redo_top().is_none() && undo_top().is_none() { return; } // also retires an abandoned Redo branch
+    let ids = landing.now();
+    let stayed: HashMap<_, _> = shots.iter().enumerate().filter_map(|(pos, shot)| {
+        let id = ids.id_at(pos)?;
+        landing.landed_same(id).then_some(((ids.folder_at(pos)?, shot.name.as_str()), id))
+    }).collect();
+    let transfer = |source: &mut Vec<Act>, target: &mut Vec<crate::support::Act>, back: bool, turns: &mut HashMap<u64, (FolderIx, usize)>| {
+        source.retain(|act| {
+            let Some(entry) = photo_entry(act, |e| stayed.get(&(e.folder, e.name.as_str())).copied()) else { return true };
+            if matches!(entry, UndoEntry::Rot { .. } | UndoEntry::BulkRot { .. }) {
+                turns.insert(act.seq, (act.edits[0].folder, act.edits.len()));
+            }
+            let at = target.partition_point(|a| if back { a.seq < act.seq } else { a.seq > act.seq });
+            target.insert(at, crate::support::Act { seq: act.seq, entry });
+            false
+        });
+        target.drain(..target.len().saturating_sub(CAP));
+    };
+    HISTORY.with(|h| {
+        let History { undo, redo, folder_turns, .. } = &mut *h.borrow_mut();
+        transfer(undo, &mut photo.undo, true, folder_turns);
+        transfer(redo, &mut photo.redo, false, folder_turns);
+    });
+}
+
+fn library_turn(entry: &UndoEntry, folder: FolderIx, count: usize, shots: &[falcon_decode::Shot],
+    landing: &crate::identity::LandingVerdict) -> Option<(Vec<Edit>, bool)> {
+    let ids = landing.now();
+    let edit = |name: &str, id: ShotId, delta| {
+        let pos = ids.position_of(id)?;
+        (landing.landed_same(id) && ids.folder_at(pos)? == folder && shots.get(pos)?.name == name)
+            .then(|| Edit { folder, name: name.to_owned(), id, restore: Restore::Turn(delta), revealed_from: None })
+    };
+    match entry {
+        UndoEntry::Rot { name, id, delta } if count == 1 => Some((vec![edit(name, *id, *delta)?], false)),
+        UndoEntry::BulkRot { turns } if turns.len() == count =>
+            Some((turns.iter().map(|(name, id, delta)| edit(name, *id, *delta)).collect::<Option<_>>()?, true)),
+        _ => None,
+    }
+}
+
+/// After the carry and any returned photos, keep provenance only for surviving steps.
+/// On Forward to several folders, ordinary turns stay held. Only turns originally made
+/// through the Library go back to it, with the current values from either stack.
+pub(crate) fn finish_landing(photo: &mut UndoRedo, shots: &[falcon_decode::Shot], landing: &crate::identity::LandingVerdict) {
+    if HISTORY.with(|h| h.borrow().folder_turns.is_empty()) { return; }
+    if !crate::library_open::marks_through_library() {
+        HISTORY.with(|h| h.borrow_mut().folder_turns.retain(|seq, _|
+            photo.undo.binary_search_by_key(seq, |a| a.seq).is_ok()
+                || photo.redo.binary_search_by(|a| seq.cmp(&a.seq)).is_ok()));
+        return;
+    }
+    let _ = redo_top(); // retire a stale branch before inserting any live Redo
+    HISTORY.with(|h| {
+        let History { undo, redo, folder_turns, .. } = &mut *h.borrow_mut();
+        let transfer = |source: &mut Vec<crate::support::Act>, target: &mut Vec<Act>, back: bool| {
+            source.retain(|act| {
+                let Some(&(folder, count)) = folder_turns.get(&act.seq) else { return true };
+                let Some((edits, group)) = library_turn(&act.entry, folder, count, shots, landing) else { return true };
+                let at = target.partition_point(|a| if back { a.seq < act.seq } else { a.seq > act.seq });
+                target.insert(at, Act { seq: act.seq, edits, verb: TURN_VERB, group });
+                false
+            });
+            target.drain(..target.len().saturating_sub(CAP));
+        };
+        transfer(&mut photo.undo, undo, true);
+        transfer(&mut photo.redo, redo, false);
+        folder_turns.clear();
+    });
+}
+
 /// The pinned last-action row's sentence for the newest Library action (`support::last_act_sentence`'s own words):
 /// `subject` is its first photo's short name, `now` that photo's values as they are.
 pub(crate) fn last_act_sentence(act: &Act, subject: &str, now: Review) -> String {
-    let Some(first) = act.edits.first() else { return String::new() };
-    let entry = match (first.restore, act.group) {
-        (Restore::Marks(v), false) => UndoEntry::Cull { id: first.id, rating: v.rating, mark: v.mark },
-        (Restore::Turn(delta), false) => UndoEntry::Rot { id: first.id, name: first.name.clone(), delta },
-        (Restore::Marks(_), true) => UndoEntry::Bulk { edits: act.edits.iter().filter_map(|e| match e.restore {
-            Restore::Marks(v) => Some((e.id, v.rating, v.mark)), _ => None,
-        }).collect(), verb: act.verb },
-        (Restore::Turn(_), true) => UndoEntry::BulkRot { turns: act.edits.iter().filter_map(|e| match e.restore {
-            Restore::Turn(t) => Some((e.name.clone(), e.id, t)), _ => None,
-        }).collect() },
-    };
+    let Some(entry) = photo_entry(act, |e| Some(e.id)) else { return String::new() };
     crate::support::last_act_sentence(&entry, subject, now.rating, now.mark)
 }
 

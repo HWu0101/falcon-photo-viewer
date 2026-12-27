@@ -170,6 +170,8 @@ struct Group {
 
 pub(crate) struct RotationPlan {
     publication: SelectionPublication,
+    /// Edits during the off-thread count invalidate an Auto-orient decision.
+    revision: u64,
     groups: Vec<Group>,
     /// The walk's state when the count was taken: the Library's question is asked only over a finished walk.
     pub(crate) progress: crate::roll_model::Progress,
@@ -177,6 +179,62 @@ pub(crate) struct RotationPlan {
 }
 
 impl RotationPlan {
+    pub(crate) fn review_current(&self, saving: &LibrarySaving) -> bool {
+        self.publication.is_current() && self.revision == saving.generation() && !saving.rotation_running
+    }
+
+    /// The same photos as Apply, with the actual source kinds and pair membership from the
+    /// counted listing. A replaced file must not supply a new base for an older review entry.
+    pub(crate) fn review_photos(&self) -> impl Iterator<Item = (&ReviewKey, Shot, u8, [bool; 2])> {
+        self.groups.iter().flat_map(|group| {
+            let node = &group.node;
+            group.photos.iter().map(move |p| {
+                let row = node.record.named_row(&p.key.name).expect("counted by name");
+                // A write needs both members. A preview can still check the member
+                // being shown if the partner is unavailable.
+                let (finished, raw) = node.record.file_stamps(row as usize);
+                let current = |path: &Path, listed: Option<Stamp>| {
+                    let Some(now) = stamp(path) else { return false };
+                    match p.stamps.iter().find(|(counted, _)| counted == path) {
+                        Some((_, was)) => *was == now,
+                        None => listed == Some(now),
+                    }
+                };
+                let listed = [
+                    p.plan.finished.as_ref().is_some_and(|f| current(f, finished)),
+                    p.plan.raw.as_ref().is_some_and(|r| current(r, raw)),
+                ];
+                (&p.key, node.record.shot(&node.path, row as usize), p.plan.delta, listed)
+            })
+        })
+    }
+
+    /// Commit only the review edits, with the same folder ownership as a Library turn. Check
+    /// every journal before changing any. The usual dirty-folder save owns persistence. This
+    /// decision starts neither an Apply job nor a sidecar write.
+    pub(crate) fn adjust_review(
+        &self,
+        saving: &mut LibrarySaving,
+        changes: &HashMap<ReviewKey, u8>,
+    ) -> bool {
+        if !self.review_current(saving) { return false; }
+        for group in &self.groups {
+            if support::review_data_unresolved(&group.node.path) { return false; }
+            let Ok(live) = saving.acquire(&group.node) else { return false };
+            if live.session.refresh_library(&live.shots, &live.store).is_err()
+                || group.photos.iter().any(|p| live.session.turn(&p.key.name) != p.plan.delta)
+            {
+                return false;
+            }
+        }
+        for (key, &turn) in changes {
+            saving.live[&key.folder].session.set_turn(&key.name, turn);
+            saving.dirty.insert(key.folder);
+        }
+        if !changes.is_empty() { saving.bump(); }
+        true
+    }
+
     pub(crate) fn folders(&self) -> impl Iterator<Item = (&Path, &RotationNumbers)> {
         self.groups
             .iter()
@@ -364,11 +422,13 @@ pub(crate) fn prepare_with(
     }
     let (tx, rx) = mpsc::channel();
     let writes = saving.jpeg_writes.clone();
+    let revision = saving.generation();
     std::thread::Builder::new()
         .name("library-rotation-count".into())
         .spawn(move || {
             let mut plan = RotationPlan {
                 publication,
+                revision,
                 groups: Vec::new(),
                 progress: snapshot.progress,
                 issues: BTreeMap::new(),

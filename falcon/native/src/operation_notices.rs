@@ -367,8 +367,7 @@ pub(crate) fn show_transient_toast(
 
 /// A short card with a panel button, raised only where it can be seen: the same teardown, notice and clamped time
 /// on screen as [`show_transient_toast`], and the button's pill on the card. While the bell's panel is open it covers
-/// the card, so nothing is written and the answer is `false` (the end-of-folder notice, `roll_events`, keeps its
-/// once-per-run request for a later end). `true` when the card was written.
+/// the card, so nothing is written and the answer is `false`. `true` when the card was written.
 pub(crate) fn show_button_toast(
     a: &MainWindow,
     counts_unread: &Cell<bool>,
@@ -406,11 +405,9 @@ pub(crate) fn show_ask_toast(a: &MainWindow, counts_unread: &Cell<bool>, toast_l
     toast_left.set(support::ASK_MS); // NO clamp — see `support::ASK_MS`
 }
 
-/// The target of a notice's button: "Open Settings" (`toast-settings`), "Open Folders panel" (`toast-folders`, the
-/// end-of-folder notice's) or "Close anyway" (`toast-close-anyway`, the notice of a close that waits for the Library's
-/// saves, `library_notices.rs`).
+/// The two actions on a notice card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PanelButton { OpenSettings, OpenFolders, CloseAnyway }
+pub(crate) enum PanelButton { OpenSettings, CloseAnyway }
 
 /// Write a transient card: `text`, and the pill of `button` if any (every other pill goes).
 ///
@@ -441,7 +438,6 @@ pub(crate) fn write_toast_card(a: &MainWindow, counts_unread: &Cell<bool>, text:
     // raise, still `support::clear_bulk_ask`, and still runs on every raise.
     a.set_toast_acm_key("".into());
     a.set_toast_settings(button == Some(PanelButton::OpenSettings));
-    a.set_toast_folders(button == Some(PanelButton::OpenFolders));
     a.set_toast_close_anyway(button == Some(PanelButton::CloseAnyway));
     a.set_toast_show(true);
     counts_unread.set(false); // v0.8.120 (Y43): nothing was counted, so its × must not discount
@@ -756,7 +752,7 @@ pub(crate) fn step_notifs(
     // Worker op-result → a pending event. v0.8.134 (F-2): the severity is the WRITER's, carried in
     // the slot, because "error red, else success" had no third answer and the conversion-refusal
     // notice — nothing lost, nothing converted — rendered green. The "Show" folder is
-    // captured with a web worker's result; legacy immediate results use the current folder. An event opens
+    // captured with Copy, Move and Export results; legacy immediate results use the current folder. An event opens
     // the folder it happened in — never whatever folder is open later.
     if let Some(result) = sel_status_slot.try_lock().ok().and_then(|mut g| g.take()) {
         // v0.8.120 (O7): the `app.set_sel_busy(false)` that used to sit here is GONE — the flag is
@@ -886,8 +882,6 @@ pub(crate) fn step_notifs(
             // same reset discipline as `toast_recover`, so it cannot leak onto the next toast).
             app.set_toast_acm_key(acm_key.into());
             app.set_toast_settings(panel_button == Some(PanelButton::OpenSettings));
-            // …and the "Open Folders panel" pill, by the same rule.
-            app.set_toast_folders(panel_button == Some(PanelButton::OpenFolders));
             app.set_toast_close_anyway(panel_button == Some(PanelButton::CloseAnyway));
             // R29: a clean delete's card, and the picture if it names one photo. A blank tile if its
             // thumbnail hadn't loaded (R35). Set from the entry, as the pills are.
@@ -944,7 +938,7 @@ pub(crate) fn step_notifs(
     {
         app.set_toast_jump(-1);
     }
-    // ── Toast countdown — also drop an undoable toast the moment its Undo is no longer available.
+    // ── Toast countdown — drop a card when its act is taken back. Leaving the folder hides only its Undo.
     //
     // v0.8.155 (D2, OWNER RULING 2 + Q27): WALL CLOCK, AND FROZEN WHILE A DIALOG BLOCKS THE CARD.
     // This used to be `toast_left - 1` once per tick, which made the linger a tick-count. Two
@@ -978,12 +972,21 @@ pub(crate) fn step_notifs(
     if app.get_toast_show() {
         let n = toast_spend(toast_left.get(), elapsed_ms, app.get_toast_blocked());
         toast_left.set(n);
-        // R36: a card whose act has been taken back clears at once, by every route.
-        // (An act of the Library's is live while the Library can take it back, `library_file_ops::offers`.)
-        let library_act = crate::library_file_ops::offers(app.get_toast_seq() as u64);
-        let act_taken = !library_act
-            && ((app.get_toast_undoable() && !history.borrow().move_live(app.get_toast_seq() as u64, &live_dir.borrow()))
-                || (app.get_toast_recover() && !history.borrow().has_delete(app.get_toast_seq() as u64)));
+        // R36: taking the act back clears its card. A move that finished while its folder
+        // was away still has its record and its Show button. Like the row, the card offers
+        // Undo only in that folder, even if another move is available here.
+        let seq = app.get_toast_seq();
+        let act_taken = if seq < 0 || crate::library_file_ops::offers(seq as u64) {
+            false
+        } else if app.get_toast_recover() {
+            !history.borrow().has_delete(seq as u64)
+        } else if let Some(moved) = history.borrow().move_by_seq(seq as u64) {
+            let live = support::move_undo_live(&moved.folder, moved.pairs.len(), &live_dir.borrow());
+            if live != app.get_toast_undoable() { app.set_toast_undoable(live); }
+            false
+        } else {
+            app.get_toast_undoable()
+        };
         if n <= 0 || act_taken {
             app.set_toast_show(false);
             app.set_toast_more(0); // D1: the toast chain ended → clear the "+N" superseded counter
@@ -1041,7 +1044,11 @@ pub(crate) fn step_immersive_reveal(
     // hovering the revealed card (v0.8.35: the card now hosts the interactive EXIF action row, so it
     // has panel hover — chip-panel-hot — exactly like the RAW peek's raw-panel-hot below).
     let chip_ctx = imm && !app.get_compare();
-    let chip_hot = chip_ctx && (app.get_chip_corner_hot() || app.get_chip_panel_hot());
+    // The navigator sits above the revealed controls. Letting them time out during
+    // a drag would move the map underneath the pointer and jump across the photo.
+    let hold_zoom = app.get_zoom_panel_mounted();
+    let chip_hot = chip_ctx && (app.get_chip_corner_hot() || app.get_chip_panel_hot()
+        || (line && (hold_zoom || (app.get_navigator_hot() && app.get_fs_line_shown()))));
     let chip_new = if chip_ctx { reveal_linger_step(chip_left.get(), chip_hot, arm) } else { 0 };
     chip_left.set(chip_new);
     app.set_chip_revealed(chip_new > 0);
@@ -1056,7 +1063,8 @@ pub(crate) fn step_immersive_reveal(
     // `raw-revealed || raw-reveal-eff-i` disjunct the panel carries), so one click expands. Before
     // that the countdown ran with nothing at either end of it: a silent nothing, the L25 class.
     let raw_ctx = chip_ctx && app.get_raw_open() && !line;
-    let raw_hot = raw_ctx && (app.get_raw_corner_hot() || app.get_raw_panel_hot());
+    let raw_hot = raw_ctx && (app.get_raw_corner_hot() || app.get_raw_panel_hot() || hold_zoom
+        || (app.get_navigator_hot() && app.get_raw_revealed()));
     let raw_new = if raw_ctx { reveal_linger_step(raw_left.get(), raw_hot, arm) } else { 0 };
     raw_left.set(raw_new);
     app.set_raw_revealed(raw_new > 0);
@@ -1307,7 +1315,7 @@ impl NotifEntry {
         self.panel_button = Some(PanelButton::OpenSettings);
         self
     }
-    /// The "Close anyway" pill: the entry of a close that waits for the Library's saves (`library_notices.rs`), which
+    /// The "Close anyway" pill: the entry of a close that waits for review saves (`library_notices.rs`), which
     /// carries its notice's button in the bell's list for as long as the wait lasts. Builder.
     pub(crate) fn with_close_anyway(mut self) -> Self {
         self.panel_button = Some(PanelButton::CloseAnyway);
@@ -1845,7 +1853,9 @@ pub(crate) fn op_result_notification(
 ) -> NotifEntry {
     let (text, severity, kind, origin) = result;
     let dir = origin.unwrap_or_else(|| current_dir.to_string());
-    let undoable = kind == 1 && can_undo_move;
+    // A partial Undo (3) still reveals the original folder, and can offer the same
+    // move again for the files it left behind.
+    let undoable = matches!(kind, 1 | 3) && can_undo_move;
     NotifEntry {
         text, kind: severity.notif_kind(), reveal_path: result_reveal_path(kind, &dir),
         undoable, jump_to: -1, jump_name: String::new(), panel_button: None, acm_key: String::new(), recover: false, dir,

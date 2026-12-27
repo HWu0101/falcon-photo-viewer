@@ -108,6 +108,9 @@ pub(crate) struct Film {
     /// keeps thumbnails near it as well as near the current photo and the filmstrip, so rows the
     /// user scrolls back to are still in RAM when the dock is far from the current photo.
     pub(crate) grid_anchor: Cell<Option<usize>>,
+    /// Space above and below the photo rows at the last grid step. A sibling lookup can
+    /// add or remove buttons after the grid has already been scrolled.
+    pub(crate) grid_buttons: Cell<crate::folder_grid::GridButtons>,
     /// 2026-10-27 (round 2b review C-01): cached thumbnails whose frost mip `drain_thumbs`' belt
     /// trimmed. The frost map keeps the `THUMB_CACHE_MAX` nearest while the thumbnail cache may keep
     /// the whole folder, and only a thumbnail decode makes a mip, so a preview window whose thumbnails
@@ -170,6 +173,7 @@ impl Film {
             pinned: RefCell::new(HashSet::new()),
             visible_pending: RefCell::new(HashSet::new()),
             grid_anchor: Cell::new(None),
+            grid_buttons: Cell::default(),
             mipless: RefCell::new(crate::identity::ShotSet::new()),
             frost_window: Cell::new((1, 0)),
             losses: Cell::new(0),

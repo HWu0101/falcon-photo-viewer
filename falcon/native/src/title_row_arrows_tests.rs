@@ -54,7 +54,7 @@ fn folder_rows(app: &ui::MainWindow) -> usize {
 /// arrow's, the 16 px after that, of one height; the one under the pointer is the bright one, the other the quiet one.
 /// The name's zone begins where the folder before ends its arrow's part (5 px before the name) and the arrow's zone is
 /// its part, so the pointer is always on exactly one folder. NO NAME MOVES when the pointer comes. A click on the name
-/// opens that folder and no menu (tooltip: its path and "Open folder"); a click on the "›" opens that folder's menu and
+/// opens its photos and no menu (tooltip: its path and "Show all in photo view"); a click on the "›" opens that folder's menu and
 /// no folder (no tooltip); while the menu is open the arrow's part stays bright and the name's quiet, wherever the
 /// pointer is; a second click on the "›" closes it; a click on another folder's "›" moves the menu there. A right click
 /// on the "›" does nothing; on the name it copies the path. A press on the name released on the "›" does nothing. The
@@ -103,12 +103,12 @@ fn a_folders_name_and_its_arrow_are_two_buttons_with_two_highlights() {
         let (b, q) = lit(&app);
         assert!(b.len() == 1 && q.len() == 1 && near(b[0].0, txt[2].0 - 6.0), "way {way}: 5 px before the next name is the next folder's ({b:?}, {q:?})");
         hover(&app, name.0, name.1);
-        assert_eq!(app.global::<ui::Tip>().get_text().as_str(), "D:\\Pictures\nOpen folder", "way {way}: the name's tooltip");
+        assert_eq!(app.global::<ui::Tip>().get_text().as_str(), "D:\\Pictures\nShow all in photo view", "way {way}: the name's tooltip");
         hover(&app, arrow.0, arrow.1);
         assert_eq!(app.global::<ui::Tip>().get_text().as_str(), "", "way {way}: the \"›\" has no tooltip");
         // The name opens the folder; the "›" opens the menu.
         click(&app, name.0, name.1);
-        assert_eq!(*log.borrow(), vec![(0, "D:\\Pictures".to_string())], "way {way}: a click on the name opens that folder");
+        assert_eq!(*log.borrow(), vec![(4, "D:\\Pictures".to_string())], "way {way}: a click on the name opens that folder");
         assert!(!app.get_row_menu_open(), "way {way}: and no menu");
         log.borrow_mut().clear();
         click(&app, arrow.0, arrow.1);

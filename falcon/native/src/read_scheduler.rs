@@ -47,13 +47,16 @@ pub(crate) enum ReadClass {
     Tile = 2,
     /// A visible Review-panel tile shares turns with the roll's visible tiles.
     PanelTile = 3,
+    /// Visible previews beside the roll bar. Behind both grids; unlike
+    /// PanelTile these never alternate turns with the roll's visible tiles.
+    RollJump = 4,
     /// A remembered date, placement sample or raised date for what is on screen.
-    Date = 4,
+    Date = 5,
     /// With the app clock on, the star-count read of a folder that has left the view (`roll_thumbs`, where nothing
     /// on screen waits for it): narrowed while hands are on. Shares Date queue order and foreground accounting.
-    AheadDate = 5,
+    AheadDate = 6,
     /// Everything else (ahead of the person, or the whole tree in quiet time).
-    Rest = 6,
+    Rest = 7,
 }
 
 /// The drive a path is on, as far as the path's own text says it (no call): on Windows the path's prefix (a drive
@@ -907,18 +910,18 @@ mod tests {
             let mut drive = DriveState { queue: BTreeMap::new(), awaited_rest: 0, next_visible: None, seq: 0, clients: 0,
                 running: 4, running_ahead: 4, listings: 0, park_exceptions: 0, library_parked: false, walk_waits: false, moving_width: 4, width: 19, closed: false };
             for (seq, class) in [ReadClass::AheadDate, ReadClass::Date, ReadClass::Rest,
-                    ReadClass::PanelTile, ReadClass::Tile, ReadClass::Clicked, ReadClass::Hover].into_iter().enumerate() {
+                    ReadClass::RollJump, ReadClass::PanelTile, ReadClass::Tile, ReadClass::Tile, ReadClass::Clicked, ReadClass::Hover].into_iter().enumerate() {
                 drive.enqueue((class.queue_class(), 0, seq as u64, 0, seq as u64), (1, Scheduled { picture: None, class, awaited: false, walk_cache: false, run: Box::new(|| {}) }));
             }
             let admitted: Vec<_> = std::iter::from_fn(|| drive.next_read(hands)).map(|job| job.class).collect();
-            assert_eq!(&admitted[..4], &[ReadClass::Clicked, ReadClass::Hover, ReadClass::Tile, ReadClass::PanelTile]);
+            assert_eq!(&admitted[..6], &[ReadClass::Clicked, ReadClass::Hover, ReadClass::Tile, ReadClass::PanelTile, ReadClass::Tile, ReadClass::RollJump]);
             if active {
-                assert_eq!(&admitted[4..], &[ReadClass::Date], "a visible date passes an ahead date");
+                assert_eq!(&admitted[6..], &[ReadClass::Date], "a visible date passes an ahead date");
                 drive.running_ahead -= 1;
                 assert_eq!(drive.next_read(hands).unwrap().class, ReadClass::AheadDate);
                 drive.running_ahead += 1;
                 assert!(drive.next_read(hands).is_none());
-            } else { assert_eq!(&admitted[4..], &[ReadClass::AheadDate, ReadClass::Date, ReadClass::Rest]); }
+            } else { assert_eq!(&admitted[6..], &[ReadClass::AheadDate, ReadClass::Date, ReadClass::Rest]); }
         });
     }
 

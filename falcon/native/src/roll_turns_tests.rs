@@ -53,6 +53,15 @@ fn jpeg_bytes() -> Vec<u8> {
     jpeg
 }
 
+/// A 48 × 32 JPEG tagged for portrait display (clockwise EXIF orientation 6).
+fn tagged_portrait() -> Vec<u8> {
+    let mut bytes = jpeg_bytes();
+    bytes.truncate(bytes.len() - 2);
+    let pixels = falcon_decode::encode_jpeg_rgb(&vec![128; 48 * 32 * 3], 48, 32, 90).unwrap();
+    bytes.extend_from_slice(&pixels[2..]);
+    bytes
+}
+
 impl Rig {
     /// The roll's folder record of `shoot`.
     fn node(&self, shoot: &str) -> crate::roll_model::Node {
@@ -407,6 +416,152 @@ fn two_turned() -> (Rig, Photo, Win) {
     }
     rig.app.set_sel_open(true);
     (rig, photo, win)
+}
+
+/// Install the real dialog answer over the rig's window pieces. The rig has no GPU or
+/// background decoders, so its Settings callback publishes just the display mirror.
+fn auto_off(rig: Rig, win: Win) -> (Rc<Rig>, Rc<Win>) {
+    let (rig, win) = (Rc::new(rig), Rc::new(win));
+    let rot = win.side.rot.clone();
+    rot.auto.set(false);
+    rig.app.set_auto_orient(false);
+    rig.app.on_set_auto_orient(move |on| rot.auto.set(on));
+    let (view, state) = (Rc::downgrade(&rig), Rc::downgrade(&win));
+    rig.app.on_rotation_review_answer(move |yes| {
+        state.upgrade().unwrap().with(&view.upgrade().unwrap(), |w| lr::review::answer(w, yes));
+    });
+    (rig, win)
+}
+
+/// The former photo plan wrote two turns for a portrait displayed with one. Adding
+/// rather than subtracting the saved turn here also loses the second photo's chosen angle.
+#[test]
+fn auto_off_photo_preserves_the_preview_and_needs_another_apply() {
+    use crate::identity::{LiveList, ShotIndex};
+    let rig = Rig::new(&["a"], 3);
+    library(&rig.app, false);
+    let dir = rig.tree.root.join("a");
+    let table = Rc::new(crate::folder_table::FolderTable::new());
+    let row = table.land_open(dir.to_str().unwrap(), false);
+    let shots = Arc::new(vec![Real::jpeg(&dir, 0), Real::jpeg(&dir, 1), pair(&dir, 2)]);
+    // The third photograph has an XMP orientation on its RAW member. No RAW pixels are decoded.
+    let raw = shots[2].raw.as_ref().unwrap();
+    let raw_sidecar = falcon_decode::sidecar_path_for(raw, true);
+    let xmp = br#"<rdf:Description tiff:Orientation="8"/>"#;
+    fs::write(raw, b"generated RAW placeholder").unwrap();
+    fs::write(&raw_sidecar, xmp).unwrap();
+    let index = Arc::new(ShotIndex::first(3).owned_by(row.folder));
+    let list = Arc::new(Mutex::new(LiveList::new(shots.clone(), index.clone())));
+    let mut win = Win::new(&list);
+    win.side.rot = Rc::new(RotState::in_table(false, table));
+    let (rig, win) = auto_off(rig, win);
+    let rot = &win.side.rot;
+    rot.set_raw_mode(true);
+    rig.app.set_grid_open(true);
+    crate::support::push_undo(&win.history, 1, index.id_at(0).unwrap(), 0, 0);
+    for (i, shot) in shots.iter().enumerate() {
+        fs::write(shot.jpg.as_ref().unwrap(), tagged_portrait()).unwrap();
+        assert_eq!(falcon_decode::read_orientation(shot, false), Some(6));
+        rot.note_base(i, 1);
+        rot.rotate(&rot.key(&shot.name), i, if i == 0 { 1 } else { -1 });
+        crate::support::push_undo_rot(&win.history, 2 + i as u64, &shot.name, index.id_at(i).unwrap(), 0);
+    }
+    let ask = || {
+        win.with(&rig, lr::review::folder);
+        win.until(&rig, "photo question", |_| rig.app.get_confirm_kind() != 0);
+        assert_eq!(rig.app.get_confirm_kind(), 12);
+        let words = crate::test_rig::confirm_state().published().clone();
+        assert!(words.body.contains("2 of 3 photos"), "the RAW is displayed beside the grid dock");
+        assert!(words.notices.iter().any(|n| n.contains("1 RAW + image pair")));
+    };
+    ask();
+    rig.app.invoke_confirm_answer(0);
+    assert!(!rot.auto.get() && !rig.app.get_auto_orient());
+    assert_eq!(rot.count_rotated(), 3);
+    assert_eq!(win.history.borrow().top_seq(), Some(4));
+    ask();
+    rig.app.invoke_confirm_answer(1);
+    win.until(&rig, "Auto-orient enabled", |_| rot.auto.get());
+    assert!(rig.app.get_auto_orient());
+    assert_eq!((rot.effective(0), rot.effective(1), rot.effective(2)), (1, 3, 3));
+    assert_eq!(fs::read(&raw_sidecar).unwrap(), xmp);
+    assert_eq!(rot.rotations_snapshot(), BTreeMap::from([("p000001".into(), 2)]));
+    assert_eq!(win.history.borrow().top_seq(), Some(1), "only the turns were retired");
+    for s in shots.iter() {
+        let path = s.jpg.as_ref().unwrap();
+        assert_eq!(fs::read(path).unwrap(), tagged_portrait());
+        assert!(!falcon_decode::sidecar_path_for(path, false).exists());
+    }
+    let plans = crate::support::rotation_apply_plans(rot, &shots);
+    assert_eq!(plans.len(), 1);
+    assert!(falcon_decode::apply_rotation(&plans[0].2).ok);
+    assert_eq!(falcon_decode::read_orientation(&shots[1], false), Some(8));
+}
+
+/// The old Library Apply changed the portrait from tag 6 to 3. Using only a file
+/// name here also merges two folders' decisions, and ignoring the sidecar drops both.
+#[test]
+fn auto_off_library_apply_checks_before_writing() {
+    let (rig, photo, win) = two_turned();
+    let path = rig.tree.root.join("a/p000000.jpg");
+    let second = rig.tree.root.join("b/p000000.jpg");
+    for file in [&path, &second] { fs::write(file, tagged_portrait()).unwrap(); }
+    let sidecar = falcon_decode::sidecar_path_for(&second, false);
+    let text = br#"<rdf:Description tiff:Orientation="3" xmp:Rating="4"/>"#;
+    fs::write(&sidecar, text).unwrap();
+    let (pa, pb) = (photo.position("a", "p000000"), photo.position("b", "p000000"));
+    let (rig, win) = auto_off(rig, win);
+    assert_eq!(win.side.rot.effective(pa), 1);
+    win.with(&rig, |w| lr::ask(w, true));
+    win.until(&rig, "the question", |_| rig.app.get_confirm_kind() != 0);
+    assert_eq!(rig.app.get_confirm_kind(), 12);
+    let spec = crate::test_rig::confirm_state().published().clone();
+    assert_eq!(spec.count, 2);
+    assert!(spec.body.contains("1 of 2 photos"));
+    assert!(spec.notices.is_empty());
+    rig.app.invoke_confirm_answer(1);
+    win.until(&rig, "Auto-orient enabled", |_| win.side.rot.auto.get());
+    assert_eq!((rig.journal("a", 0), rig.journal("b", 0)), (0, 3));
+    assert_eq!((rig.tile_turns("a", 0, 0), rig.tile_turns("b", 0, 3)), (0, 3));
+    assert_eq!((win.side.rot.effective(pa), win.side.rot.effective(pb)), (1, 1));
+    assert_eq!((rig.saved_turns("a"), rig.saved_turns("b")),
+        (BTreeMap::new(), BTreeMap::from([("p000000".into(), 3)])));
+    assert!(crate::library_marks::undo_top().is_none());
+    assert_eq!(fs::read(&path).unwrap(), tagged_portrait());
+    assert_eq!(fs::read(&second).unwrap(), tagged_portrait());
+    assert_eq!(fs::read(&sidecar).unwrap(), text);
+    assert!(!falcon_decode::sidecar_path_for(&path, false).exists());
+    assert!(win.line().is_none());
+}
+
+/// A cloud-only sidecar hides an otherwise matching tag. Counting it as local
+/// would clear the turn. A changed journal makes the first answer obsolete.
+#[test]
+fn auto_off_library_leaves_unchecked_turns_and_rejects_a_stale_answer() {
+    let (rig, _photo, mut win) = two_turned();
+    let cloud = rig.tree.root.join("a/p000000.jpg.xmp");
+    win.cloud = Arc::new(move |path| path == cloud);
+    let (rig, win) = auto_off(rig, win);
+    let ask = || {
+        win.with(&rig, |w| lr::ask(w, true));
+        win.until(&rig, "the question", |_| rig.app.get_confirm_kind() == 12);
+        let spec = crate::test_rig::confirm_state().published().clone();
+        assert!(spec.notices.iter().any(|n| n.contains("Couldn’t check 1 photo")));
+        assert!(spec.body.contains("1 of 2 photos"));
+    };
+    ask();
+    rig.app.set_confirm_kind(0);
+    rig.outline(rig.rank_of("b", 0));
+    rig.key("r");
+    win.with(&rig, |w| lr::review::answer(w, true));
+    win.with(&rig, lr::step);
+    assert!(!win.side.rot.auto.get() && !rig.app.get_auto_orient());
+    assert_eq!(rig.journal("b", 0), 2);
+    rig.key("R");
+    ask();
+    rig.app.invoke_confirm_answer(1);
+    win.until(&rig, "Auto-orient enabled", |_| win.side.rot.auto.get());
+    assert_eq!((rig.journal("a", 0), rig.journal("b", 0)), (1, 0));
 }
 
 /// THE PANEL'S APPLY ROTATIONS OVER THE LIBRARY: a press counts every folder of the Library off the window thread; the

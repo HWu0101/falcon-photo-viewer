@@ -146,11 +146,14 @@ fn look_at(app: &ui::MainWindow, r: R) -> Look {
 fn the_four_rows_are_the_corner_pills_glass_at_their_own_corners() {
     let ids: Vec<GlassId> = GlassId::ALL.to_vec();
     let at = |id: GlassId| ids.iter().position(|i| *i == id).expect("an id");
+    assert_eq!(at(GlassId::NoteFs) + 1, at(GlassId::ZoomControls));
+    assert_eq!(at(GlassId::ZoomControls) + 1, at(GlassId::ZoomNavigator));
     assert_eq!(
-        [at(GlassId::NoteFs) + 1, at(GlassId::LibraryHeading), at(GlassId::LibraryLine), at(GlassId::LibraryNote), at(GlassId::LibraryBar), at(GlassId::Settings) - 2],
+        [at(GlassId::ZoomNavigator) + 1, at(GlassId::LibraryHeading), at(GlassId::LibraryLine), at(GlassId::LibraryNote), at(GlassId::LibraryBar), at(GlassId::Settings) - 2],
         [at(GlassId::LibraryHeading), at(GlassId::LibraryHeading), at(GlassId::LibraryHeading) + 1, at(GlassId::LibraryHeading) + 2, at(GlassId::LibraryHeading) + 3, at(GlassId::LibraryBar)],
-        "the paint order: after the second note, heading, line, note, bar, then the upper bar (library_narrow_bar_tests.rs) and Settings"
+        "the paint order: after the zoom navigator, heading, line, note, bar, then the upper bar (library_narrow_bar_tests.rs) and Settings"
     );
+    assert_eq!(at(GlassId::Jump) + 1, at(GlassId::RollJump), "Library jump list over Review");
     for (id, surface, radius, ..) in FOUR {
         let row = glass_registry::row(id);
         assert!(matches!(row.surface, Pick::One(s) if s == surface), "{id:?}: its surface");

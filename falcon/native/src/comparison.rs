@@ -72,7 +72,7 @@ impl State {
         // Compare: A and B are INDEPENDENT indices, each feeding its own half-image + badges + aspect.
         // `current` mirrors the ACTIVE half (cmp-focus) so rating/flag/EXIF target it; the tick writes
         // current back to the active half's index, so navigating moves the active half. The 1:1 zoom is
-        // sized from each half's SOURCE dims (roi_src probe), so no displayed-dims cache is needed.
+        // sized from the focused half's finished image or developed RAW dimensions.
         let cmp_a_idx = Rc::new(Cell::new(0usize));
         let cmp_b_idx = Rc::new(Cell::new(0usize));
         // v0.8.125 (C1 / design-sweep O1): what each compare half is ACTUALLY showing (`HalfFrame`).
@@ -295,9 +295,7 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
                     a.set_pin_b(false);
                     a.set_cmp_wheel(0); // Browse
                 }
-                a.set_zoom(1.0); // enter/leave compare at fit
-                a.set_pan_x(0.0);
-                a.set_pan_y(0.0);
+                inspection::reset(&a); // enter/leave compare at fit
                 a.set_cmp_pan_fx(0.0);
                 a.set_cmp_pan_fy(0.0);
             }
@@ -316,121 +314,28 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
         let awz = app.as_weak();
         app.on_compare_one_to_one(move || {
             let input = Instant::now();
-            let compare_oto = &compare_one_to_one.comparison.compare;
-            let aidx_oto = &compare_one_to_one.comparison.cmp_a_idx;
-            let bidx_oto = &compare_one_to_one.comparison.cmp_b_idx;
-            let roi_oto = &compare_one_to_one.render.cells.roi; // v0.8.31 (§64): roi_src source-dim memo via RoiZoom
-            let shots_oto = &compare_one_to_one.photos.shots;
-            let rot_oto = &compare_one_to_one.photos.rot; // v0.8.0: roi_src/source dims are UNORIENTED — swap w/h for odd turns
-            let tcu_oto = &compare_one_to_one.notices.toast_counts_unread;
-            let toast_left_oto = &compare_one_to_one.notices.toast_left;
-            if !compare_oto.get() {
+            let state = &compare_one_to_one.comparison;
+            if !state.compare.get() {
                 return;
             }
             if let Some(a) = awz.upgrade() {
-                roi_oto.clear_click();
-                let sw = a.get_stage_w();
-                let sh = a.get_stage_h();
-                let active_b = a.get_cmp_focus() == 1;
-                // Each half fits in its OWN aspect → size 1:1 from the ACTIVE half's box + source.
-                let registered = if active_b { a.get_cmp_zoom_aspect_b() } else { a.get_cmp_zoom_aspect_a() };
-                let aspect = if registered > 0.0 { registered }
-                    else if active_b { a.get_cmp_aspect_b() } else { a.get_cmp_aspect_a() };
-                let hw = ((sw - 2.0) / 2.0).max(1.0); // one compare half (2 px centre gap)
-                let wb = (hw / sh.max(1.0)) < aspect;
-                let bw = if wb { hw } else { sh * aspect }; // fit width in the half box
-                // 1:1 = one SOURCE pixel ≈ one screen pixel — use the source long-side (cached header
-                // probe / on-demand probe), NOT the displayed texture (detail_cap/ROI caps it below
-                // source), so "1:1" on a > detail_cap image truly hits source res. Keyed by the active
-                // half's index, so no stale-dims guard is needed (source dims are per-index, not per-tex).
-                let idx = if active_b { bidx_oto.get() } else { aidx_oto.get() };
-                // v0.8.0: `roi_src` + `source_dimensions` are UNORIENTED file-header dims, but `bw`
-                // derives from the ORIENTED per-half aspect — for an odd-turns shot the displayed
-                // WIDTH maps to the source HEIGHT, so pick the ORIENTED source width (mirrors the
-                // single-view focus math + `step_zoom_pct`). The insert keeps the raw (unoriented) `d`.
-                let eff = rot_oto.effective(idx);
-                let native_w = {
-                    let cached = roi_oto
-                        .src
-                        .borrow()
-                        .get(&idx)
-                        .map(|&(w, h)| if eff & 1 == 1 { h } else { w })
-                        .filter(|&w| w > 0);
-                    cached
-                        .or_else(|| {
-                            let d = shots_oto.lock().unwrap_or_else(|e| e.into_inner()).get(idx).and_then(source_dimensions);
-                            if let Some(d) = d {
-                                window_render::record_source_dims(roi_oto, idx, d);
-                            }
-                            d.map(|(w, h)| if eff & 1 == 1 { h } else { w })
-                        })
-                        .unwrap_or(0) as f32
-                };
-                let sf = a.window().scale_factor();
-                if bw > 0.0 && sf > 0.0 && native_w > 0.0 {
-                    let z = (native_w / (bw * sf)).clamp(1.0, MAX_ZOOM);
-                    let changed = z != a.get_zoom();
-                    if changed { crate::zoom_trace::input(&a, idx, false, input); }
-                    a.set_zoom(z);
-                    a.set_pan_x(0.0);
-                    a.set_pan_y(0.0);
-                    a.set_cmp_pan_fx(0.0); // 1:1 recentres both halves (#7)
-                    a.set_cmp_pan_fy(0.0);
-                    if changed {
-                        roi_oto.remember_click(&a, input, compare_one_to_one.folder_opening.generation().load(Ordering::Relaxed),
-                            [aidx_oto.get(), bidx_oto.get()], rot_oto);
-                    }
-                } else if native_w <= 0.0 {
-                    // v0.8.119 (design-sweep O33): the RAW-only case. `source_dimensions` reads
-                    // `shot.jpg`, which is None for a RAW-only shot, so `native_w` is 0 and this
-                    // whole body was skipped — the compare bar's "1:1" chip, the marquee control of
-                    // the surface built for focus checks, did NOTHING with no feedback at all, on
-                    // every machine. This is the app's own audible-refusal rule (the F2 delete
-                    // refusal and the cull gate's "Still loading — press again"), rate-limited the
-                    // same way so a repeated click can't spam the events centre.
-                    // Deliberately an ANNOTATED refusal rather than a disabled chip: the only
-                    // tick-side predicate available without file I/O is "are the dims cached yet",
-                    // which would grey the button on ordinary JPEG pairs before the prefetch lands.
-                    // The chip's LIT state and its 1.5x toggle threshold stay untouched — that is
-                    // the Round C compare-1:1 predicate, not this round's minimal-honesty fix.
-                    //
-                    // v0.8.121 (Round-B fix F3c = audit Y12): the sentence STATES ONLY WHAT THIS
-                    // STATE PROVES. `native_w == 0` collapses two different facts — a RAW-only shot
-                    // (source_dimensions reads `shot.jpg`, which is None there) and a finished file
-                    // whose header could not be read right now (mid-copy, a sharing violation, a
-                    // dehydrated OneDrive placeholder, an unsupported source kind). The old copy —
-                    // and its log line — asserted the first over a photo that is not a RAW and does
-                    // have a finished file. Two arms, two sentences, the Y67 shape.
+                let photos = &compare_one_to_one.photos;
+                let shots = photos.shots.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let generation = compare_one_to_one.folder_opening.generation().load(Ordering::Relaxed);
+                let roi = &compare_one_to_one.render.cells.roi;
+                if !apply_one_to_one(&a, state, &shots, generation, roi, &photos.rot, input) {
                     let now = Instant::now();
                     let recent = oto_toast_at.borrow().is_some_and(|t| {
                         now.duration_since(t) < Duration::from_millis(support::REFUSAL_TOAST_GAP_MS)
                     });
                     if !recent {
                         *oto_toast_at.borrow_mut() = Some(now);
-                        let raw_only = shots_oto
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(idx)
-                            // v1.0.0-rc TAIL 3 (verifier Y7): `!has_jpg` — a passenger shot IS
-                            // RAW-only as far as the picture goes, so it deserves the RAW-only
-                            // sentence and not "header unreadable", which describes a file nobody
-                            // tried to read. Same one-term fix as R2, on the log line R2's own
-                            // decision produces.
-                            .is_some_and(|s| !s.has_jpg);
-                        log_event(if raw_only {
-                            "compare 1:1 refused: source dimensions unavailable (RAW-only shot)"
-                        } else {
-                            "compare 1:1 refused: source dimensions unavailable (header unreadable)"
-                        });
+                        log_event("compare 1:1 refused: source dimensions unavailable");
                         show_transient_toast(
                             &a,
-                            tcu_oto,
-                            toast_left_oto,
-                            if raw_only {
-                                i18n::tr("1:1 needs this photo's true size — this RAW has no finished file to measure, so only its embedded preview is on screen.")
-                            } else {
-                                i18n::tr("1:1 needs this photo's true size, which isn't known yet.")
-                            },
+                            &compare_one_to_one.notices.toast_counts_unread,
+                            &compare_one_to_one.notices.toast_left,
+                            i18n::tr("1:1 needs this photo's true size, which isn't known yet."),
                             10_000,
                         );
                     }
@@ -568,9 +473,7 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
                     a.set_pin_a(true);
                     a.set_pin_b(true);
                     a.set_cmp_wheel(1);
-                    a.set_zoom(1.0);
-                    a.set_pan_x(0.0);
-                    a.set_pan_y(0.0);
+                    inspection::reset(&a);
                     a.set_cmp_pan_fx(0.0);
                     a.set_cmp_pan_fy(0.0);
                 }
@@ -757,8 +660,8 @@ fn zoom(frame: &Frame<'_>, view: window_state::View<'_>, detail_t: &DetailTier, 
     // 8d-bis) v0.8.125 (C2): compare's zoom truth for the FOCUSED half (see fn doc above).
     step_compare_zoom(
         app, len, gen_now, shots_now, compare_t, cmp_a_idx_t, cmp_b_idx_t, cmp_half_a_t,
-        cmp_half_b_t, &roi_t.src, &meta_t.dims_requested, dims_req_tx_t, rot_t,
-        detail_cap_t.get(), &detail_t.cache, &detail_t.failed, &roi_t.raw_src,
+        cmp_half_b_t, roi_t, &meta_t.dims_requested, dims_req_tx_t, rot_t,
+        detail_cap_t.get(), &detail_t.cache, &detail_t.failed,
     );
 }
 
@@ -810,7 +713,8 @@ fn linger(frame: &Frame<'_>) {
 ///
 /// ALL-OR-NONE, deliberately: with neither half pinned a browse moves BOTH in lockstep, and a
 /// per-half gate would let A step while B stalled - which is C1's "a half wearing another shot's
-/// name" seam, re-cut one round after it was closed. If either target is blank, neither moves.
+/// name" seam, re-cut one round after it was closed. A blank target holds the notch until ready.
+/// At a list boundary neither half moves and the remaining notches in that direction are spent.
 ///
 /// A held step ASKS for each blank free target's thumbnail (`ask`, see [`ask_target_thumbnail`]):
 /// the filmstrip, blur feeder and preview prefetch follow the focused half only, and the grid's
@@ -884,6 +788,15 @@ pub(crate) fn step_compare_browse_advance(
         let (from_a, from_b) = (cmp_a_idx.get(), cmp_b_idx.get());
         let (step_a, step_b) = (adv(from_a), adv(from_b));
         let (na, nb) = (step_a.to, step_b.to);
+        if target == PinTarget::Both && (na == from_a || nb == from_b) {
+            // Report the end reached by either half, even if the focused half still has room.
+            // Discard the rest of this spin so reversing takes the pair back immediately.
+            let (edge, from) = if na == from_a { (step_a, from_a) } else { (step_b, from_b) };
+            crate::review_pin::note_step(app, edge, from, order.list().is_some());
+            accum.set(0);
+            *wa = now;
+            break;
+        }
         if wait_cache {
             let a_ok = pa
                 || scrub_wait_ready(
@@ -1440,6 +1353,77 @@ pub(crate) fn step_compare_feed(
     );
 }
 
+/// Both the click and the readout measure the focused picture in display orientation.
+/// A RAW-only shot (including one with an undecodable sibling) uses the developed
+/// size even when showing the embedded preview. The worker stores it separately.
+fn compare_source_size(
+    idx: usize,
+    shot: &Shot,
+    src: &RefCell<crate::roi::SourceDims>,
+    raw_src: &RefCell<HashMap<usize, (u32, u32)>>,
+    rot: &RotState,
+) -> Option<(u32, u32)> {
+    let (w, h) = if shot.has_jpg {
+        src.borrow().get(&idx).copied()
+    } else {
+        raw_src.borrow().get(&idx).copied()
+    }?;
+    if w == 0 || h == 0 { return None; }
+    Some(if rot.effective(idx) & 1 == 1 { (h, w) } else { (w, h) })
+}
+
+fn compare_fit_width(app: &MainWindow, aspect: f32) -> f32 {
+    let hw = ((app.get_stage_w() - 2.0) / 2.0).max(1.0); // two halves with a 2 px gap
+    hw.min(app.get_stage_h().max(1.0) * aspect)
+}
+
+/// One zoom and one centre for both halves. At Fit, use the aspect the focused
+/// half will take *after* zooming, which can differ slightly from its preview.
+fn apply_one_to_one(
+    app: &MainWindow,
+    state: &State,
+    shots: &[Shot],
+    generation: u64,
+    roi: &RoiZoom,
+    rot: &RotState,
+    input: Instant,
+) -> bool {
+    roi.clear_click();
+    let focus = app.get_cmp_focus();
+    let idx = state.half_index(focus);
+    let Some(shot) = shots.get(idx) else { return false };
+    let half = if focus == 1 { state.cmp_half_b.get() } else { state.cmp_half_a.get() };
+    if !shot.has_jpg && !half.shows(idx, generation) { return false; }
+
+    let mut size = compare_source_size(idx, shot, &roi.src, &roi.raw_src, rot);
+    // Preserve the finished-file click before the background probe lands.
+    // RAW clicks use only the worker's memo, never a synchronous RAW read.
+    if size.is_none() && shot.has_jpg {
+        if let Some(dims) = source_dimensions(shot) {
+            window_render::record_source_dims(roi, idx, dims);
+            size = compare_source_size(idx, shot, &roi.src, &roi.raw_src, rot);
+        }
+    }
+    let Some((native_w, _)) = size else { return false };
+    let registered = if focus == 1 { app.get_cmp_zoom_aspect_b() } else { app.get_cmp_zoom_aspect_a() };
+    let aspect = if registered > 0.0 { registered }
+        else if focus == 1 { app.get_cmp_aspect_b() } else { app.get_cmp_aspect_a() };
+    let fit = compare_fit_width(app, aspect) * app.window().scale_factor();
+    if fit <= 0.0 { return false; }
+    let z = (native_w as f32 / fit).clamp(1.0, MAX_ZOOM);
+    let changed = z != app.get_zoom();
+    if changed { crate::zoom_trace::input(app, idx, false, input); }
+    app.set_zoom(z);
+    app.set_pan_x(0.0);
+    app.set_pan_y(0.0);
+    app.set_cmp_pan_fx(0.0);
+    app.set_cmp_pan_fy(0.0);
+    if changed {
+        roi.remember_click(app, input, generation, [state.cmp_a_idx.get(), state.cmp_b_idx.get()], rot);
+    }
+    true
+}
+
 /// 8d-bis) v0.8.125 (C2 / design-sweep O3 + Y73): compare's ZOOM TRUTH.
 ///
 /// Compare shipped with no zoom readout at all and a "1:1" chip whose lit state was the literal
@@ -1450,10 +1434,10 @@ pub(crate) fn step_compare_feed(
 /// target, and the one `on_compare_one_to_one` sizes 1:1 to, so the readout and the control that
 /// produces 100 % can never disagree.
 ///
-/// The percentage is measured against the SOURCE long side from the header probe, never the
-/// presented texture, with one bounded exception spelled out below.
+/// The percentage uses the oriented source width. Only an uncapped finished image
+/// can stand in for a missing measurement. A RAW preview cannot prove the RAW size.
 /// v0.8.126 (R3 / audit N2+N23): the readout claims NOTHING while the focused half is not showing
-/// its own shot. `valid` had only the `src_w.is_some()` disjunct, and the fit box is built from
+/// its own shot. The fit box is built from
 /// `cmp-aspect-*` - a property C1 deliberately holds stale so the split does not lurch. So during
 /// the loading window the badge asserted a percentage computed from the PREVIOUS shot's box against
 /// the NEW shot's source width: a ~40 % overstatement on an orientation flip, on the surface whose
@@ -1473,20 +1457,19 @@ pub(crate) fn step_compare_zoom(
     app: &MainWindow,
     len: usize,
     gen_now: u64,
-    shots: &[Shot], // v0.8.126 (N5): `jpg.is_some()` = the true size is KNOWABLE, so do not dim
+    shots: &[Shot],
     compare: &Cell<bool>,
     cmp_a_idx: &Cell<usize>,
     cmp_b_idx: &Cell<usize>,
     half_a: &Cell<HalfFrame>,
     half_b: &Cell<HalfFrame>,
-    roi_src: &RefCell<crate::roi::SourceDims>,
+    roi: &RoiZoom,
     dims_requested: &RefCell<HashSet<usize>>,
     dims_req_tx: &Sender<(usize, u64)>,
     rot: &RotState, // v0.8.0: header dims are UNORIENTED - the 1:1 ratio lives in display space
     detail_cap: u32,
     detail: &RefCell<DetailCache>, // v0.8.126 (N6): the per-half latched-failure signal
     det_failed: &RefCell<HashSet<usize>>,
-    raw_src: &RefCell<HashMap<usize, (u32, u32)>>, // lane Z: a RAW-only half's developed size
 ) {
     if !compare.get() || len == 0 {
         return;
@@ -1495,83 +1478,37 @@ pub(crate) fn step_compare_zoom(
     let idx = if focus_b { cmp_b_idx.get() } else { cmp_a_idx.get() }.min(len - 1);
     let hf = if focus_b { half_b.get() } else { half_a.get() };
     let aspect = if focus_b { app.get_cmp_display_aspect_b() } else { app.get_cmp_display_aspect_a() };
-    // The focused half's FIT box - the identical arithmetic `on_compare_one_to_one` runs.
-    let hw = ((app.get_stage_w() - 2.0) / 2.0).max(1.0); // one half (2 px centre gap)
-    let sh = app.get_stage_h().max(1.0);
-    let bw = if (hw / sh) < aspect { hw } else { sh * aspect };
+    let bw = compare_fit_width(app, aspect);
     let sf = app.window().scale_factor();
-    let eff = rot.effective(idx);
-    let src_w = roi_src
-        .borrow()
-        .get(&idx)
-        .map(|&(w, h)| if eff & 1 == 1 { h as f32 } else { w as f32 })
-        .filter(|&w| w > 0.0);
+    let shot = shots.get(idx);
+    let has_finished = shot.is_some_and(|s| s.has_jpg);
+    let size = shot.and_then(|s| compare_source_size(idx, s, &roi.src, &roi.raw_src, rot));
     // Ask for the dims we do not have (deduped, off-thread - NEVER a header read on the tick).
     // `step_roi_compare` also asks, but only while Adaptive Hi-Res is ON; the readout's honesty and
     // the control's availability must not ride on an unrelated performance setting, so this asks too.
-    if src_w.is_none() && dims_requested.borrow_mut().insert(idx) {
+    if size.is_none() && dims_requested.borrow_mut().insert(idx) {
         let _ = dims_req_tx.send((idx, gen_now));
     }
-    // v0.8.125 (C2, the folded-in F3a rider): the presented frame may stand in for the source dims
-    // ONLY when it demonstrably IS the whole source - this half's OWN frame, from the DETAIL tier,
-    // decoded UNDER the cap. At or above the cap the decode may be a capped rendition of something
-    // larger and the percentage then reads HIGH against it; the sibling rule is stated verbatim in
-    // `on_photo_clicked` ("exact for sources <= detail_cap, a slight undershoot beyond"). That
-    // residual was RECORDED as a rider in v0.8.122's M10 note against `step_zoom_pct`, which now
-    // carries the identical term - one rule, both surfaces.
+    // While loading, the fit box can still belong to the previous photograph.
+    let own = hf.shows(idx, gen_now);
     let shown_long = hf.w.max(hf.h);
-    // v0.8.126 (R3): THE identity term - this half's OWN pixels, from THIS folder, a real texture.
-    // Every claim below rides on it, because the fit box `bw` above is derived from an aspect that
-    // is deliberately stale while a half loads.
-    let own = hf.gen == gen_now && hf.idx == idx as i64 && hf.w > 0;
-    let frame_is_source =
-        own && hf.detail && shown_long > 0 && detail_cap > 0 && shown_long < detail_cap;
-    // ── Lane Z (glass trial, 13 November 2026): A RAW-ONLY HALF, THE SINGLE VIEW'S FIX ────────────
-    // A half whose picture is its RAW (RAW-only, or a passenger) has no header dims, so this bar
-    // printed "—" while its frame was capped or still loading and otherwise measured the frame
-    // itself, which in Preview mode is the RAW's ~1600 px embedded preview: a wrong number, and
-    // "Focus 1:1" over an upscaled preview. The RAW's developed size (`raw_src`, the same probe and
-    // memo as `step_zoom_pct`) is now the divisor, and the 1:1 claim needs the frame to carry it
-    // (`frame_carries_source`). A half with a finished file reads neither, so a pair is unchanged.
-    // `src_w` (the header) still alone decides `known` below: the 1:1 ACTION reads the header only,
-    // and the control's availability mirrors the action, not the readout.
-    let raw_only = shots.get(idx).is_some_and(|s| !s.has_jpg);
-    let raw_dev = raw_only
-        .then(|| raw_src.borrow().get(&idx).copied())
-        .flatten()
-        .filter(|&(w, h)| w > 0 && h > 0);
-    let measure_w = src_w.or(raw_dev.map(|(w, h)| if eff & 1 == 1 { h as f32 } else { w as f32 }));
-    // R1 (Codex's review, 13 November 2026), as in `step_zoom_pct`: with the developed size known, this
-    // half's own detail frame carrying it is the proof (a RAW developing to exactly `detail_cap` px earns
-    // 1:1), not the under-the-cap term; a frame capped from a larger RAW still fails against its size.
-    let full_res = !raw_only
-        || raw_dev.is_some_and(|(w, h)| {
-            own && hf.detail && shown_long > 0 && frame_carries_source(shown_long, w.max(h))
-        });
-    let valid = (measure_w.is_some() && own) || frame_is_source;
-    let nw = measure_w.unwrap_or(hf.w as f32); // the presented texture's width is already oriented
+    let frame_is_source = has_finished && own && hf.detail && shown_long < detail_cap;
+    // A measured RAW lets us *target* 1:1 even over a small embedded preview.
+    // Only the focused half's full-size frame or native covering tile earns 1:1.
+    let full_res = has_finished || size.is_some_and(|(w, h)| {
+        own && hf.detail && (frame_carries_source(shown_long, w.max(h))
+            || roi.native_raw_tile(app, idx, rot.effective(idx), Some(usize::from(focus_b))))
+    });
+    let valid = (size.is_some() && own) || frame_is_source;
+    let nw = size.map_or(hf.w, |(w, _)| w) as f32;
     let pct = if nw > 0.0 && bw > 0.0 {
         // v0.8.126 (R7): honest arithmetic, BOUNDED display. See the fn doc.
         ((bw * app.get_zoom() * sf / nw * 100.0).round() as i32).clamp(0, ZOOM_PCT_DISPLAY_MAX)
     } else {
         100
     };
-    // The control's AVAILABILITY mirrors `on_compare_one_to_one`'s own guard (ledger L21): that
-    // handler refuses when the source width is unknown, so the control renders unavailable in
-    // exactly that state - and stays CLICKABLE, because its refusal names which of the two causes
-    // applies (a RAW-only shot vs. a header that could not be read). A greyed-out inert control
-    // could not say either.
-    //
-    // v0.8.126 (N5): ...and it mirrors the WHOLE guard, not half of it. The handler has a second
-    // chance this step lacks - a SYNCHRONOUS `source_dimensions` read of `shot.jpg` - so a shot
-    // with a finished file is knowable even before the probe lands, and dimming the badge on
-    // ordinary JPEG pairs for the probe window said "this cannot act here" about a control that
-    // can. That is the very state O33 refused to create. The dim state now means what it says: a
-    // RAW-only shot, or a probe that has already come back with nothing.
-    // v1.0.0-rc TAIL 3 (verifier O1): `has_jpg` — the comment two lines up says this state means
-    // "a RAW-only shot, or a probe that has already come back with nothing", and a passenger is the
-    // first of those.
-    let known = src_w.is_some() || shots.get(idx).is_some_and(|s| s.has_jpg);
+    // The click can still probe a finished file. A RAW needs its own box and measured size.
+    let known = has_finished || (size.is_some() && own);
     // The badge only claims SHARP over this half's own full-res frame - the single view's N25 rule.
     let live = own && hf.detail;
     // v0.8.126 (N6/N37): the LATCHED full-res failure for this half - the same predicate the single
@@ -1831,6 +1768,12 @@ pub(crate) struct HalfFrame {
     pub(crate) shape: PhotoShape,
     /// The source selected when the zoom rectangle was established.
     pub(crate) raw_mode: bool,
+}
+
+impl HalfFrame {
+    fn shows(self, idx: usize, generation: u64) -> bool {
+        self.gen == generation && self.idx == idx as i64 && self.w > 0 && self.h > 0
+    }
 }
 
 impl Default for HalfFrame {

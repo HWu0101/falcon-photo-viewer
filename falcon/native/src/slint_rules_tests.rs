@@ -787,9 +787,14 @@ const ARMS: &[Row] = &[
     row("folder_parts.slint", Arm::PointerMove, "root.seek(self.mouse-x - root.grab-dx, self.over-line ? 1 : 0);", 1, Why::Tells { after: "if (self.over-line || self.over-bars) {" }),
     row("folder_parts.slint", Arm::Moved, "root.seek(self.mouse-x - root.grab-dx, 2);", 1, Why::Tells { after: "if (root.held) {" }),
     // ── the gestures whose Rust handler stamps the clock ──
+    row("zoom_navigator.slint", Arm::Moved, "root.seek(self.mouse-x, self.mouse-y);", 1, Why::Rust { file: "inspection.rs", stamp: "li_pan.set(Instant::now());" }),
+    row("zoom_controls.slint", Arm::Moved, "root.slide(self.mouse-x);", 1, Why::Tells { after: "if (self.pressed) {" }),
+    row("zoom_controls.slint", Arm::Wheel, "return EventResult.accept;", 1, Why::Left("the zoom panel swallows wheel input over its controls")),
     row("main_window.slint", Arm::Moved, "root.pan-move(self.mouse-x - self.pressed-x", 1, Why::Rust { file: "inspection.rs", stamp: "li_pan.set(Instant::now());" }),
     row("main_window.slint", Arm::Wheel, "root.zoom-at(self.mouse-x, self.mouse-y", 1, Why::Rust { file: "inspection.rs", stamp: "li_zoom.set(Instant::now());" }),
-    row("roll.slint", Arm::Wheel, "root.size-wheel(e.delta-x, e.delta-y, self.mouse-x, self.mouse-y);", 1, Why::Rust { file: "inspection.rs", stamp: "li_size.set(Instant::now());" }),
+    // The roll checks Ctrl itself. PhotoJump forwards the modified wheel through the same
+    // Rust callback, but shares its scroll handler with Review (the widgets row below).
+    row("roll.slint", Arm::Wheel, "if (e.modifiers.control) { root.size-wheel(e.delta-x, e.delta-y, self.mouse-x, self.mouse-y);", 1, Why::Rust { file: "inspection.rs", stamp: "li_size.set(Instant::now());" }),
     row("main_window.slint", Arm::Wheel, "root.film-scroll(", 1, Why::Rust { file: "main.rs", stamp: "li_fs.set(Instant::now());" }),
     row("main_window.slint", Arm::Moved, "root.film-seek(", 1, Why::Rust { file: "main.rs", stamp: "li_sk.set(Instant::now());" }),
     // ── left alone, each with its reason ──

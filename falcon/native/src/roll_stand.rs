@@ -13,7 +13,8 @@
 //!   the target.
 //! - **Which target** ([`entered`]): the Library is entered while the photo view shows a photo: that photo, for a
 //!   roll that starts new and for a parked roll shown again. No photo: the top for a new roll; a parked roll keeps
-//!   what it has. A roll that starts while the Library is already shown (a folder dragged in) has the top.
+//!   what it has. While the Library is shown, clicking a parent carries the browsed photo
+//!   (`RollView::opening_crumb`). Other new rolls (such as a folder dragged in) have the top.
 //! - **"Stands at" a photo**: the uncovered part of the roll is below the title bar's lower edge (the roll's own
 //!   upper edge in both looks) and above the bottom bar's top edge. A parked roll shown again whose photo's tile is
 //!   wholly inside it does not move; otherwise, and for a new roll, the tile's row is centred there, kept inside the

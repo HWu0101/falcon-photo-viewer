@@ -548,7 +548,7 @@ fn the_dots_open_the_list_of_the_folders_that_left_nearest_first() {
         frame(&app);
         labelled(&app, "rowlist", &name).mock_single_click(PointerEventButton::Left);
         flush();
-        assert_eq!(*log.borrow(), vec![(0, path.clone())], "way {way}: a click on a row opens that folder");
+        assert_eq!(*log.borrow(), vec![(4, path.clone())], "way {way}: a hidden ancestor acts like its visible name");
         assert!(!app.get_row_list_open(), "way {way}: and closes the list");
         log.borrow_mut().clear();
         click(&app, pt.0, pt.1);

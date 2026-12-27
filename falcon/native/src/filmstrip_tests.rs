@@ -77,6 +77,12 @@ fn the_filmstrip_centres_on_the_window_not_the_stage() {
     // wider than the strip, so the pair is the real range and every strip gesture can move.
     assert!(film_clamp.get().0 < film_clamp.get().1, "{:?}", film_clamp.get());
 
+    // Mapping to the first and last photo instead of the actual scroll stops
+    // leaves the scrollbar thumb stranded short of either end.
+    let chase = film.strip_chase.get().unwrap();
+    assert_eq!(chase.frac(film_clamp.get().0), 0.);
+    assert_eq!(chase.frac(film_clamp.get().1), 1.);
+
     // The contract: cell k's centre lands at offset + (k - base)*128 + 60. For k == c that must be
     // the WINDOW's middle — the strip's own documented "the current thumb sits at the strip's
     // centre", and the same middle the window-centred bottom edge pill uses.

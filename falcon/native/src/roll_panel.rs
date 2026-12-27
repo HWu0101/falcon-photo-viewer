@@ -1,5 +1,5 @@
 //! The Library Review panel uses display pixels on the tree's drive, independently of GPU slots.
-//! The window and jump list keep separate requests and images. Queued window reads go first.
+//! The window and both jump lists keep separate requests and images. Queued window reads go first.
 #[path = "roll_panel_hover.rs"]
 mod hover;
 use crate::{
@@ -107,6 +107,7 @@ struct Tile {
 enum TileSet {
     Window,
     Jump,
+    RollJump,
 }
 
 /// Built from the already running roll worker's source and actual drive. Looking for the
@@ -195,6 +196,8 @@ pub(crate) struct PanelPictures {
     spare: HashMap<PhotoKey, Tile>,
     jump: HashMap<PhotoKey, Tile>,
     jump_spare: HashMap<PhotoKey, Tile>,
+    roll_jump: HashMap<PhotoKey, Tile>,
+    roll_jump_spare: HashMap<PhotoKey, Tile>,
     ticket: u64,
 }
 impl PanelPictures {
@@ -345,6 +348,8 @@ impl PanelPictures {
             spare: HashMap::new(),
             jump: HashMap::new(),
             jump_spare: HashMap::new(),
+            roll_jump: HashMap::new(),
+            roll_jump_spare: HashMap::new(),
             ticket: 0,
         }
     }
@@ -382,6 +387,19 @@ impl PanelPictures {
         self.update_tiles(TileSet::Jump, shown, rows, px, colour, changes)
     }
 
+    /// A separate demand for the roll's own scroll bar, including when a
+    /// Review jump list is still fading away.
+    pub(crate) fn roll_jump_tiles(
+        &mut self,
+        shown: &Arc<RollSnapshot>,
+        rows: &[ReviewRow],
+        px: [u32; 2],
+        colour: (Gamut, u64),
+        changes: &kept::Changes,
+    ) -> Vec<PanelImage> {
+        self.update_tiles(TileSet::RollJump, shown, rows, px, colour, changes)
+    }
+
     fn drain_tiles(&mut self) {
         while let Ok(result) = self.done.try_recv() {
             let photo = result.key.key.photo;
@@ -389,6 +407,11 @@ impl PanelPictures {
                 .tiles
                 .get_mut(&photo)
                 .filter(|tile| tile.request == result.key)
+                .or_else(|| {
+                    self.roll_jump
+                        .get_mut(&photo)
+                        .filter(|tile| tile.request == result.key)
+                })
                 .or_else(|| {
                     self.jump
                         .get_mut(&photo)
@@ -416,11 +439,12 @@ impl PanelPictures {
         changes: &kept::Changes,
     ) -> Vec<PanelImage> {
         self.drain_tiles();
-        // Both sets share the panel's drive turns. The jump rank's high bit puts all
+        // Review shares the panel's drive turns. Its jump rank's high bit puts all
         // queued window ranks first, including when the scheduler takes a panel turn.
-        let (tiles, spare, priority_offset) = match set {
-            TileSet::Window => (&mut self.tiles, &mut self.spare, 0),
-            TileSet::Jump => (&mut self.jump, &mut self.jump_spare, 1_u64 << 63),
+        let (tiles, spare, class, priority_offset) = match set {
+            TileSet::Window => (&mut self.tiles, &mut self.spare, ReadClass::PanelTile, 0),
+            TileSet::Jump => (&mut self.jump, &mut self.jump_spare, ReadClass::PanelTile, 1_u64 << 63),
+            TileSet::RollJump => (&mut self.roll_jump, &mut self.roll_jump_spare, ReadClass::RollJump, 0),
         };
         let mut previous = std::mem::take(spare);
         std::mem::swap(&mut previous, tiles);
@@ -436,7 +460,7 @@ impl PanelPictures {
             let presentation = presentation(shown, photo, turns, px, colour, changes);
             let presentation = match set {
                 TileSet::Window => presentation,
-                TileSet::Jump => presentation.at_class(JUMP_THUMB_TIER),
+                TileSet::Jump | TileSet::RollJump => presentation.at_class(JUMP_THUMB_TIER),
             };
             let entry = tiles.entry(key);
             let tile = entry.or_insert_with(|| {
@@ -445,7 +469,7 @@ impl PanelPictures {
                         if tile.priority != priority && matches!(tile.state, PanelImage::Pending) {
                             self.reads.raise_priority(
                                 &tile.request,
-                                ReadClass::PanelTile,
+                                class,
                                 priority_offset + priority as u64,
                             );
                             tile.priority = priority;
@@ -469,7 +493,7 @@ impl PanelPictures {
                 } else if let Some(path) = roll_thumbs::picture_path(&request.shot) {
                     self.reads.submit_priority(
                         request.clone(),
-                        ReadClass::PanelTile,
+                        class,
                         priority_offset + priority as u64,
                         key.folder,
                         key.row,
@@ -499,7 +523,7 @@ impl PanelPictures {
 }
 impl Drop for PanelPictures {
     fn drop(&mut self) {
-        for tile in self.tiles.values().chain(self.jump.values()) {
+        for tile in self.tiles.values().chain(self.jump.values()).chain(self.roll_jump.values()) {
             tile.request.active.store(false, Ordering::Release);
         }
     }

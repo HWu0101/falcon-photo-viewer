@@ -386,6 +386,25 @@ pub(crate) fn wire_filter(app: &MainWindow, state: &Rc<State>) {
     });
 }
 
+/// All photo-view clears share this handler. The window supplies the filter fallback and Restore offer.
+pub(crate) fn wire_clear(
+    app: &MainWindow, state: Rc<State>, emptied: impl Fn(&MainWindow, (usize, support::SelectionCapture)) + 'static,
+) {
+    let awz = app.as_weak();
+    app.on_clear_selection(move || {
+        let Some(a) = awz.upgrade() else { return };
+        if a.get_opening_photo() { return; }
+        // In Compare only the visible Review panel's Selected × requests a clear.
+        // The menus, shortcuts and empty-space clicks keep their own Compare guards.
+        if a.get_immersive() || (a.get_compare() && (!a.get_review_mounted() || a.get_modal_open())) {
+            return;
+        }
+        if let Some(cleared) = state.clear_working_selection() {
+            emptied(&a, cleared);
+        }
+    });
+}
+
 pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
     wire_filter(app, &shared.review_selection);
     {
@@ -487,21 +506,7 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
     }
     {
         let shared = shared.clone();
-        let awz = app.as_weak();
-        // THE one clearing body: the Selected chip's nested ×, both context menus, the grid dock's
-        // background, a filmstrip click past the ends, and the Esc arm all invoke this.
-        app.on_clear_selection(move || {
-            let photo_gate = &awz;
-
-            if photo_gate.upgrade().is_some_and(|a| a.get_opening_photo()) { return; }
-            let Some(a) = awz.upgrade() else { return };
-            if a.get_compare() || a.get_immersive() {
-                return; // A-2; both ctx rows mirror this in their own `enabled` (L21)
-            }
-            if let Some(cleared) = shared.review_selection.clear_working_selection() {
-                shared.selection_emptied(&a, Some(cleared));
-            }
-        });
+        wire_clear(app, shared.review_selection.clone(), move |a, cleared| shared.selection_emptied(a, Some(cleared)));
     }
     {
         let shared = shared.clone();

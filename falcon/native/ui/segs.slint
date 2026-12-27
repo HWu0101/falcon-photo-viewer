@@ -37,7 +37,7 @@ import { Theme, Tip } from "theme.slint";
     // 3-way selectors share the same sliding-switch feel. Click a cell to pick it.
     export component SegPill inherits Rectangle {
         in property <[string]> opts;   // 2+ labels
-        in property <int> sel;
+        in property <int> sel;         // -1 leaves the track unselected between presets
         callback changed(int);
         out property <bool> hovered: ta.has-hover; // exposed so hover-glass panels can OR child hovers
         in property <bool> hit: true; // M6 (v0.8.19): input gate — false = input passes through (fading immersive chrome)
@@ -107,7 +107,7 @@ import { Theme, Tip } from "theme.slint";
         // whole track) keeps the legacy sum in both looks, so the box round a lone format label is the same size. A
         // call site tuned to a fixed English width takes max(<that width>, this) while Settings → Developer → Widen
         // controls to fit text is on. The measurers carry the cell labels' exact font spec (HudChip's `ma`/`mb` idiom);
-        // three cover every pill in the app (all have two cells today). They are transparent and silent rather than
+        // three cover every variable-width pill. Zoom's five fixed presets use a fixed room. They are transparent and silent rather than
         // `visible: false` so the rig can measure them (L49: the rig cannot see an invisible element at all).
         out property <length> fit-width: root.n * (max(fitm0.preferred-width, max(fitm1.preferred-width, fitm2.preferred-width)) + 2 * Theme.space-1)
             + (root.glass && !root.single ? (root.n + 1) * root.gap + root.n * 1px / root.s : 4px);
@@ -132,7 +132,7 @@ import { Theme, Tip } from "theme.slint";
         // LEGACY BLUR: the 2px contiguous-cell model (v0.8.38, G8 / 6c): the handle fills its cell edge to edge, 2px in
         // from the box, the cells touching.
         if !root.glass : Rectangle {
-            if !root.single : legacy-handle := Rectangle { // (named for the rig)
+            if !root.single && root.sel >= 0 : legacy-handle := Rectangle { // (named for the rig)
                 width: (parent.width - 4px) / root.n;
                 height: parent.height - 4px;
                 border-radius: Theme.radius-sm;
@@ -172,7 +172,7 @@ import { Theme, Tip } from "theme.slint";
             height: root.high-px * 1px / root.s;
             border-radius: Theme.radius-ctrl;
             background: root.track;
-            if !root.single : handle := Rectangle {
+            if !root.single && root.sel >= 0 : handle := Rectangle {
                 x: root.gap + root.sel * (root.cell-w + root.gap); y: root.gap;
                 width: root.cell-w; height: root.cell-h;
                 border-radius: Theme.radius-sm;

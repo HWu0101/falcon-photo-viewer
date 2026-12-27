@@ -240,16 +240,18 @@ fn listen(app: &ui::MainWindow) -> Log {
     let l = log.clone();
     app.on_title_crumb(move |k, p| l.borrow_mut().push((k, p.to_string())));
     let l = log.clone();
+    app.on_title_ancestor(move |p| l.borrow_mut().push((4, p.to_string())));
+    let l = log.clone();
     app.on_copy_path(move || l.borrow_mut().push((9, String::new())));
     log
 }
 
 /// THE ROW AND ITS PRESSES (the owner, 22 November 2026: "2, but right click on it can copy the path until the clicked
 /// folder level"), both ways, the photo view: the row is the drive, the folders and the file's name, the photo's folder
-/// the active one. A left click on a folder's name opens that folder (`title-crumb` 0 with exactly its path); on the
+/// the active one. A left click on a higher folder opens its photos at the current one; on the
 /// active folder it does nothing; on the file's name it copies the full path (today's `copy-path`). A right click on a
 /// folder's name copies that folder's path (`title-crumb` 1); on the file's name the full path. Under a dialog nothing
-/// opens. The tooltip on a folder's name is its path and "Open folder"; on the active folder its path alone.
+/// opens. The tooltip on a higher folder is its path and "Show all in photo view"; on the active folder its path alone.
 ///
 /// FALSIFIERS: drop the `tb-hot-kind == 1` arm of `pathta.clicked` (toolbar.slint): the active folder copies the path;
 /// `root.crumb(0, …)` for the right click: a right click opens; drop `!root.modal-blocking` from the window's `crumb`
@@ -273,7 +275,7 @@ fn a_folder_s_name_opens_it_and_a_right_click_copies_its_path() {
         let active_pt = (it[2].0 + 3.0, y);
         let file = (it[3].0 + 3.0, y);
         hover(&app, pictures.0, pictures.1);
-        assert_eq!(app.global::<ui::Tip>().get_text().as_str(), "D:\\Pictures\nOpen folder", "way {way}: the folder's tooltip");
+        assert_eq!(app.global::<ui::Tip>().get_text().as_str(), "D:\\Pictures\nShow all in photo view", "way {way}: the folder's tooltip");
         hover(&app, active_pt.0, active_pt.1);
         assert_eq!(app.global::<ui::Tip>().get_text().as_str(), "D:\\Pictures\\Coast walk", "way {way}: the active folder's tooltip");
         click(&app, pictures.0, pictures.1);
@@ -283,7 +285,7 @@ fn a_folder_s_name_opens_it_and_a_right_click_copies_its_path() {
         right_click(&app, file.0, file.1);
         assert_eq!(
             *log.borrow(),
-            vec![(0, "D:\\Pictures".to_string()), (9, String::new()), (1, "D:\\Pictures".to_string()), (9, String::new())],
+            vec![(4, "D:\\Pictures".to_string()), (9, String::new()), (1, "D:\\Pictures".to_string()), (9, String::new())],
             "way {way}: open, nothing, copy the path; copy the folder's path, copy the path"
         );
         log.borrow_mut().clear();
@@ -546,7 +548,7 @@ fn a_long_folder_name_is_cut_and_the_file_keeps_room_at_the_narrowest_bar() {
         let y = it[1].1 + it[1].3 / 2.0;
         hover(&app, it[1].0 + 3.0, y);
         click(&app, it[1].0 + 3.0, y);
-        assert_eq!(*log.borrow(), vec![(0, "D:\\Pictures".to_string())], "way {way}: a click opens the full path");
+        assert_eq!(*log.borrow(), vec![(4, "D:\\Pictures".to_string())], "way {way}: a click opens the full path");
         // Beside the counter alone (the owner, 6 December 2026, message 874: "A with the fault corrected") the file's
         // name keeps its whole room and the open folder's name takes what is left, into the "…" once that is less than
         // its first letter and its "…": the band of before Back and Forward, 520 px, and their room, 58 px as glass.
@@ -1281,7 +1283,7 @@ fn a_press_on_one_name_released_on_another_or_after_a_drag_does_nothing() {
         click(&app, file.0, file.1);
         assert_eq!(
             *log.borrow(),
-            vec![(0, "D:\\Pictures".to_string()), (1, "D:\\Pictures".to_string()), (0, "D:\\Pictures".to_string()), (1, "D:\\Pictures".to_string()), (9, String::new())],
+            vec![(4, "D:\\Pictures".to_string()), (1, "D:\\Pictures".to_string()), (4, "D:\\Pictures".to_string()), (1, "D:\\Pictures".to_string()), (9, String::new())],
             "way {way}: a 2 px wobble and a plain click open the folder, the right button copies its path, the file's name the full path"
         );
     }

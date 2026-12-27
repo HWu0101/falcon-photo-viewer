@@ -518,6 +518,21 @@ impl OpenSession {
     pub(crate) fn root(&self) -> Option<Arc<PathBuf>> {
         Some(self.source.as_ref()?.original.folders.get(&0)?.path.clone())
     }
+    /// The list on screen can extend above the original walk after revealing neighbours.
+    pub(crate) fn scope_root(&self) -> Option<&std::path::Path> {
+        Some(self.source.as_ref()?.overview_root())
+    }
+    /// Check the full order, not just the loaded window. A Compare seam or an
+    /// outstanding change of order has no reliable pair of edges.
+    pub(crate) fn folder_edges(&self) -> Option<(&std::path::Path, [bool; 2])> {
+        let source = self.source.as_ref()?;
+        if !self.reveals.is_empty() || self.joining() || self.pending.is_some() || self.updating
+            || self.gap.is_some() || !source.original.list_final() {
+            return None;
+        }
+        let range = self.range.as_ref()?;
+        Some((source.overview_root(), [range.start == 0, range.end == source.photos().len()]))
+    }
     pub(super) fn photo_sort(&self) -> Option<crate::roll_model::PhotoSort> {
         self.source.as_ref().map(|s| s.photo_sort())
     }
@@ -1240,15 +1255,20 @@ mod tests {
         assert!(first.prepared.range.end < source.order.photos.len());
         let len = install(first);
         assert!(step_at_edge(len).is_empty(), "the window ends before the browsed list");
+        assert_eq!(open.borrow().folder_edges().map(|(_, edges)| edges), Some([true, false]));
         open.borrow_mut().navigate(edge);
         library_open::take_events(); // navigating there crossed into a different folder
         assert!(open.borrow().pending.is_some());
         assert!(step_at_edge(len).is_empty(), "the next part is loading");
+        assert!(open.borrow().folder_edges().is_none());
 
         let last = wait(&mut open.borrow_mut(), Some(edge));
         assert_eq!(last.prepared.range.end, source.order.photos.len());
+        // The whole-folder rule may retain the first run too, even above WINDOW_TARGET.
+        let still_at_start = last.prepared.range.start == 0;
         let len = install(last);
         assert_eq!(step_at_edge(len), [WindowEvent::EndOfList]);
+        assert_eq!(open.borrow().folder_edges().map(|(_, edges)| edges), Some([still_at_start, true]));
         library_open::install_context(false, Arc::new(Vec::new()), Arc::new(ShotIndex::default()));
     }
 

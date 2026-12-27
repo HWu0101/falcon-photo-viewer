@@ -205,12 +205,11 @@ pub(crate) fn dimensions(index: usize, at: Instant) {
 
 /// Only a texture covering the entire visible part at the source tier qualifies. A partial
 /// centre tile is good for panning and is deliberately still displayed by the normal picker.
-fn covers(tile: roi::DrawArea, tile_long: u32, rect: roi::DrawArea, source: u32) -> bool {
-    tile_long >= source
-        && tile.0 <= rect.0 + ROI_EPS
-        && tile.1 <= rect.1 + ROI_EPS
-        && tile.2 >= rect.2 - ROI_EPS
-        && tile.3 >= rect.3 - ROI_EPS
+fn covers(tile: &RoiTile, view: View, rect: roi::DrawArea, source: u32) -> bool {
+    if tile.src_long < source { return false; }
+    if view == View::Single { return roi::single_tile_covers(tile, rect); }
+    tile.u0 <= rect.0 + ROI_EPS && tile.v0 <= rect.1 + ROI_EPS
+        && tile.u1 >= rect.2 - ROI_EPS && tile.v1 >= rect.3 - ROI_EPS
 }
 
 fn evidence(g: &Gesture, app: &MainWindow, w: &window_state::WindowState) -> Option<Evidence> {
@@ -270,7 +269,7 @@ fn evidence(g: &Gesture, app: &MainWindow, w: &window_state::WindowState) -> Opt
         let tiles = cells.roi.tiles.borrow();
         if let Some(tile) = tiles.iter().find(|t| {
             t.id == g.shot
-                && covers((t.u0, t.v0, t.u1, t.v1), t.src_long, rect, source)
+                && covers(t, g.view, rect, source)
                 && t.turns == w.photos.rot.effective(g.index)
                 && Picture(t.img.clone()) == drawn
         }) {

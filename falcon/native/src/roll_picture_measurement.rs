@@ -16,7 +16,7 @@ pub(super) fn update_size(u: &Updates) -> (usize,usize) {
         + u.placements.iter().map(|f| f.estimates.capacity()*size_of::<(u32,i64,bool)>() + f.month_bounds.capacity()*size_of::<(u32,i64)>()).sum::<usize>();
     (bytes,u.dates.len())
 }
-pub(super) fn worker(m: &mut Memory, service: &ThumbService, current: &Option<Ask>, pending: &PendingFacts, waiting: &VecDeque<Cell>, inbox: &Mutex<Inbox>, held: bool) {
+pub(super) fn worker(m: &mut Memory, service: &ThumbService, current: &Option<Ask>, pending: &PendingFacts, waiting: &PendingCells, inbox: &Mutex<Inbox>) {
     service.measure(m);
     if let Some(a) = current { RollSnapshot::measure(&a.snapshot,m); }
     m.add("kept.facts", size_of::<PendingFacts>() - size_of::<(usize,usize)>() - size_of::<usize>());
@@ -31,11 +31,14 @@ pub(super) fn worker(m: &mut Memory, service: &ThumbService, current: &Option<As
     }
     m.add("kept.channel_facts", pending.channel.0); m.count("pending_dates", pending.channel.1);
     m.add("facts.review", pending.review_channel_bytes);
-    m.deque("kept.waiting_pixels", waiting);
-    for c in waiting { m.vec("kept.waiting_pixels", &c.frame.rgba); }
+    m.map("kept.waiting_pixels", &waiting.shown);
+    for lane in [&waiting.visible, &waiting.nearby] {
+        m.deque("kept.waiting_pixels", lane);
+        for c in lane { m.vec("kept.waiting_pixels", &c.frame.rgba); }
+    }
     let inbox = lock(inbox); m.vec("kept.prepared_metadata", &inbox.ready);
     for p in &inbox.ready { m.vec("kept.prepared_metadata", &p.cells); }
-    m.count("waiting_pixels", waiting.len()); m.count("prepared_batches", inbox.ready.len()); m.count("held_upload_closure", usize::from(held));
+    m.count("waiting_pixels", waiting.visible.len() + waiting.nearby.len()); m.count("prepared_batches", inbox.ready.len());
 }
 impl Picture {
     pub(crate) fn landed_ranks(&self, snapshot: &RollSnapshot) -> std::collections::BTreeSet<usize> {

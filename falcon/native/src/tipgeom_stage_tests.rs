@@ -1280,12 +1280,7 @@ fn focus_badge_never_promises_a_frame_that_failed() {
     app.set_zoom(1.0);
 }
 
-/// v0.8.119 (design-sweep Y69): the zoom chip's "Fit" used to be the DEFAULT arm, so it covered the
-/// whole 1.0 < zoom < 1:1 band — on a 24 MP frame in a ~1900px stage, every wheel notch from 1x to
-/// ~3x. The one status readout for the view state asserted the frame was fitted while it panned.
-///
-/// FALSIFIER (L28): drop the `root.zoom > 1.0 ? "Zoomed" :` arm and the middle band reads "Fit"
-/// again. Widen it to `>= 1.0` and the true fit state stops saying "Fit".
+/// A free zoom value has no prefix. Only Fit, or a status such as Loading, pushes it to the right.
 #[test]
 fn the_zoom_chip_stops_calling_a_zoomed_frame_fitted() {
     let app = boot();
@@ -1307,9 +1302,10 @@ fn the_zoom_chip_stops_calling_a_zoomed_frame_fitted() {
     assert_eq!(word(&app), "Fit", "zoom == 1.0 IS fit");
 
     app.set_zoom(2.0);
+    app.set_zoom_mode(4);
     app.set_zoom_pct(63); // two wheel notches: clearly larger than the stage, still under 1:1
     hover(&app, 600.0, 300.0);
-    assert_eq!(word(&app), "Zoomed", "above fit and below 1:1 is its own state, not 'Fit'");
+    assert_eq!(word(&app), "", "ordinary magnification has no prefix");
 
     // the 1:1 arms are untouched — the amber wait and the earned sharp claim still win.
     app.set_zoom_pct(100);
@@ -1350,7 +1346,7 @@ fn the_zoom_chip_stops_calling_a_zoomed_frame_fitted() {
 fn the_focus_readout_claims_nothing_without_true_source_dimensions() {
     use std::cell::RefCell;
     let app = boot();
-    let roi_src: RefCell<crate::roi::SourceDims> = RefCell::new(crate::roi::SourceDims::new());
+    let roi = crate::RoiZoom::new();
     let shown: RefCell<(u32, u32)> = RefCell::new((1600, 1067)); // the embedded preview on stage
     let rot = crate::RotState::new(true);
     app.set_zoom(1.0);
@@ -1359,7 +1355,7 @@ fn the_focus_readout_claims_nothing_without_true_source_dimensions() {
     // v0.8.125 (C2): the fallback arm's two new terms — the DETAIL tier is what is shown, and its
     // decode came in UNDER the cap. Both true here, so this block measures the same thing it did.
     let cap = 8192u32;
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, false, true, cap, false, &Default::default());
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, false, true, cap, false);
     assert!(
         !app.get_zoom_pct_valid(),
         "no source dims on a RAW-ONLY shot ⇒ the claim-nothing state, whatever is on the stage"
@@ -1368,20 +1364,20 @@ fn the_focus_readout_claims_nothing_without_true_source_dimensions() {
     // v0.8.121 (F3a): the SAME unknown on a shot that HAS a finished file is NOT a proxy — the
     // frame on the stage is that file's own. This is the arm the pixel-peeker's Adaptive-Hi-Res-OFF
     // configuration lives in, where the header probe used to be gated off entirely.
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, true, true, cap, false, &Default::default());
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, true, true, cap, false);
     assert!(
         app.get_zoom_pct_valid(),
         "a finished file + its own frame on the stage is an honest measurement, not a proxy"
     );
     // …but only while that frame is really up: mid-landing it describes the PREVIOUS shot.
     app.set_photo_ready(false);
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, true, true, cap, false, &Default::default());
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, true, true, cap, false);
     assert!(!app.get_zoom_pct_valid(), "no frame of THIS shot ⇒ still claim-nothing");
     app.set_photo_ready(true);
 
     // v0.8.125 (C2): the same finished file while the FAST PROXY is what is on screen. The frame is
     // a sketch of the photograph, not the photograph, so no percentage is claimed for it.
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, true, false, cap, false, &Default::default());
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, true, false, cap, false);
     assert!(
         !app.get_zoom_pct_valid(),
         "a fast-tier proxy cannot stand in for the source dims — the v0.8.122 residual"
@@ -1389,21 +1385,21 @@ fn the_focus_readout_claims_nothing_without_true_source_dimensions() {
     // …and a DETAIL decode that came in AT the cap may be a capped rendition of something larger,
     // so it cannot either. (Under the cap, the decode was not truncated — the row above.)
     shown.replace((cap, cap * 2 / 3));
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, true, true, cap, false, &Default::default());
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, true, true, cap, false);
     assert!(!app.get_zoom_pct_valid(), "a frame AT the decode cap proves nothing about the source");
     shown.replace((1600, 1067));
 
     // the true dims land (the off-thread probe, or a JPG sibling) → the readout is earned, and it
     // measures against the SOURCE width, not the presented texture's.
-    roi_src.borrow_mut().insert(7, (6000, 4000));
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, false, false, cap, false, &Default::default());
+    roi.src.borrow_mut().insert(7, (6000, 4000));
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, false, false, cap, false);
     assert!(app.get_zoom_pct_valid(), "with real source dims the percentage is a real measurement");
     let pct_from_source = app.get_zoom_pct();
     // …and it is NOT the number the 1600px proxy would have produced. (base-w is whatever this
     // headless stage resolves to; both readings share it, so the shown-dims swap is the
     // discriminator: with the fix the reading cannot move, without it it would.)
     shown.replace((6000, 4000));
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, false, false, cap, false, &Default::default());
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, false, false, cap, false);
     assert_eq!(
         app.get_zoom_pct(),
         pct_from_source,
@@ -1420,7 +1416,7 @@ fn the_focus_readout_claims_nothing_without_true_source_dimensions() {
 ///
 /// The rows below drive a RAW+JPG pair whose JPG header says 6000 px and whose develop is 6024 px.
 ///
-/// RED-FIRST / FALSIFIER (L28): delete the `presented_w.or(src_w)` line in `step_zoom_pct` and row
+/// RED-FIRST / FALSIFIER (L28): drop the presented-width fallback in `step_zoom_pct` and row
 /// (2) reddens at 100 % — the badge claims exact 1:1 while measuring the sibling JPG. Pass
 /// `raw_presented: false` and the same row reddens, which is the term's own proof.
 #[test]
@@ -1429,8 +1425,8 @@ fn the_zoom_badge_measures_the_presented_raw_develop_not_the_jpg_header() {
     let app = boot();
     app.window().set_size(slint::LogicalSize::new(1200.0, 800.0));
     let rot = crate::support::RotState::new(false);
-    let roi_src: RefCell<crate::roi::SourceDims> = RefCell::new(crate::roi::SourceDims::new());
-    roi_src.borrow_mut().insert(7, (6000, 4000)); // the finished JPG's header
+    let roi = crate::RoiZoom::new();
+    roi.src.borrow_mut().insert(7, (6000, 4000)); // the finished JPG's header
     let shown = RefCell::new((6024u32, 4024u32)); // the RAW develop actually on the stage
     let cap = 8192u32;
     app.set_photo_ready(true);
@@ -1448,7 +1444,7 @@ fn the_zoom_badge_measures_the_presented_raw_develop_not_the_jpg_header() {
 
     // (1) JPG MODE — unchanged: the header memo is the source, and the presented frame does not
     //     outrank it. 6024 displayed against a 6000 px source reads over 100 %.
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, true, true, cap, false, &Default::default());
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, true, true, cap, false);
     assert!(app.get_zoom_pct_valid());
     assert_eq!(
         app.get_zoom_pct(),
@@ -1457,7 +1453,7 @@ fn the_zoom_badge_measures_the_presented_raw_develop_not_the_jpg_header() {
     );
 
     // (2) RAW MODE — the stage holds the develop, so the develop's OWN width is the divisor.
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, true, true, cap, true, &Default::default());
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, true, true, cap, true);
     assert!(app.get_zoom_pct_valid());
     assert_eq!(
         app.get_zoom_pct(),
@@ -1466,12 +1462,13 @@ fn the_zoom_badge_measures_the_presented_raw_develop_not_the_jpg_header() {
          the badge claim exactness about a different photograph"
     );
 
-    // (3) …and the preference only applies while the frame PROVES it is the whole source. A capped
-    //     develop (shown_long >= detail_cap) falls back to the header proxy, which is the honest
-    //     residual this fix narrows rather than closes.
+    // (3) Until the RAW worker reports the original crop, the JPEG header only estimates
+    //     the percentage. It cannot establish a measured fit or full resolution.
     *shown.borrow_mut() = (9000, 6000);
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, true, true, cap, true, &Default::default());
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, true, true, cap, true);
     assert!(app.get_zoom_pct_valid(), "the header memo still answers when the frame cannot");
+    assert_eq!(app.get_zoom_fit_pct(), 0.);
+    assert!(!app.get_zoom_full_res());
     assert_eq!(app.get_zoom_pct(), pct(6000.0), "...and it is the header's number, honestly the proxy");
 }
 
@@ -1496,18 +1493,16 @@ fn zoom_badge_words(app: &ui::MainWindow) -> Vec<String> {
 /// The RAW develops to 6024 px wide; the zoom is set to exactly 1:1 against it, so a true reading is
 /// 100 % and any other divisor is visibly different.
 ///
-/// L28 — REDDENED BY: dropping `.or(raw_dev…)` from `step_zoom_pct` (row 1 reads the dash again);
+/// L28 — REDDENED BY: dropping the RAW size from `step_zoom_pct` (row 1 reads the dash again);
 /// `let full_res = true` (row 1's word becomes "Focus 1:1" over the ~1600 px preview); dropping
 /// `&& root.full-res` from FocusBadge's `sharp` (the same row, through the badge alone).
 #[test]
 fn a_raw_only_shot_shows_its_true_zoom_ratio_and_claims_1_1_only_over_a_full_size_frame() {
     use std::cell::RefCell;
-    use std::collections::HashMap;
     let app = boot();
     app.window().set_size(slint::LogicalSize::new(1200.0, 800.0));
     let rot = crate::support::RotState::new(false);
-    let roi_src: RefCell<crate::roi::SourceDims> = RefCell::new(crate::roi::SourceDims::new()); // no finished file
-    let raw_src: RefCell<HashMap<usize, (u32, u32)>> = RefCell::new(HashMap::new());
+    let roi = crate::RoiZoom::new(); // no finished file
     let shown = RefCell::new((1600u32, 1067u32)); // the RAW's embedded preview on the stage
     let cap = 8192u32;
     app.set_photo_ready(true);
@@ -1544,69 +1539,71 @@ fn a_raw_only_shot_shows_its_true_zoom_ratio_and_claims_1_1_only_over_a_full_siz
     let has_finished = passenger.has_jpg;
 
     // (0) Before the probe lands the chip claims nothing: the state the owner met, now a tick long.
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, has_finished, true, cap, false, &raw_src);
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, has_finished, true, cap, false);
     assert!(!app.get_zoom_pct_valid(), "no size yet: the claim-nothing state (O33)");
 
-    // (1) PREVIEW MODE, a ~1600 px embedded preview: the TRUE number, and the word "Zoomed".
-    raw_src.borrow_mut().insert(7, (6024, 4024));
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, has_finished, true, cap, false, &raw_src);
+    // (1) PREVIEW MODE, a ~1600 px embedded preview: the true number alone.
+    app.set_zoom_mode(4);
+    roi.raw_src.borrow_mut().insert(7, (6024, 4024));
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, has_finished, true, cap, false);
     assert!(app.get_zoom_pct_valid(), "the developed size is known: a number, not a dash");
     assert_eq!(app.get_zoom_pct(), 100, "measured against the photograph, not the 1600 px preview");
     assert!(!app.get_zoom_full_res(), "an upscaled preview does not carry the photograph's resolution");
     assert!(
-        words(&app).iter().all(|w| w == "Zoomed"),
+        words(&app).iter().all(|w| w.is_empty()),
         "no \"Focus 1:1\" (and no \"Loading…\") over a preview: {:?}",
         words(&app)
     );
 
     // (2) PREVIEW MODE, a full-size embedded preview a few pixels inside the crop: it carries it.
     *shown.borrow_mut() = (6000, 4000);
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, has_finished, true, cap, false, &raw_src);
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, has_finished, true, cap, false);
     assert_eq!(app.get_zoom_pct(), 100, "the number never depends on the frame");
     assert!(app.get_zoom_full_res(), "a full-size preview is the photograph's resolution");
     assert!(words(&app).iter().all(|w| w == "Focus 1:1"), "{:?}", words(&app));
 
     // (3) RAW MODE, an uncapped develop on the stage (Y2's presented width, equal to the probe).
     *shown.borrow_mut() = (6024, 4024);
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, has_finished, true, cap, true, &raw_src);
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, has_finished, true, cap, true);
     assert_eq!(app.get_zoom_pct(), 100);
     assert!(app.get_zoom_full_res());
 
     // (3b) R1: a RAW whose developed long side IS the decode limit, in its own uncapped frame of that
     //      size, is 1:1 (it read "Zoomed 100%": the old proof demanded a frame UNDER the cap)...
-    raw_src.borrow_mut().insert(7, (cap, cap * 2 / 3));
+    roi.raw_src.borrow_mut().insert(7, (cap, cap * 2 / 3));
     *shown.borrow_mut() = (cap, cap * 2 / 3);
     app.set_zoom(cap as f32 / (base_w * sf)); // exactly 1:1 against this RAW's developed width
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, has_finished, true, cap, true, &raw_src);
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, has_finished, true, cap, true);
     assert_eq!(app.get_zoom_pct(), 100);
     assert!(app.get_zoom_full_res(), "a frame carrying the RAW's own size at the limit is 1:1");
     assert!(words(&app).iter().all(|w| w == "Focus 1:1"), "{:?}", words(&app));
     // ...in Preview mode too (a full-size embedded preview of that size)...
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, has_finished, true, cap, false, &raw_src);
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, has_finished, true, cap, false);
     assert!(app.get_zoom_full_res());
     // ...but only while the DETAIL tier is on screen and the photo is ready (the readiness terms kept).
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, has_finished, false, cap, true, &raw_src);
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, has_finished, false, cap, true);
     assert!(!app.get_zoom_full_res(), "a fast-tier frame never earns 1:1");
     app.set_photo_ready(false);
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, has_finished, true, cap, true, &raw_src);
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, has_finished, true, cap, true);
     assert!(!app.get_zoom_full_res(), "a photo that is not ready never earns 1:1");
     app.set_photo_ready(true);
     app.set_zoom(zoom);
 
-    // (4) RAW MODE, a develop CAPPED below a larger RAW: the true number (it was "—"), "Zoomed".
-    raw_src.borrow_mut().insert(7, (9504, 6336));
+    // (4) RAW MODE, a develop CAPPED below a larger RAW: the true number without a sharpness claim.
+    app.set_zoom_mode(4);
+    roi.raw_src.borrow_mut().insert(7, (9504, 6336));
     *shown.borrow_mut() = (cap, cap * 2 / 3);
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, has_finished, true, cap, true, &raw_src);
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, has_finished, true, cap, true);
     assert!(app.get_zoom_pct_valid());
     assert_eq!(app.get_zoom_pct(), pct(9504.0), "the developed size, not the capped frame's");
     assert!(!app.get_zoom_full_res(), "a capped develop is not 1:1 with the photograph");
-    assert!(words(&app).iter().all(|w| w == "Zoomed"), "{:?}", words(&app));
+    assert!(words(&app).iter().all(|w| w.is_empty()), "{:?}", words(&app));
 
-    // (5) A RAW + JPG PAIR IS UNCHANGED: it never reads the RAW memo (here deliberately filled with a
+    // (5) A RAW + JPG pair in JPEG mode ignores the RAW memo (here deliberately filled with a
     //     different size), its header is the divisor and the badge's claims are exactly as before.
-    roi_src.borrow_mut().insert(7, (6000, 4000));
+    roi.src.borrow_mut().insert(7, (6000, 4000));
     *shown.borrow_mut() = (6000, 4000);
-    crate::navigation::step_zoom_pct(&app, 7, &roi_src, &shown, &rot, true, true, cap, false, &raw_src);
+    crate::navigation::step_zoom_pct(&app, 7, &roi, &shown, &rot, true, true, cap, false);
     assert_eq!(app.get_zoom_pct(), pct(6000.0), "a pair is measured by its finished file");
     assert!(app.get_zoom_full_res(), "a shot with a finished file is never held back from 1:1");
 }

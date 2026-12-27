@@ -10,7 +10,7 @@
 //!   busy flag), faded while the count waits ([`frame`] writes `lib-rotations-wait` from `RollView::rotations_wait`).
 //! - **The question** ([`ask`], the panel's `library-rotations-ask`): a press counts off the window thread (`prepare`
 //!   over the roll's shown publication, `RollView::file_scope`); the tick takes the count ([`frame`]) and asks kind 5
-//!   (Apply) or kind 4 (Discard) through the dialog's one door, the count TOLD
+//!   (Apply), kind 12 (review when Auto-orient is off) or kind 4 (Discard) through the dialog's one door, the count TOLD
 //!   (`confirm_dialog::State::tell_library_rotations`: the photos, the folders holding them and, for Apply, the plan's
 //!   online-only total in `cloud_download_notice`'s words). Nothing is asked while the walk is not finished or a folder
 //!   waits for its review data to be read again, as the photo view's Apply asks nothing while its folder waits; a folder
@@ -39,6 +39,8 @@ use crate::library_saving::rotations::{self, Action, FolderIssue, RotationJob, R
 use crate::*;
 use std::sync::mpsc;
 
+pub(crate) mod review;
+
 /// How long a close waits for a Library count still being worked out.
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
@@ -49,7 +51,9 @@ pub(crate) struct State {
     /// (true) or Discard.
     wanted: Cell<Option<bool>>,
     /// The count asked by a press, arriving off the window thread, and what it is for (Apply: true).
-    counting: RefCell<Option<(mpsc::Receiver<RotationPlan>, bool)>>,
+    counting: RefCell<Option<(mpsc::Receiver<RotationPlan>, bool, bool)>>,
+    /// Apply with Auto-orient off, shared by both views.
+    review: review::State,
     /// The counted plan the open question is about, and what it asked (Apply: true).
     asked: RefCell<Option<(RotationPlan, bool)>>,
     /// The running job and the flags it holds up.
@@ -137,6 +141,12 @@ fn with_window<R>(app: &MainWindow, shared: &Shared, act: impl FnOnce(&Window<'_
 /// The panel's two callbacks over the Library (once, where the window is wired).
 pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
     let (aw, sh) = (app.as_weak(), shared.clone());
+    app.on_rotation_review_answer(move |yes| {
+        if let Some(a) = aw.upgrade() {
+            with_window(&a, &sh, |w| review::answer(w, yes));
+        }
+    });
+    let (aw, sh) = (app.as_weak(), shared.clone());
     app.on_library_rotations_ask(move |apply| {
         if let Some(a) = aw.upgrade() {
             with_window(&a, &sh, |w| ask(w, apply));
@@ -156,7 +166,12 @@ pub(crate) fn ask(w: &Window<'_>, apply: bool) {
     if w.app.get_modal_open() || w.busy.load(Ordering::SeqCst) || w.state.running.borrow().is_some() {
         return;
     }
+    w.state.review.cancel();
     w.state.wanted.set((!count(w, apply)).then_some(apply));
+}
+
+pub(crate) fn review_folder(app: &MainWindow, shared: &Shared) {
+    with_window(app, shared, review::folder);
 }
 
 /// Starts the count for a question. False: the roll's shown listing is not its newest yet (asked again on the tick).
@@ -166,7 +181,7 @@ fn count(w: &Window<'_>, apply: bool) -> bool {
     let counted = rotations::prepare_with(&saving.borrow(), scope, w.cloud.clone());
     match counted {
         Ok(rx) => {
-            *w.state.counting.borrow_mut() = Some((rx, apply));
+            *w.state.counting.borrow_mut() = Some((rx, apply, w.rot.auto.get()));
             true
         }
         Err(SubmitError::ListChanged { .. }) => false,
@@ -182,6 +197,10 @@ fn question(w: &Window<'_>, plan: RotationPlan, apply: bool) {
     let (photos, online, folders) = plan.folders()
         .fold((0usize, 0usize, 0usize), |(p, o, f), (_, n)| (p + n.photos, o + n.online_only, f + usize::from(n.photos > 0)));
     if waits || photos == 0 || w.app.get_modal_open() {
+        return;
+    }
+    if apply && !w.rot.auto.get() {
+        review::library(w, plan);
         return;
     }
     let cloud = if apply { review_selection::cloud_download_notice(online) } else { String::new() };
@@ -201,12 +220,13 @@ fn count_i32(n: usize) -> i32 {
 /// The person agreed (the dialog's one dispatcher, `library-rotations-answer`): the run starts over the plan the
 /// question counted.
 pub(crate) fn answered(w: &Window<'_>, apply: bool) {
+    if apply && w.app.get_confirm_kind() != confirm_dialog::ConfirmKind::ApplyRotations as i32 { return; }
     let asked = w.state.asked.borrow_mut().take();
     let (Some((plan, asked)), Some(saving)) = (asked, library_persistence::sessions()) else {
         w.app.set_confirm_kind(0);
         return;
     };
-    if asked != apply {
+    if asked != apply || (apply && !w.rot.auto.get()) {
         w.app.set_confirm_kind(0);
         return;
     }
@@ -250,17 +270,20 @@ pub(crate) fn frame(frame: &Frame<'_>) {
 /// Library's count.
 pub(crate) fn step(w: &Window<'_>) {
     let state = w.state;
+    review::step(w);
     if let Some(apply) = state.wanted.get() {
         if !w.app.get_library_mounted() || count(w, apply) {
             state.wanted.set(None);
         }
     }
-    let arrived = state.counting.borrow().as_ref().map(|(rx, apply)| (rx.try_recv(), *apply));
-    if let Some((got, apply)) = arrived {
+    let arrived = state.counting.borrow().as_ref().map(|(rx, apply, auto)| (rx.try_recv(), *apply, *auto));
+    if let Some((got, apply, auto)) = arrived {
         match got {
             Ok(plan) => {
                 state.counting.borrow_mut().take();
-                question(w, plan, apply);
+                if !apply || auto == w.rot.auto.get() {
+                    question(w, plan, apply);
+                }
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 state.counting.borrow_mut().take();

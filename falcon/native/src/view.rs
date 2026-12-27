@@ -41,6 +41,8 @@ pub(crate) fn accept_raw_mode(
     raw.store(on, Ordering::Relaxed);
     rot.set_raw_mode(on);
     app.set_raw_mode(on);
+    // Input before the next frame must consult the new source's own dimensions.
+    app.set_zoom_fit_pct(0.0);
     // Publish configuration before its stamp; old in-flight results retain the old epoch.
     epoch.fetch_add(1, Ordering::Release);
     true

@@ -249,7 +249,7 @@ fn publish_grid(
     let rot_t = &frame.shared.photos.rot;
 
     if let Some(kept) = kept_scroll {
-        hold_grid_on_landing(app, kept, gen_now, len, last_grid_view, last_grid_c, grid_vp_prog);
+        hold_grid_on_landing(app, kept, gen_now, len, film_t.grid_buttons.get(), last_grid_view, last_grid_c, grid_vp_prog);
     }
     step_folder_grid(
         app, c, len, gen_now, shots_now, &folders_t.row().tile_plan.borrow(), &fast_t.cache, film_t,
@@ -1434,6 +1434,7 @@ pub(crate) fn hold_grid_on_landing(
     kept: &photo_open::KeptScroll,
     gen_now: u64,
     len: usize,
+    buttons: GridButtons,
     last_grid_view: &Cell<(bool, u64)>,
     last_grid_c: &Cell<usize>,
     grid_vp_prog: &Cell<Option<support::PanelMemo>>,
@@ -1448,11 +1449,13 @@ pub(crate) fn hold_grid_on_landing(
     last_grid_view.set((true, gen_now));
     last_grid_c.set(if kept.same_photo && last_grid_c.get() == kept.anchor { kept.landing } else { usize::MAX });
     let cols = sync_grid_width(app);
+    // Hold the landing in the last drawn layout. The grid step applies any change in the
+    // folder buttons once, after the hold, even when the names arrive during a delete.
     let edges = photo_open::pending_edges(app);
     let before = if kept.leading_before { cols } else { 0 };
     let after = if edges.0 { cols } else { 0 };
     let scroll = (-app.get_grid_vp_y()).max(0.0);
-    let row_at = |y: f32| ((y - GRID_PAD) / GRID_ROW_PITCH).floor().max(0.0) as usize;
+    let row_at = |y: f32| ((y - buttons.before - GRID_PAD) / GRID_ROW_PITCH).floor().max(0.0) as usize;
     let in_view = row_at(scroll)..=row_at(scroll + view_h);
     let held = if in_view.contains(&((kept.anchor + before) / cols)) {
         kept.anchor
@@ -1462,7 +1465,7 @@ pub(crate) fn hold_grid_on_landing(
     let row_was = (held + before) / cols;
     let row_now = (kept.nearest_stayed(held) + after) / cols;
     let vrows = len.div_ceil(cols) + usize::from(edges.0) + usize::from(edges.1);
-    let max_scroll = (GRID_PAD + vrows as f32 * GRID_ROW_PITCH - view_h).max(0.0);
+    let max_scroll = (buttons.height(vrows) - view_h).max(0.0);
     let target = (scroll + (row_now as f32 - row_was as f32) * GRID_ROW_PITCH).clamp(0.0, max_scroll);
     if (target - scroll).abs() > 0.01 {
         app.set_grid_vp_y(-target);
@@ -1567,8 +1570,11 @@ pub(crate) fn step_folder_grid(
     // its rows counted from that stretch's first photo (`lo`, of `shown_len` photos).
     let shown = crate::library_open::shown_span(c, len);
     let (lo, shown_len) = (shown.start, shown.len());
-    let vrows = shown_len.div_ceil(cols) as i64 + i64::from(edges.0) + i64::from(edges.1);
-    let virtual_h = GRID_PAD + vrows as f32 * GRID_ROW_PITCH;
+    let buttons = GridButtons::read(app);
+    let rows = shown_len.div_ceil(cols) + usize::from(edges.0) + usize::from(edges.1);
+    let virtual_h = buttons.height(rows);
+    let vrows = rows as i64;
+    let was_scroll = -app.get_grid_vp_y();
     app.set_grid_virtual_h(virtual_h);
     let view_h = app.get_grid_vp_h();
     if view_h <= 0.0 {
@@ -1583,12 +1589,23 @@ pub(crate) fn step_folder_grid(
     // Delete round, R3: a landing that keeps the order has already marked this generation settled
     // (`hold_grid_on_landing`), so only an open edge, a re-sort or a folder change reach this.
     let (was_open, was_gen) = last_grid_view.get();
+    let was_buttons = film.grid_buttons.replace(buttons);
+    let buttons_changed = buttons != was_buttons && was_open && was_gen == gen_now;
+    let max_scroll = (virtual_h - view_h).max(0.);
+    // At the top expose Previous. Else keep the same photo in place, respecting the new
+    // scroll limit even when only Next disappears.
+    if buttons_changed && was_scroll > 0. {
+        let target = (was_scroll + buttons.before - was_buttons.before).clamp(0., max_scroll);
+        if target != was_scroll {
+            app.set_grid_vp_y(-target);
+            grid_vp_prog.set(Some(support::PanelMemo::new(-target)));
+        }
+    }
     if !was_open || was_gen != gen_now {
         last_grid_view.set((true, gen_now));
         last_grid_c.set(c); // the follow-recenter below must not double-fire on this tick
         let row = ((c - lo + leading) / cols) as f32;
-        let max_scroll = (virtual_h - view_h).max(0.0);
-        let target = (GRID_PAD + row * GRID_ROW_PITCH - (view_h - GRID_CELL_H) / 2.0).clamp(0.0, max_scroll);
+        let target = (buttons.before + GRID_PAD + row * GRID_ROW_PITCH - (view_h - GRID_CELL_H) / 2.0).clamp(0.0, max_scroll);
         app.set_grid_vp_y(-target);
         // v0.8.178 (W4 tail): OURS, not the user's — see the param
         grid_vp_prog.set(Some(support::PanelMemo::new(-target)));
@@ -1599,22 +1616,22 @@ pub(crate) fn step_folder_grid(
         // change (e.g. clicking a visible tile) scrolls nothing.
         last_grid_c.set(c);
         let row = ((c - lo + leading) / cols) as i64;
-        let scroll_now = (-app.get_grid_vp_y()).max(0.0);
+        let scroll_now = buttons.row_scroll(app);
         let r0 = (((scroll_now - GRID_PAD) / GRID_ROW_PITCH).floor() as i64).clamp(0, vrows - 1);
         let r1 = (((scroll_now + view_h - GRID_PAD) / GRID_ROW_PITCH).floor() as i64).clamp(0, vrows - 1);
         if row < r0 || row > r1 {
-            let max_scroll = (virtual_h - view_h).max(0.0);
-            let target = (GRID_PAD + row as f32 * GRID_ROW_PITCH - (view_h - GRID_CELL_H) / 2.0)
+            let target = (buttons.before + GRID_PAD + row as f32 * GRID_ROW_PITCH - (view_h - GRID_CELL_H) / 2.0)
                 .clamp(0.0, max_scroll);
             app.set_grid_vp_y(-target);
             // v0.8.178 (W4 tail): OURS — the browse's own recenter
             grid_vp_prog.set(Some(support::PanelMemo::new(-target)));
         }
     }
-    let scroll = (-app.get_grid_vp_y()).max(0.0);
+    // All virtualisation, placement and thumbnail demand below use row-relative coordinates.
+    let scroll = buttons.row_scroll(app);
     let (base, live) = grid_window_drawn(scroll, view_h, app.get_under_top(), app.get_under_bottom(), vrows);
     let count = live as usize * cols;
-    app.set_grid_win_y(GRID_PAD + base as f32 * GRID_ROW_PITCH);
+    app.set_grid_win_y(buttons.before + GRID_PAD + base as f32 * GRID_ROW_PITCH);
     // Delete round (R42): a landing's slide, placed from the scroll this step has just settled on (R3's
     // hold has run before it), once per landing.
     // A Compare half's stretch alone: a landing there moves its tiles without a slide.
@@ -1662,8 +1679,9 @@ pub(crate) fn step_folder_grid(
         (0, 0)
     };
     // The first cell of the window, counted from the list's first photo (so a Compare half's stretch has its own).
-    let first_cell = (base as usize * cols + lo) as i64;
+    let first_cell = (base as usize * cols + lo) as i64 - leading as i64;
     let key = (first_cell, count, cols, fgen, sgv, tgen, gen_now, select_gen.get(), on_screen);
+    let mut refresh_hover = buttons_changed;
     if !app.get_sel_dragging() && last_grid_key.get() != key {
         let was_key = last_grid_key.replace(key);
         let sel = select.borrow(); // v0.8.129 (W1-1)
@@ -1719,11 +1737,7 @@ pub(crate) fn step_folder_grid(
         // A landing (a delete, a recover, a re-sort) gave tiles to photos under a pointer that may rest on one: it
         // takes its hover look in the first picture, as a tile written in place kept it (`tile_rows::hover_new_tiles`).
         // Not for another column count, where every tile was made again before `tile_rows.rs` too.
-        if moved.remade > 0 && was_key.6 != gen_now {
-            if let Some(area) = grid_dock_area(app) {
-                crate::tile_rows::hover_new_tiles(app.window(), area);
-            }
-        }
+        refresh_hover |= moved.remade > 0 && was_key.6 != gen_now;
         // Demand-load through the existing pool, CENTRE-OUT from the viewport middle (the eye
         // lands mid-dock first), inside the grid's pending share (GRID_FEED_PENDING_MAX — after
         // the strip's reserve and the Selection feeder; see the const's budget note).
@@ -1747,6 +1761,12 @@ pub(crate) fn step_folder_grid(
             if !tfail.contains(&(gen_now, idx)) && !cloud_now.contains(&idx) && !film.defer_requests.get() {
                 feed_visible_thumb(thumb_req, &mut tp, idx, gen_now, rot.delta_of(idx), limit);
             }
+        }
+    }
+    // A newly visible button can be under a resting pointer without changing the photo model.
+    if refresh_hover {
+        if let Some(area) = grid_dock_area(app) {
+            crate::tile_rows::hover_new_tiles(app.window(), area);
         }
     }
 }
@@ -1965,6 +1985,32 @@ pub(crate) const GRID_GAP: f32 = 8.0;
 pub(crate) const GRID_COL_PITCH: f32 = GRID_CELL_W + GRID_GAP; // 128 — mirrors the .slint x math
 pub(crate) const GRID_ROW_PITCH: f32 = GRID_CELL_H + GRID_GAP; // 88 — mirrors the .slint y math
 pub(crate) const GRID_PAD: f32 = 8.0; // dock inner padding (top + sides)
+
+/// Buttons reserve pixels outside the regular rows. Only unfinished photo batches occupy
+/// extra cells. The slide and recovered-photo marker use the same coordinates as the grid.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct GridButtons {
+    before: f32,
+    after: f32,
+}
+
+impl GridButtons {
+    fn read(app: &MainWindow) -> Self {
+        let pitch = app.get_grid_folder_pitch();
+        Self {
+            before: if app.get_previous_folder() { pitch } else { 0. },
+            after: if app.get_next_folder() { pitch } else { 0. },
+        }
+    }
+
+    fn height(self, rows: usize) -> f32 {
+        GRID_PAD + self.before + rows as f32 * GRID_ROW_PITCH + self.after
+    }
+
+    pub(crate) fn row_scroll(self, app: &MainWindow) -> f32 {
+        (-app.get_grid_vp_y()).max(0.) - self.before
+    }
+}
 
 /// Rows of live-window margin above/below the visible span — rendered, pinned AND requested
 /// (the Review panel's `review_rows::MARGIN_ROWS` discipline: decode lead for wheel-speed scrolling, ±1-row mapping slack).

@@ -311,6 +311,12 @@ impl PendingReopen {
         self.0.take().is_some_and(|(id, _)| id == latest)
     }
 
+    /// Only this request can still land. Failed reads can leave a pending
+    /// record, so the same deadline as the sort hold applies here too.
+    pub(crate) fn holds_crumb(&self, latest: u64, now: Instant) -> bool {
+        self.0.as_ref().is_some_and(|(id, _)| *id == latest) && self.holds_landing(now)
+    }
+
     /// Date taken sort: does a reopen still scanning hold a landing that arrives on its own? Only for
     /// a while: a reopen whose folder can't be read lands nothing and stays recorded, and a hold that
     /// only its own landing could end would leave a pick waiting forever (L34).

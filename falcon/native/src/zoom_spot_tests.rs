@@ -457,9 +457,15 @@ fn zoom_spot_focus_control_and_two_clean_clicks_preserve_their_zoom() {
     app.set_raw_min(false);
     hover(app, 600., 400.);
     let badge = if app.get_lpill_mounted() { "MainWindow::lpzoom" } else { "MainWindow::fbadge" };
+    rig.measure();
     let b = super::one(app, badge);
     let (pos, size) = (b.absolute_position(), b.size());
-    click(app, pos.x + size.width / 2., pos.y + size.height / 2., Left);
+    click(app, pos.x + size.width - 12., pos.y + size.height / 2., Left);
+    let (x, y, w, h) = crate::test_rig::by_id(app, "ZoomControls::stops");
+    click(app, x + w / 2., y + h / 2., Left);
+    assert_eq!(app.get_zoom_mode(), 4);
+    click(app, pos.x + b.size().width - 12., pos.y + size.height / 2., Left);
+    assert!(!app.get_zoom_panel_open());
     assert!((app.get_img_w() - SOURCE.0 as f32).abs() < 0.01);
     let before = rig.drawn_spot("MainWindow::stagephoto", (1055., 329.));
     rig.thumb(1, 256, 173);
@@ -601,4 +607,217 @@ fn zoom_spot_finished_preview_cannot_resize_a_zoomed_raw_browse() {
     rig.detail(1);
     rig.show();
     same_spot(before, at(), "developed RAW");
+}
+
+impl ZoomSpotRig {
+    fn measure(&self) {
+        let c = *self.current.borrow();
+        crate::navigation::step_zoom_pct(&self.app, c, &self.roi, &self.shown_dims,
+            &self.rot, self.shots[c].has_jpg, self.app.get_detail_live(), 8192,
+            self.app.get_raw_mode() && self.shots[c].has_raw);
+        inspection::reflow(&self.app, &self.roi, c, &self.rot);
+    }
+}
+
+#[test]
+fn single_zoom_paired_raw_reflows_from_preview_to_uncapped_crop_and_back_to_jpeg() {
+    for (crop, turns) in [((9504, 6336), 0), ((5461, 8192), 1)] {
+        let mut rig = ZoomSpotRig::new(1, 1.5);
+        rig.shots[0].has_raw = true;
+        rig.bookkeeping();
+        let app = &rig.app;
+        let raw = std::sync::atomic::AtomicBool::new(false);
+        let switch = |on| assert!(crate::view::accept_raw_mode(app, on, &raw, &rig.rot, &rig.epoch));
+        rig.rot.note_base(0, 0);
+        rig.rot.note_base_from(0, turns, true);
+        rig.measure();
+        switch(true);
+        app.set_detail_live(false);
+        *rig.shown_dims.borrow_mut() = (1200, 800);
+        rig.measure();
+        assert_eq!(app.get_zoom_fit_pct(), 0.);
+        assert!(!app.get_zoom_full_res());
+        app.invoke_photo_clicked(615., 302.);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send((0, 0, Some(tick::PictureSize::Developed((300, 200))))).unwrap();
+        tick::drain_dims(&rx, 1, &rig.roi);
+        assert!(rig.roi.raw_src.borrow().is_empty());
+        tx.send((0, 1, Some(tick::PictureSize::Developed(crop)))).unwrap();
+        tick::drain_dims(&rx, 1, &rig.roi);
+        rig.measure();
+        let width = crop.0.max(crop.1) as f32;
+        let pixels = || app.get_img_w() * app.window().scale_factor();
+        assert!((pixels() - width).abs() < 0.01);
+        assert!(!app.get_zoom_full_res(), "still showing a quick frame");
+        *rig.shown_dims.borrow_mut() = (8192, 5461);
+        app.set_detail_live(true);
+        app.window().set_size(slint::LogicalSize::new(920., 700.));
+        rig.measure();
+        assert_eq!(app.get_zoom_pct(), 100);
+        assert!((pixels() - width).abs() < 0.01);
+        assert_eq!(app.get_zoom_full_res(), width == 8192.);
+        switch(false);
+        app.invoke_choose_zoom(4, 50);
+        assert!((pixels() - SOURCE.0 as f32 / 2.).abs() < 0.01, "JPEG input before the next tick");
+        rig.measure();
+        assert!((pixels() - SOURCE.0 as f32 / 2.).abs() < 0.01);
+        switch(true);
+        app.invoke_choose_zoom(4, 50);
+        assert!((pixels() - width / 2.).abs() < 0.01, "RAW input before the next tick");
+    }
+}
+
+#[test]
+fn single_zoom_fits_follow_the_stage_and_absolute_sizes_follow_source_pixels() {
+    let rig = ZoomSpotRig::new(2, 1.5);
+    let app = &rig.app;
+    rig.measure();
+    for (mode, w, h) in [(1, 820., 780.), (2, 1200., 650.), (3, 820., 780.)] {
+        app.invoke_choose_zoom(mode, 0);
+        app.window().set_size(slint::LogicalSize::new(w, h));
+        rig.measure();
+        let dx = app.get_img_w() - app.get_stage_w();
+        let dy = app.get_img_h() - app.get_stage_h();
+        assert!(match mode {
+            1 => dx.abs() < 0.01,
+            2 => dy.abs() < 0.01,
+            _ => dx >= -0.01 && dy >= -0.01 && dx.min(dy).abs() < 0.01,
+        });
+        assert_eq!(app.get_zoom_mode(), mode);
+    }
+    for pct in [1, 17, 89, 100, 137, 1600] {
+        app.invoke_choose_zoom(4, pct);
+        app.window().set_size(slint::LogicalSize::new(900. + pct as f32 / 4., 720.));
+        rig.measure();
+        assert!((app.get_img_w() * 1.5 - SOURCE.0 as f32 * pct as f32 / 100.).abs() < 0.01);
+        assert_eq!(app.get_zoom_pct(), pct);
+        assert!(!app.get_at_fit());
+        if pct == 1 || pct == 1600 {
+            let old = app.get_zoom();
+            app.invoke_zoom_at(300., 250., if pct == 1 { -1. } else { 1. });
+            assert_eq!(app.get_zoom(), old, "an outward notch at the limit does nothing");
+        }
+    }
+    app.invoke_choose_zoom(4, 13);
+    rig.roi.src.borrow_mut().insert(1, (4800, 3200));
+    rig.detail(1);
+    rig.go(1);
+    rig.show();
+    rig.measure();
+    assert!((app.get_img_w() * 1.5 - 624.).abs() < 0.01);
+    app.invoke_pan_reset();
+    assert!(app.get_at_fit());
+    assert_eq!((app.get_zoom(), app.get_pan_x(), app.get_pan_y()), (1., 0., 0.));
+}
+
+#[test]
+fn single_zoom_click_restores_its_anchor_when_the_header_arrives_and_can_shrink_a_small_photo() {
+    let rig = ZoomSpotRig::new(1, 1.);
+    let app = &rig.app;
+    rig.roi.src.borrow_mut().clear();
+    app.set_detail_live(false);
+    rig.measure();
+    let point = (615., 302.);
+    let stage = super::one(app, "MainWindow::stage").absolute_position();
+    let window_point = (point.0 + stage.x, point.1 + stage.y);
+    let before = rig.drawn_spot("MainWindow::stagephoto", window_point);
+    app.invoke_photo_clicked(point.0, point.1);
+    rig.roi.src.borrow_mut().insert(0, (6000, 4000));
+    rig.measure();
+    assert!((app.get_img_w() - 6000.).abs() < 0.01);
+    same_spot(before, rig.drawn_spot("MainWindow::stagephoto", window_point), "late header");
+    app.invoke_photo_clicked(point.0, point.1);
+    rig.roi.src.borrow_mut().insert(0, (300, 200));
+    rig.measure();
+    app.invoke_photo_clicked(point.0, point.1);
+    assert!((app.get_img_w() - 300.).abs() < 0.01);
+    assert_eq!((app.get_pan_x(), app.get_pan_y()), (0., 0.));
+    app.invoke_photo_clicked(point.0, point.1);
+    assert!(app.get_at_fit());
+    app.invoke_zoom_at(point.0, point.1, -1.);
+    assert!(app.get_zoom() < 1.);
+    app.invoke_choose_zoom(0, 0);
+    assert!(app.get_at_fit());
+    app.set_compare(true);
+    app.invoke_choose_zoom(4, 150);
+    assert_eq!(app.get_zoom(), 1.);
+}
+
+#[test]
+fn single_zoom_keeps_the_centre_across_shapes_late_headers_and_resize() {
+    let rig = ZoomSpotRig::new(3, 1.);
+    let app = &rig.app;
+    rig.measure();
+    app.invoke_choose_zoom(4, 100);
+    app.invoke_pan_start();
+    app.invoke_pan_move(180., -96.);
+    let pan = || (app.get_pan_x(), app.get_pan_y());
+    let initial = pan();
+    // The portrait preview at the old relative zoom is too narrow to pan.
+    // Even its stand-in must not destroy the offset we need at 100%.
+    rig.roi.src.borrow_mut().remove(&1);
+    rig.rot.note_base(1, 1);
+    rig.thumb(1, 170, 255);
+    app.set_detail_live(false);
+    rig.go(1);
+    rig.show();
+    rig.measure();
+    rig.fast_preview(1, 600, 900);
+    rig.show();
+    rig.measure();
+    assert_eq!(app.get_zoom_fit_pct(), 0.);
+    rig.roi.src.borrow_mut().insert(1, (6000, 4000));
+    rig.measure();
+    assert!((app.get_img_w() - 4000.).abs() < 0.01);
+    same_spot((initial.0 * 4000. / 2400., initial.1 * 6000. / 1600.), pan(), "landscape to portrait");
+    let portrait = pan();
+    app.window().set_size(slint::LogicalSize::new(875., 725.));
+    rig.measure();
+    same_spot(portrait, pan(), "resize at 100%");
+    // The same shape with half as many pixels per side.
+    rig.roi.src.borrow_mut().insert(2, (2000, 3000));
+    rig.fast_preview(2, 600, 900);
+    rig.go(2);
+    rig.show();
+    rig.measure();
+    same_spot((portrait.0 / 2., portrait.1 / 2.), pan(), "two portrait sizes");
+}
+
+#[test]
+fn single_zoom_steps_while_waiting_and_the_latest_drag_wins() {
+    let rig = ZoomSpotRig::new(2, 1.);
+    let app = &rig.app;
+    rig.measure();
+    app.invoke_choose_zoom(4, 100);
+    rig.roi.src.borrow_mut().remove(&1);
+    app.set_detail_live(false);
+    rig.fast_preview(1, 900, 600);
+    rig.go(1);
+    rig.show();
+    rig.measure();
+    let old = app.get_zoom();
+    app.invoke_zoom_at(540., 370., 1.);
+    assert!((app.get_zoom() - old * 1.1).abs() < 0.00001);
+    assert!((app.get_zoom_request_pct() - 110.).abs() < 0.001);
+    app.invoke_pan_start();
+    app.invoke_pan_move(-100., 75.);
+    let centre = (app.get_pan_x() / app.get_img_w(), app.get_pan_y() / app.get_img_h());
+    // The thumbnail carries the original header. Its own pixels say nothing
+    // about source resolution, and the header cannot measure a RAW sibling.
+    rig.film.thumb_sources.borrow_mut().insert(1, Arc::new(crate::shared_thumb::Photo {
+        pixels: slint::SharedPixelBuffer::new(255, 170), gamut: crate::Gamut::Srgb,
+        route: falcon_decode::DecodeRoute::Cpu, orientation: None, source_dims: Some((4800, 3200)),
+    }));
+    let mut pair = rig.shots[1].clone();
+    pair.has_raw = true;
+    crate::navigation::remember_finished_header(&rig.roi, &rig.film, 1, &pair, true);
+    assert!(!rig.roi.src.borrow().contains_key(&1));
+    crate::navigation::remember_finished_header(&rig.roi, &rig.film, 1, &pair, false);
+    rig.measure();
+    assert!((app.get_img_w() - 5280.).abs() < 0.01);
+    same_spot((centre.0 * 5280., centre.1 * 3520.), (app.get_pan_x(), app.get_pan_y()), "last drag");
+    let after_measurement = (app.get_pan_x(), app.get_pan_y());
+    app.invoke_pan_move(-104., 80.);
+    same_spot((after_measurement.0 - 4., after_measurement.1 + 5.),
+        (app.get_pan_x(), app.get_pan_y()), "continuing the same drag");
 }

@@ -527,7 +527,22 @@ import { CloudGlyph } from "glyphs.slint";
     // the most a zoom can grow it plus the same margin. Its TouchArea measures the pointer against
     // that fixed frame, so the zoom can move the card without moving what the pointer is measured
     // against (no feedback between the two).
+    // Library puts the same column on the other side of the bar. Its fixed
+    // label column stays beside the previews as they grow out to the left.
     export component PhotoJump {
+        in property <bool> left: false;
+        in property <[string]> labels;
+        in property <[string]> details;
+        in property <length> room; // host space to the bar for a wrapped full name
+        property <length> words: root.left ? 136px : 0px;
+        property <length> label-room: root.words - 10px;
+        property <string> hovered-label: root.left && root.under >= 0 && root.under < root.labels.length
+            ? root.labels[root.under] : "";
+        property <string> hovered-detail: root.left && root.under >= 0 && root.under < root.details.length
+            ? root.details[root.under] : root.hovered-label;
+        // Measure one hovered label with the same font as the row. A character count
+        // would misclassify wide letters and Chinese text.
+        measured-label := Text { visible: false; text: root.hovered-label; font-size: Theme.font-sm; }
         in property <[SelTileRow]> rows;
         in property <[int]> picks;
         // For each entry, the one-photo rows above its row (none in a list of one run): its first photo's place in
@@ -554,13 +569,14 @@ import { CloudGlyph } from "glyphs.slint";
         in property <bool> live: true; // false while the list fades out (`JumpLatch`): it takes no pointer
         callback jump(int);
         callback scrolled(length);
-        property <int> m: root.picks.length;
+        callback size-wheel(length, length, length, length);
+        property <int> m: root.left ? root.labels.length : root.picks.length;
         property <length> th: max(2px, root.pitch - 6px); // a photo's height: 2 px of plate above and below, 2 px between entries
         property <length> tw: 1.5 * root.th;
         property <length> slack: 2.5 * root.th + 20px;    // the most a zoom grows the column at one end, the card's pad, the margin
-        property <length> cx: 8px;                         // the card, 8 px right of the panel
-        property <length> cw-max: 3.6 * root.tw + 18px;   // the widest zoomed entry and its pads: the keep-open area
-        width: root.cx + root.cw-max + 14px;
+        property <length> cx: root.left ? 14px : 8px; // fixed hit frame, with the 14 px margin on the outside
+        property <length> cw-max: 3.6 * root.tw + 18px + root.words;   // the widest zoomed entry and its pads: the keep-open area
+        width: 8px + root.cw-max + 14px;
         height: 2 * root.slack + root.m * root.pitch;
         property <bool> over: ta.has-hover
             && ta.mouse-x >= root.cx && ta.mouse-x <= root.cx + root.cw-max
@@ -590,23 +606,29 @@ import { CloudGlyph } from "glyphs.slint";
         // thumbnails not the whole menu panel"; the column still spreads up and down, like the Dock):
         // a zoomed entry grows out past its right edge.
         card := Rectangle {
-            x: root.cx; y: root.top - root.lift - 6px;
-            width: 2 * root.tw + 18px;
+            x: root.left ? parent.width - self.width - 8px : root.cx; y: root.top - root.lift - 6px;
+            width: 2 * root.tw + 18px + root.words;
             height: root.m * root.pitch - 2px + root.above(root.m) + 12px;
             background: root.glass ? transparent : Theme.block;
             border-radius: Theme.radius;
             drop-shadow-blur: Theme.shadow-blur;
             drop-shadow-color: root.glass ? transparent : Theme.shadow-control;
             drop-shadow-offset-y: Theme.shadow-dy;
-            for r[i] in root.picks : entry := Rectangle {
+            for r[i] in root.m : entry := Rectangle {
                 property <SelTileRow> pair: root.rows[i]; // this entry's tiles (`row` is a grid-layout property)
                 property <float> s: 1 + root.grow(i);
-                x: 6px; y: 6px + i * root.pitch + root.above(i);
-                width: 2 * self.s * root.tw + 6px; height: self.s * root.th + 4px;
+                x: root.left ? parent.width - self.width - 6px : 6px; y: 6px + i * root.pitch + root.above(i);
+                width: 2 * self.s * root.tw + 6px + root.words; height: self.s * root.th + 4px;
                 if i == root.current : plate := Rectangle {
                     width: 100%; height: 100%;
                     border-radius: 5px;
                     background: Theme.accent;
+                }
+                if root.left : jumpword := Text {
+                    x: parent.width - root.words + 5px; y: 0px;
+                    width: root.label-room; height: parent.height;
+                    vertical-alignment: center; overflow: elide;
+                    text: root.labels[i]; color: Theme.text; font-size: Theme.font-sm;
                 }
                 JumpThumb { x: 2px; y: 2px; width: entry.s * root.tw; height: entry.s * root.th; item: entry.pair.a; }
                 if entry.pair.has-b : JumpThumb {
@@ -614,21 +636,29 @@ import { CloudGlyph } from "glyphs.slint";
                 }
             }
         }
-        if root.under >= 0 : Rectangle {
+        if root.under >= 0 && (!root.left || root.hovered-detail != root.hovered-label
+                || measured-label.preferred-width > root.label-room) : Rectangle {
             property <SelTileRow> pair: root.rows[root.under];
-            property <int> first: 2 * root.picks[root.under] - root.singles[root.under] + 1;
+            property <int> first: root.left ? 0 : 2 * root.picks[root.under] - root.singles[root.under] + 1;
             property <length> cy: card.y + 6px + root.under * root.pitch + root.above(root.under)
                 + ((1 + root.grow(root.under)) * root.th + 4px) / 2;
             // 8 px past where a card that wide would end: beside the zoomed entry, as before.
-            x: Math.round((card.x + 2 * (1 + root.grow(root.under)) * root.tw + 26px) / 1px * root.sfx) / root.sfx * 1px;
-            y: Math.round((self.cy - self.height / 2) / 1px * root.sfx) / root.sfx * 1px;
-            width: poslab.preferred-width + 16px; height: poslab.preferred-height + 8px;
+            property <length> edge: card.x - 2 * root.grow(root.under) * root.tw - 8px;
+            x: root.left ? Theme.on-px(self.edge - self.width)
+                : Math.round((card.x + 2 * (1 + root.grow(root.under)) * root.tw + 26px) / 1px * root.sfx) / root.sfx * 1px;
+            property <length> beside: Math.round((self.cy - self.height / 2) / 1px * root.sfx) / root.sfx * 1px;
+            y: root.left ? clamp(self.beside, root.top - 5px, max(root.top - 5px, root.top + root.m * root.pitch + 5px - self.height)) : self.beside;
+            width: root.left ? min(max(40px, root.room - root.width + self.edge - 8px), poslab.preferred-width + 16px)
+                : poslab.preferred-width + 16px;
+            height: poslab.preferred-height + 8px;
             background: Theme.badge-bg;
             border-radius: Theme.radius-sm;
             poslab := Text {
                 x: 8px; y: 4px;
                 color: Theme.text; font-size: Theme.font-sm;
-                text: parent.pair.has-b ? @tr("falcon" => "photos {0}–{1} of {2}", parent.first, parent.first + 1, root.photos)
+                width: parent.width - 16px;
+                wrap: root.left ? char-wrap : no-wrap;
+                text: root.left ? root.hovered-detail : parent.pair.has-b ? @tr("falcon" => "photos {0}–{1} of {2}", parent.first, parent.first + 1, root.photos)
                     : @tr("falcon" => "photo {0} of {1}", parent.first, root.photos);
             }
         }
@@ -650,7 +680,11 @@ import { CloudGlyph } from "glyphs.slint";
                 }
             }
             scroll-event(e) => {
-                root.scrolled(e.delta-y);
+                if (root.left) {
+                    root.size-wheel(e.delta-x, e.delta-y, self.mouse-x, self.mouse-y);
+                } else {
+                    root.scrolled(e.delta-y);
+                }
                 accept
             }
         }

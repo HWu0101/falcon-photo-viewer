@@ -539,7 +539,10 @@ fn roll_park_front_page_follows_the_landing_and_keeps_the_library() {
     assert!(memory.open_folder.borrow().is_none());
     memory.land(&shoot, true, false, None);
     let (send, recv) = std::sync::mpsc::channel();
-    crate::library_bridge::wire_title_crumb(&app, move |path| send.send(path).unwrap(), |_, _| {});
+    let roll = std::rc::Rc::new(std::cell::RefCell::new(RollView::with(&app, Box::new(|root, width, size| {
+        RollModel::start(Arc::new(falcon_decode::walk::DiskLister), root, app_walk_config(), width, size)
+    }), None)));
+    crate::library_bridge::wire_title_crumb(&app, move |path| send.send(path).unwrap(), &roll, || None, |_, _| {});
     library(&app, true);
     app.invoke_title_crumb(0, root.to_string_lossy().as_ref().into());
     let asked = recv.try_recv().unwrap();
@@ -556,9 +559,7 @@ fn roll_park_front_page_follows_the_landing_and_keeps_the_library() {
     assert_eq!(memory.cur_dir.borrow().as_str(), shoot.to_string_lossy());
     assert!(app.get_library_mounted());
     assert_eq!(memory.open_folder.borrow().as_deref(), Some(root.as_path()));
-    let mut view = RollView::with(&app, Box::new(|root, width, size| {
-        RollModel::start(Arc::new(falcon_decode::walk::DiskLister), root, app_walk_config(), width, size)
-    }), None);
+    let mut view = roll.borrow_mut();
     let timeout = Instant::now() + Duration::from_secs(30);
     loop {
         tick(&app, &mut view, memory.open_folder.borrow().as_deref(), false);
@@ -585,6 +586,7 @@ fn roll_park_front_page_follows_the_landing_and_keeps_the_library() {
     assert_eq!(crate::title_row::photo_crumbs(), crate::title_row::crumbs(&root, None));
     memory.land(&temp, false, false, None);
     assert!(memory.open_folder.borrow().is_none(), "No photos retires the roll root");
+    view.leave(&app);
     drop(view);
     std::fs::remove_dir_all(temp).unwrap();
 }

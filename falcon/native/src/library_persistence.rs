@@ -293,13 +293,64 @@ pub(crate) fn flush(
     }
 }
 
-/// Pollable close/notice state for the Library interface. Counts are unions by complete folder
-/// path, including a refused re-read of a dirty row and bytes whose writer failed after handover.
+/// One poll for the close decision and its words. Count each complete folder path once,
+/// including a refused re-read of a dirty row and bytes whose writer failed after handover.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(crate) struct SaveState {
-    pub(crate) outstanding: usize,
-    pub(crate) failed: usize,
+    outstanding: HashSet<PathBuf>,
+    pub(crate) failed: Vec<PathBuf>,
 }
+
+pub(crate) enum PhotoSave<'a> {
+    Writable(&'a Path),
+    BlockedEdits(&'a Path),
+}
+
+/// Close and folder replacement must agree on whether this window holds the
+/// only copy. An unresolved visit starts with no marks or turns. Ask what
+/// remains after edits, Undo and any refused flush. The edit counter also
+/// tracks panel layout and resume position.
+pub(crate) fn photo_save<'a>(row: &'a crate::folder_table::FolderRow, review: &ReviewStore) -> Option<PhotoSave<'a>> {
+    let index = review.index();
+    let dir = Path::new(row.save_target(index.len())?);
+    if !crate::library_open::recording_allowed() || index.folder_at(0) != Some(row.folder) || owns(dir) {
+        return None;
+    }
+    if !support::review_data_unresolved(dir) { return Some(PhotoSave::Writable(dir)); }
+    let edited = review.ratings().iter().any(|&r| r > 0) || review.marks().iter().any(|&m| m != 0)
+        || !row.leftovers.borrow().is_empty() || row.rotations.borrow().values().any(|t| t & 3 != 0);
+    edited.then_some(PhotoSave::BlockedEdits(dir))
+}
+
+impl SaveState {
+    /// Only the loaded photo row joins the Library's obligations. A refused
+    /// save has no writer ticket, but its edits need the same close warning.
+    /// The first close can arrive before the edit's first tick or during a return read.
+    pub(crate) fn with_photo(mut self, row: &crate::folder_table::FolderRow, review: &ReviewStore, unflushed: bool) -> Self {
+        let (dir, status) = match photo_save(row, review) {
+            None => return self,
+            Some(PhotoSave::BlockedEdits(dir)) => (dir, Some(ReviewSaveStatus::Failed)),
+            Some(PhotoSave::Writable(dir)) => (dir, support::review_final_status(dir)),
+        };
+        if unflushed || matches!(status, Some(ReviewSaveStatus::Pending | ReviewSaveStatus::Failed)) {
+            self.outstanding.insert(dir.to_owned());
+        }
+        if status == Some(ReviewSaveStatus::Failed) && !self.failed.iter().any(|d| d == dir) {
+            self.failed.push(dir.to_owned());
+        }
+        self
+    }
+
+    pub(crate) fn outstanding(&self) -> usize { self.outstanding.len() }
+
+    /// All user-initiated close routes share the same latch. A repeat proceeds to shutdown.
+    pub(crate) fn defer_close(&self, quit_when_idle: &Cell<bool>) -> bool {
+        if quit_when_idle.get() || self.outstanding.is_empty() { return false; }
+        quit_when_idle.set(true);
+        true
+    }
+}
+
 pub(crate) fn state(library: bool) -> SaveState {
     use std::collections::HashSet;
     let mut owing = HashSet::new();
@@ -321,15 +372,9 @@ pub(crate) fn state(library: bool) -> SaveState {
     }
     owing.extend(failed.iter().cloned());
     SaveState {
-        outstanding: owing.len(),
-        failed: failed.len(),
+        outstanding: owing,
+        failed: failed.into_iter().collect(),
     }
-}
-
-/// A close may outlive the roll itself. Failed tickets remain outstanding until a retry lands
-/// or the person closes anyway. The ordinary photo view keeps its existing close behaviour.
-pub(crate) fn close_owes_saves(library: bool) -> bool {
-    state(library).outstanding != 0
 }
 
 /// The Library has just been left for the photo view (the window's tick, on the edge, whatever the
@@ -420,14 +465,4 @@ pub(crate) fn resume_photo(
         support::unsaved_review_bytes(dir).is_some() || support::review_write_target(dir).is_file(),
     );
     store.install(index, ratings, marks);
-}
-
-/// Keep the event loop available for a second close while the Library is saving. All
-/// user-initiated close routes share the same latch; an explicit repeat continues to shutdown.
-pub(crate) fn defer_close(quit_when_idle: &Cell<bool>, library: bool) -> bool {
-    if quit_when_idle.get() || !close_owes_saves(library) {
-        return false;
-    }
-    quit_when_idle.set(true);
-    true
 }

@@ -2,10 +2,7 @@
 //! `CODEX-B3-step7-engine.md`). List-end events follow the scope in `review_pin`.
 //!
 //! - [`crate::library_bridge::frame_events`] drains the event queue once a tick.
-//! - A step past the end (the list's last photo, `review_pin::note_step`) shows [`END_WORDS`] with the pill "Open
-//!   Folders panel", once in this run: the request stays available until its card has really been written where it
-//!   can be seen (not while the bell's panel covers the card: `show_button_toast`). A held write or folder transition
-//!   taking the card in the same tick leaves the request available too.
+//! - EndOfList is quiet. The strip and grid offer explicit steps to sibling folders.
 //! - **A held write** (`WriteHeld`): a photo opened from the Library can sit in a list of several folders. Its stars,
 //!   flags, rejects and turns go through the Library's manager (stage 5: `library_marks.rs`, `roll_turns.rs`); the
 //!   engine still holds every file action, the old one-folder sidecar sync of the list and sort on such a list, and an
@@ -23,13 +20,9 @@
 //!   Steps inside a merged group or the original Timeline and window moves stay quiet.
 //!   A revealed outer folder uses the normal Folder transition, including around a Timeline list.
 use crate::{library_open::WindowEvent, roll_model::Cut, ui::MainWindow};
-use crate::operation_notices::{show_button_toast, PanelButton};
 use std::cell::Cell;
 
-/// A held write and an end-of-folder card. The window supplies the end card's "Open Folders panel" button.
 pub(crate) const HELD_WORDS: &str = tr_noop!("Photos opened from the Library cannot be moved yet");
-pub(crate) const END_WORDS: &str = tr_noop!("End of this folder. Show the folders next to it in the Folders panel to keep going.");
-/// The short notices (the held write, "Now in …" and the end of a folder) use the same time on screen.
 const NOTICE_MS: i32 = 5_000;
 
 fn shows_run(cut: Cut, entered_run: bool) -> bool {
@@ -39,8 +32,6 @@ fn shows_run(cut: Cut, entered_run: bool) -> bool {
 thread_local! {
     /// The message was said since the Library last became shown.
     static SAID: Cell<bool> = const { Cell::new(false) };
-    /// Lives for the UI thread's whole run, including folder changes and returns to the Library.
-    static END_NOTICE_SHOWN: Cell<bool> = const { Cell::new(false) };
     /// The Library was shown at the tick before.
     static LIBRARY_SHOWN: Cell<bool> = const { Cell::new(false) };
     /// Each message shown (the rows read them).
@@ -48,8 +39,9 @@ thread_local! {
     pub(crate) static SHOWN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// A held act reached from the Library itself (stage 5: Ctrl+Z or Ctrl+Y whose newest act is a delete or a move,
-/// `transfers.rs`): the same notice under the same once-per-visit rule as a held write of the engine's list.
+/// A held act reached from the Library itself (stage 5: Ctrl+Z or Ctrl+Y whose newest act is a delete or a move of the
+/// photo view's, `transfers.rs`): the same notice under the same once-per-visit rule as a held write of the engine's
+/// list.
 pub(crate) fn say_held(app: &MainWindow, counts_unread: &Cell<bool>, toast_left: &Cell<i32>) {
     if SAID.with(|s| s.replace(true)) {
         return;
@@ -64,36 +56,22 @@ pub(crate) fn say_held(app: &MainWindow, counts_unread: &Cell<bool>, toast_left:
 /// `counts_unread` and `toast_left` are the notification's own two cells, as every caller of
 /// `show_transient_toast` passes them.
 pub(crate) fn tick(app: &MainWindow, events: Vec<WindowEvent>, counts_unread: &Cell<bool>, toast_left: &Cell<i32>) {
-    tick_with_end_card(app, events, counts_unread, toast_left, || {
-        show_button_toast(app, counts_unread, toast_left, crate::i18n::tr(END_WORDS), PanelButton::OpenFolders, NOTICE_MS)
-    });
-}
-
-fn tick_with_end_card(
-    app: &MainWindow,
-    events: Vec<WindowEvent>,
-    counts_unread: &Cell<bool>,
-    toast_left: &Cell<i32>,
-    show_end: impl FnOnce() -> bool,
-) {
     let library = app.get_library_view();
     let was = LIBRARY_SHOWN.with(|l| l.replace(library));
     if library && !was {
         SAID.with(|s| s.set(false));
     }
-    let mut end = false;
     let mut held = false;
     let mut last_run = None;
     for event in events {
         match event {
-            WindowEvent::EndOfList => end = true,
             WindowEvent::WriteHeld { .. } => held = true,
             WindowEvent::FolderEntered { cut, entered_run, place, top, .. } => {
                 if shows_run(cut, entered_run) {
                     last_run = Some((place, top));
                 }
             }
-            WindowEvent::WindowMoved { .. } => {}
+            WindowEvent::WindowMoved { .. } | WindowEvent::EndOfList => {}
         }
     }
     let words = if held && !SAID.with(|s| s.replace(true)) {
@@ -106,13 +84,6 @@ fn tick_with_end_card(
         };
         tr_format!("Now in {name}", name = name)
     } else {
-        if end {
-            END_NOTICE_SHOWN.with(|shown| {
-                if !shown.get() && show_end() {
-                    shown.set(true);
-                }
-            });
-        }
         return;
     };
     crate::show_transient_toast(app, counts_unread, toast_left, &words, NOTICE_MS);

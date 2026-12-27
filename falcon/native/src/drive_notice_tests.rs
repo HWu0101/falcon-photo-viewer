@@ -53,7 +53,7 @@ fn the_tick_shows_it_as_a_card_and_a_row() {
     assert!(app.get_toast_show());
     assert_eq!(app.get_toast_text().as_str(), words);
     assert_eq!((app.get_toast_kind(), left.get()), (0, 5_000), "the grey dot, the usual time");
-    assert!(!app.get_toast_settings() && !app.get_toast_folders(), "no pill on the card");
+    assert!(!app.get_toast_settings(), "no pill on the card");
     assert_eq!(model.row_count(), 1, "a row in the bell's list");
     let row = model.row_data(0).expect("the row");
     assert_eq!((row.text.as_str(), row.kind), (words.as_str(), 0));

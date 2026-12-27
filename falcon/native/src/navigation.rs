@@ -109,6 +109,10 @@ pub(crate) struct FeedbackInputs<'a> {
 }
 
 impl State {
+    pub(crate) fn note_navigation(&self, moved: bool) {
+        if moved { support::note_navigation(&self.nav_count); }
+    }
+
     /// The next step can stage its already-decoded pixels while its display clock is running.
     /// This target is private to upload. Only an actual miss authorises an explicit file read.
     pub(crate) fn detail_upload_target(&self, app: &MainWindow, now: Instant, c: usize, len: usize,
@@ -408,7 +412,11 @@ impl Shared {
 
 pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
     let preview_priority = shared.navigation.preview_priority.clone();
-    app.on_photo_preview_pace_reset(move || preview_priority.resume_bar_pace("view switch"));
+    app.on_photo_preview_pace_reset(move || {
+        // A round trip through the Library can finish between two ticks.
+        crate::roll_open::cancel_visit();
+        preview_priority.resume_bar_pace("view switch");
+    });
 
     // ── navigation (tap = 1 step; hold = scrub once the OS auto-repeat confirms) ──
     let navigate_shared = shared.clone();
@@ -424,7 +432,6 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
         let la_nav = &navigate_shared.navigation.last_advance;
         let nav_ok_n = || navigate_shared.compare_navigation_allowed();
         let refuse_n = || navigate_shared.refuse_compare_navigation();
-        let nav_n = &navigate_shared.navigation.nav_count;
         // v0.8.126 (R4): ONE event, decided here. Refusing at the source also DISARMS the gesture
         // by construction — `held_dir` and `scrubbing` are never set, so the scrub engine has
         // nothing to re-advance against the tick's revert.
@@ -458,7 +465,7 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
             review_pin::note_step(&a, next, from, order.list().is_some());
             let moved = navigate_shared.comparison.write_step(&a, far, from, next.to, &mut c);
             navigate_shared.relative_step(i64::from(dir), moved, "key");
-            support::note_navigation(nav_n); // a held key's later steps are the tick's, counted there
+            navigate_shared.navigation.note_navigation(moved); // a held key's later steps are the tick's, counted there
             *held = dir;
             *sc.borrow_mut() = false;
             nd.set(if dir >= 0 { 1 } else { -1 });
@@ -809,15 +816,32 @@ pub(crate) fn frame_wheel(frame: &Frame<'_>, inputs: BrowseInputs<'_>) -> Option
     wheel_block
 }
 
+/// A thumbnail can carry the original JPEG frame header or the primary TIFF
+/// directory. Reuse that exact measurement for the same finished file. Never
+/// infer a source size from the thumbnail pixels, or use it for a RAW develop.
+pub(crate) fn remember_finished_header(roi: &RoiZoom, film: &Film, c: usize, shot: &Shot, raw: bool) {
+    if !shot.has_jpg || (raw && shot.has_raw) || roi.src.borrow().contains_key(&c) { return; }
+    let dims = film.thumb_sources.borrow().get(&c).and_then(|photo| photo.source_dims);
+    if let Some((w, h)) = dims.filter(|&(w, h)| w > 0 && h > 0) {
+        roi.src.borrow_mut().insert(c, (w, h));
+    }
+}
+
 pub(crate) fn frame_zoom(
     frame: &Frame<'_>, c: usize, roi_t: &RoiZoom, dims_t: &RefCell<(u32, u32)>,
     shots_now: &[Shot], detail_cap_t: &Cell<u32>, raw_t: &AtomicBool,
 ) {
     let app = frame.app;
     let rot_t = &frame.shared.photos.rot;
+    let raw = raw_t.load(Ordering::Relaxed);
+    if !app.get_compare() && app.get_photo_ready() && app.get_zoom_mode() != 0 {
+        if let Some(shot) = shots_now.get(c) {
+            remember_finished_header(roi_t, &frame.shared.thumbnails.film, c, shot, raw);
+        }
+    }
 
     step_zoom_pct(
-        app, c, &roi_t.src, dims_t, rot_t,
+        app, c, roi_t, dims_t, rot_t,
         // v1.0.0-rc TAIL 3 (verifier R2): `has_jpg`, not `jpg.is_some()` — this argument is
         // the "may the presented texture stand in for the source?" fact, and for a passenger
         // the presented texture is the RAW's ~1600 px EMBEDDED PREVIEW. Feeding `true` here
@@ -832,10 +856,9 @@ pub(crate) fn frame_zoom(
         detail_cap_t.get(),
         // v0.8.187 (Y2): is the picture on the stage a RAW DEVELOP? Then the header memo below
         // the badge describes the JPG sibling, not the photograph being measured.
-        raw_t.load(Ordering::Relaxed) && shots_now.get(c).is_some_and(|s| s.raw.is_some()),
-        // Lane Z (glass trial): a RAW-only shot's developed size, read from its metadata.
-        &roi_t.raw_src,
+        raw && shots_now.get(c).is_some_and(|s| s.raw.is_some()),
     );
+    inspection::reflow(app, roi_t, c, rot_t);
 }
 
 /// 4) steady-rate scrub advance while a key is held. Advances `current` on a DRIFT-FREE clock
@@ -933,8 +956,7 @@ pub(crate) fn step_scrub_advance(
                 let next = ask.to;
                 if far.is_some() && next == from {
                     // That half cannot move: nothing changes, the focus included. The step is still noted, as a
-                    // tap's is: past the folder's last photo it raises the end-of-folder notice, and at a pinned
-                    // list's end it says why nothing moved (Codex review 144).
+                    // tap's is, so a pinned list can explain why nothing moved.
                     crate::review_pin::note_step(app, ask, from, order.list().is_some());
                     break;
                 }
@@ -1416,7 +1438,7 @@ pub(crate) fn step_bookkeeping(
                         pan_carry.set(Some(PanCarry::capture(app)));
                     }
                 } else {
-                    app.set_zoom(1.0);
+                    // A smaller absolute size persists across photos too.
                     app.set_pan_x(0.0);
                     app.set_pan_y(0.0);
                     pan_carry.set(None);
@@ -1430,147 +1452,52 @@ pub(crate) fn step_bookkeeping(
 pub(crate) fn step_zoom_pct(
     app: &MainWindow,
     c: usize,
-    roi_src: &RefCell<crate::roi::SourceDims>,
+    roi: &RoiZoom,
     shown_dims: &RefCell<(u32, u32)>,
     rot: &RotState, // v0.8.0: the source dims are unoriented — the 1:1 ratio lives in display space
-    // v0.8.121 (Round-B fix F3a = audit A3/A13): does THIS shot have a finished (JPG/HEIC/PNG/…)
-    // file? That is the whole discriminator O33 was reaching for: the presented frame is derived
-    // from it, so `shown_dims` describes the real photo. A RAW-ONLY shot's presented frame is the
-    // embedded ~1600px preview, which is what the false "Focus 1:1" was measuring.
     has_finished: bool,
-    // v0.8.125 (C2, closing the v0.8.122 M10 rider): is the DETAIL tier what is on screen, and what
-    // did it ask for? Together they decide whether the presented frame may speak for the source.
     detail_live: bool,
     detail_cap: u32,
-    // ── v0.8.187 (Y2): IS THE PRESENTED PICTURE A RAW DEVELOP? ───────────────────────────────────
-    // `roi_src` is a header probe of `shot.jpg` — the FINISHED file — and this badge's whole claim
-    // is "100 % = true 1:1", i.e. one screen pixel per pixel OF THE PICTURE ON THE STAGE. In RAW
-    // mode the picture on the stage is `develop_raw_rgba`'s output, whose dimensions are the
-    // sensor's and are NOT the JPG sibling's: cameras crop the finished JPG differently from the
-    // full CFA area, so a RAW+JPG pair divides by a number that belongs to a different image
-    // (~sub-1 % on the pairs measured, but a claim of exactness stated against the wrong picture).
-    // True whenever the develop path owns the frame: RAW mode AND this shot has a RAW file.
+    // RAW mode with a RAW file. Until detail lands the quick frame can still be the JPEG.
     raw_presented: bool,
-    // Lane Z (glass trial): the RAW's DEVELOPED size memo (`RoiZoom::raw_src`, unoriented), filled
-    // only for a shot whose picture is its RAW. See the lane Z note in the body.
-    raw_src: &RefCell<HashMap<usize, (u32, u32)>>,
 ) {
-    // v0.8.0: `roi_src` keeps the file's UNORIENTED header dims, but `base_w`/zoom are display-
-    // space (oriented) — for an odd-turns shot the displayed WIDTH maps to the source HEIGHT, so
-    // pick the ORIENTED source width or the 100% badge would misreport by the aspect ratio.
-    // (The shown_dims fallback is already oriented: it is the presented texture's size.)
+    // Both sources are stored before rotation. Only the displayed frame is already oriented.
     let eff = rot.effective(c);
-    let src_w = roi_src
-        .borrow()
-        .get(&c)
-        .map(|&(w, h)| if eff & 1 == 1 { h as f32 } else { w as f32 })
-        .filter(|&w| w > 0.0);
-    // v0.8.119 (design-sweep O33): `valid` requires the TRUE source width, full stop. The old
-    // `|| app.get_photo_ready()` arm let the readout fall back to the PRESENTED TEXTURE's width —
-    // and on a RAW-only shot `source_dimensions` returns None by construction (it reads `shot.jpg`,
-    // which is None there), so the fallback measured the RAW's ~1600px embedded preview and called
-    // it native. One Ctrl+wheel notch then lit the badge solid-accent "Focus 1:1 110 %" over a
-    // proxy of a 6000px frame: a photographer judging sharpness on a preview believes he is at
-    // pixel level. The chip has a claim-nothing state for exactly this ("—", the same token the
-    // colour chip uses while its probe is out), and `sharp` requires `zoom-pct-valid`, so this one
-    // term also stops `sharp` engaging on a proxy — the second half of the finding, for free.
-    // (A RAW-only shot's TRUE dims need rawler metadata in `roi_src`; that is backlog, reported.
-    // Lane Z, 13 November 2026: built, in a memo of its own (`raw_src`), see the lane Z note below.)
-    //
-    // v0.8.121 (Round-B fix F3a = audit A3/A13): "full stop" was too broad. `src_w` comes from
-    // `roi_src` alone, so the tightened predicate also blanked the readout for every shot whose
-    // header probe had not landed yet — permanently in the Adaptive-Hi-Res-OFF configuration
-    // (fixed at its source above), and for the settle window on EVERY first visit in the default
-    // one. The narrow arm is back: when the shot HAS a finished file and the stage is holding that
-    // shot's OWN frame (`photo-ready` — provably false for a stand-in, an unsupported file and a
-    // failed decode), the percentage describes THIS photo rather than some other one's.
-    //
-    // v0.8.122 (M10, correcting this comment only — no wiring changed): the fallback is NOT the
-    // file's frame. `shown_dims` is the size of the PRESENTED TEXTURE, which is exact only for a
-    // source at or below `detail_cap` and while the detail tier is what is on screen; a fast-tier
-    // scrub frame or a detail-capped decode is smaller, so the percentage reads high against it.
-    // The sibling code path states this plainly (inspection.rs's `on_photo_clicked`: "exact for sources
-    // <= detail_cap, a slight undershoot beyond — corrected as soon as the dims land"), and this
-    // arm inherits exactly that behaviour. It is therefore a BOUNDED honesty improvement over O33's
-    // blanket blank — the readout describes the right photo, at a percentage that converges on the
-    // truth as soon as the header probe lands — not a claim of exactness. The residual (a wrong
-    // zoom NUMBER during the settle window under Adaptive Hi-Res ON; never the accent 1:1 badge,
-    // which additionally requires detail-live) is a RECORDED RIDER for Round C's zoom-truth work,
-    // where O3/Y73 touch this same code. Claim-nothing still stands for the case O33 was about —
-    // RAW-only, and any shot whose frame isn't up yet.
-    //
-    // v0.8.125 (C2 — the recorded rider, CLOSED). The fallback now has to prove the presented
-    // frame IS the whole source before it speaks for it: the DETAIL tier must be what is on screen
-    // (`detail_live` — a fast-tier scrub proxy is not the picture, it is a sketch of it), and its
-    // long side must be UNDER the decode cap. Under the cap, the decode was not truncated, so
-    // `shown_dims` is the source's own size and the percentage is exact. AT or above the cap the
-    // frame may be a capped rendition of something larger and the reading runs HIGH — which is the
-    // residual v0.8.122 documented and deferred to this round. That case now shows "—" until the
-    // header probe lands, the claim-nothing token the chip already owns. In the DEFAULT config the
-    // probe lands within a tick or two, and for every source at or below the cap (the overwhelming
-    // majority — the cap is thousands of pixels) the F3a settle-window bridge is untouched.
-    let shown_long = {
-        let d = shown_dims.borrow();
-        d.0.max(d.1)
-    };
+    let oriented_width = |(w, h)| if eff & 1 == 1 { h as f32 } else { w as f32 };
+    let header_w = roi.src.borrow().get(&c).copied().map(oriented_width).filter(|&w| w > 0.0);
+    let (shown_w, shown_h) = *shown_dims.borrow();
+    let shown_long = shown_w.max(shown_h);
     let frame_is_source = detail_live && shown_long > 0 && detail_cap > 0 && shown_long < detail_cap;
-    // ── v0.8.187 (Y2): IN RAW MODE THE PRESENTED FRAME OUTRANKS THE HEADER MEMO ──────────────────
-    // `frame_is_source` is already the proof this needs and the reason it can be trusted: the DETAIL
-    // tier is what is on screen and its decode came in UNDER the cap, so the frame was not
-    // truncated and `shown_dims` IS the developed source's own size. Under those conditions the
-    // presented width is the RAW develop's width — the picture the percentage is about — while
-    // `roi_src` is a probe of a different file's header. So in RAW mode the order of preference
-    // inverts; in JPG mode nothing here moves (`src_w` stays exactly `hdr_w`), which is what keeps
-    // every existing row of `the_focus_readout_claims_nothing_without_true_source_dimensions`
-    // byte-identical.
-    //
-    // THE RESIDUAL, STATED: when the develop is CAPPED (a >detail_cap RAW, i.e. `frame_is_source`
-    // false) there is no true source width in the app at all — rawler metadata dims are the
-    // documented follow-up — so the fallback is the JPG sibling's header, the same sub-1 % proxy
-    // shipped before this fix, and for a RAW-ONLY shot it is still `None` (claim nothing, O33).
-    // This narrows the wrong-number window; it does not close it.
-    let presented_w = (raw_presented && frame_is_source && app.get_photo_ready())
-        .then(|| shown_dims.borrow().0 as f32)
-        .filter(|&w| w > 0.0);
-    let src_w = presented_w.or(src_w);
-    // ── Lane Z (glass trial, 13 November 2026): A RAW-ONLY SHOT'S TRUE SIZE — THE O33 BACKLOG ──────
-    // The owner met it: on a photo with only a RAW the chip read "Zoomed —". The size O33 was waiting
-    // for now exists: `raw_src` holds the RAW's DEVELOPED size, read from its metadata by the dims
-    // worker (`falcon_decode::raw_picture_dimensions`, proven equal to the viewer develop's output).
-    // It is the divisor for a shot whose picture is its RAW (`!has_finished`: RAW-only, and a
-    // passenger), in Preview mode and in RAW mode, after the presented develop (Y2: equal to it
-    // whenever that applies) — so the NUMBER is true. A shot with a finished file never reads it, so a
-    // RAW + JPG pair is byte-identical (the Y2 residual for a capped pair develop stays as stated
-    // above: a pair's RAW is never probed, because Preview mode on a pair must not read the RAW).
-    let raw_dev = (!has_finished)
-        .then(|| raw_src.borrow().get(&c).copied())
+    let presented_w = (raw_presented && frame_is_source && app.get_photo_ready() && shown_w > 0)
+        .then_some(shown_w as f32);
+
+    // A RAW-only photo uses its developed size even in Preview. A pair uses that size
+    // only in RAW mode. While waiting, the JPEG can estimate the readout but cannot
+    // place the RAW at an absolute percentage or prove it is sharp.
+    let raw_dev = (raw_presented || !has_finished)
+        .then(|| roi.raw_src.borrow().get(&c).copied())
         .flatten()
         .filter(|&(w, h)| w > 0 && h > 0);
-    let src_w = src_w.or(raw_dev.map(|(w, h)| if eff & 1 == 1 { h as f32 } else { w as f32 }));
+    let raw_w = raw_dev.map(oriented_width).or(presented_w);
+    let src_w = raw_w.or(header_w);
     let valid = zoom_pct_valid(src_w.is_some(), has_finished, app.get_photo_ready(), frame_is_source);
-    // …BUT THE 1:1 CLAIM IS NOT THE NUMBER'S (O33's other half). In Preview mode the frame on a
-    // RAW-only shot is the RAW's embedded preview, often ~1600 px: the percentage against the true
-    // size is right, yet "Focus 1:1" (and `sharp`) would call an upscaled preview pixel-level. So the
-    // badge learns whether the frame on screen CARRIES the photograph's resolution: always for a shot
-    // with a finished file (unchanged), and for a RAW-only shot only while its own uncapped detail
-    // frame is as large as the developed size (`frame_carries_source`; a full-size embedded preview
-    // passes, the ~1600 px one does not, an uncapped RAW develop does by construction). Otherwise the
-    // badge keeps the word it already has for a zoom between Fit and 1:1, "Zoomed", beside the number.
-    //
-    // R1 (Codex's review of the glass trial, 13 November 2026): with the developed size KNOWN the frame
-    // is measured against it directly, so the under-the-cap proof in `frame_is_source` is not needed
-    // there: a RAW developing to exactly `detail_cap` px, shown in its own uncapped detail frame of that
-    // size, is 1:1 (it read "Zoomed 100%"). A frame capped at the limit from a LARGER RAW still fails
-    // `frame_carries_source` against the larger size. The readiness and identity terms stay (the photo
-    // ready, the detail tier on screen, a real frame); with the size UNKNOWN the strict inference stays.
-    let full_res = has_finished
-        || (app.get_photo_ready()
-            && match raw_dev {
-                Some((w, h)) => detail_live && shown_long > 0 && frame_carries_source(shown_long, w.max(h)),
-                None => frame_is_source && raw_presented,
-            });
-    let nw = src_w.unwrap_or_else(|| shown_dims.borrow().0 as f32);
+    let measured = valid && (!raw_presented || raw_w.is_some());
+
+    // The RAW can equal the cap exactly. Compare with the uncapped crop, keeping the
+    // existing small framing tolerance for embedded previews on RAW-only photos.
+    let full_res = (has_finished && !raw_presented)
+        || (app.get_photo_ready() && detail_live && match raw_dev {
+            Some((w, h)) if has_finished => shown_long >= w.max(h),
+            Some((w, h)) => frame_carries_source(shown_long, w.max(h))
+                || roi.native_raw_tile(app, c, eff, None),
+            None => presented_w.is_some(),
+        });
+    let nw = src_w.unwrap_or(shown_w as f32);
     let base_w = app.get_base_w();
+    let fit = if measured && app.get_photo_ready() && !app.get_compare() && nw > 0.0 {
+        app.get_inspect_base_w() * app.window().scale_factor() * 100.0 / nw
+    } else { 0.0 };
+    if app.get_zoom_fit_pct() != fit { app.set_zoom_fit_pct(fit); }
     let pct = if nw > 0.0 && base_w > 0.0 {
         (base_w * app.get_zoom() * app.window().scale_factor() / nw * 100.0).round() as i32
     } else {
@@ -2018,7 +1945,7 @@ pub(crate) fn zoom_pct_valid(
 
 /// Lane Z (glass trial, 13 November 2026): DOES THE FRAME ON SCREEN CARRY THE PHOTOGRAPH'S OWN
 /// RESOLUTION? Long sides, so orientation cannot matter. The slack is `ROI_EPS` (0.4 %), the
-/// tolerance within which the tile path already counts a frame as covering what it was asked for: an
+/// tolerance used for Compare tile coverage. An
 /// embedded preview a few pixels short of the developed crop (a camera framing its JPEG preview a
 /// little inside the RAW's default crop) still carries the photograph; a ~1600 px preview of a 6000 px
 /// RAW does not.

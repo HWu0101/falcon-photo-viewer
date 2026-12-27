@@ -1,0 +1,246 @@
+// The arrow keeps its own 30px hit area and highlight as the percentage and
+// any status text change. The rest of the badge toggles actual size and Fit.
+import { FocusBadge, TextField, PillBtn } from "controls.slint";
+import { ChevronGlyph } from "glyphs.slint";
+import { SegPill } from "segs.slint";
+import { ToggleRow } from "settings.slint";
+import { Theme, Gesture } from "theme.slint";
+
+export component ZoomReadout inherits FocusBadge {
+    in property <int> mode;
+    in property <bool> open;
+    callback toggle();
+
+    compact: true;
+    host-ink: true;
+    width: self.fit-width;
+    height: 26px;
+    border-radius: Theme.radius-ctrl;
+    arrow-w: 30px;
+    at-fit: root.mode == 0 && root.zoom == 1.0;
+    accent-rim: root.open;
+    arrow-clicked => { root.toggle(); }
+
+    chevron := ChevronGlyph {
+        x: root.width - (root.arrow-w + self.width) / 2;
+        y: (root.height - self.height) / 2;
+        points-down: !root.open;
+        tint: root.num-ink;
+    }
+}
+
+component ScaleLabel inherits Text {
+    y: 65px; height: 14px;
+    vertical-alignment: center;
+    font-size: 10px;
+    color: Theme.text-mute;
+}
+
+// Drawn over the host's glass. Mode 0..3 chooses a fit rule, 4 a whole percentage
+// of the source pixels. The photo remains the authority for the current value.
+export component ZoomControls inherits Rectangle {
+    in property <int> pct;
+    in property <int> mode;
+    in property <float> fit-pct;
+    in property <bool> valid;
+    in property <bool> hit: true;
+    in property <bool> glass;
+    in property <bool> navigator-enabled;
+    callback toggle-navigator();
+    callback choose(int, int);
+    callback dismiss();
+    callback restore-focus();
+    out property <bool> editing: field.focused;
+    out property <bool> field-hovered: editor.has-hover;
+    out property <bool> dragging: slider.pressed;
+
+    private property <length> inset: 13px;
+    private property <length> span: root.width - 2 * root.inset;
+    private property <string> shown: root.valid ? root.pct : "—";
+
+    // Editing breaks the TextInput's initial value binding. Keep a draft until Enter
+    // or cancellation, then follow external zoom changes, even after repeated edits.
+    changed shown => { if (!root.editing) { field.text = root.shown; } }
+    changed editing => { if (!root.editing) { field.text = root.shown; } }
+    public function cancel-edit() {
+        if (root.editing) {
+            field.text = root.shown;
+            root.restore-focus();
+        }
+    }
+    function pick(kind: int, value: int) {
+        root.cancel-edit();
+        if (root.valid && root.hit) { root.choose(kind, value); }
+    }
+
+    TouchArea {
+        clicked => { root.cancel-edit(); }
+        scroll-event(e) => { return EventResult.accept; }
+    }
+    Text {
+        x: root.inset; y: root.inset; height: 24px;
+        text: @tr("falcon" => "Zoom");
+        font-size: Theme.font-sm; font-weight: 500;
+        color: Theme.text-mute; vertical-alignment: center;
+    }
+    FocusScope {
+        x: root.width - root.inset - self.width; y: root.inset;
+        width: 64px; height: 24px;
+        focus-on-click: false; focus-on-tab-navigation: false;
+        capture-key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                root.cancel-edit();
+                root.dismiss();
+                return EventResult.accept;
+            }
+            return EventResult.reject;
+        }
+        // Keep shortcuts the number field declines away from the photo.
+        key-pressed(e) => { return EventResult.accept; }
+        key-released(e) => { return EventResult.accept; }
+        // Report the same bounds before and after the first click, including the unit.
+        editor := TouchArea {
+            width: 100%; height: 100%;
+            mouse-cursor: text;
+            field := TextField {
+                field-width: parent.width; field-height: parent.height;
+                field-bg: Theme.dark-glass;
+                border-color: Theme.accent;
+                align-right: true; trail: 22px;
+                value: root.shown;
+                accepted(t) => {
+                    if (t.is-float()) { root.pick(4, Math.round(clamp(t.to-float(), 1, 1600))); }
+                    else { root.cancel-edit(); }
+                }
+            }
+            Text {
+                x: parent.width - 20px; height: 100%;
+                text: root.valid ? "%" : "";
+                font-size: Theme.font-md; color: Theme.text-mute;
+                vertical-alignment: center;
+            }
+            // A first click anywhere, including the unit, selects the previous number.
+            // Subsequent clicks go straight to the text for caret and range selection.
+            TouchArea {
+                enabled: !root.editing && root.valid && root.hit;
+                mouse-cursor: text;
+                clicked => { field.select-value(); }
+            }
+        }
+    }
+
+    // Equal ratios travel equal distances. The tick stays at the true Fit value
+    // even when the word must move aside to leave a neighbouring label readable.
+    pure function position(value: float) -> length {
+        return root.inset + root.span * Math.log(clamp(value, 1, 1600), 1600);
+    }
+    private property <length> fit-x: root.position(root.fit-pct);
+    private property <length> native-x: root.position(100);
+    private property <length> dot-x: root.mode == 0 ? root.fit-x : root.position(root.pct);
+    private property <length> mid: 54px;
+    Rectangle {
+        x: root.inset; y: root.mid - 2px; width: root.span; height: 4px;
+        border-radius: 2px; background: Theme.text.with-alpha(0.22);
+    }
+    Rectangle {
+        x: root.inset; y: root.mid - 2px; width: root.dot-x - root.inset; height: 4px;
+        border-radius: 2px; background: Theme.accent;
+    }
+    for tick in [root.inset, root.fit-x, root.native-x, root.width - root.inset] : Rectangle {
+        x: tick - 0.5px; y: root.mid + 5px; width: 1px; height: 3px;
+        background: Theme.border-lift;
+    }
+    low := ScaleLabel { x: root.inset; text: "1%"; }
+    // When Fit is above 100%, leave its translated label room before 1600%.
+    // Only labels move. The ticks and the slider use the exact ratios.
+    native := ScaleLabel {
+        x: root.fit-x <= root.native-x ? root.native-x - self.width / 2
+            : min(root.native-x - self.width / 2, high.x - fit-label.width - self.width - 8px);
+        text: "100%";
+    }
+    high := ScaleLabel { x: root.width - root.inset - self.width; text: "1600%"; }
+    fit-label := ScaleLabel {
+        text: @tr("falcon" => "Fit");
+        x: root.fit-x <= root.native-x
+            ? clamp(root.fit-x - self.width / 2, low.x + low.width + 4px, native.x - self.width - 4px)
+            : clamp(root.fit-x - self.width / 2, native.x + native.width + 4px, high.x - self.width - 4px);
+    }
+
+    private property <bool> hot: slider.pressed || (slider.has-hover && Math.abs(slider.mouse-x - root.dot-x) <= 13px);
+    private property <length> diameter: root.hot ? 18px : 14px;
+    animate diameter { duration: Theme.anim; easing: ease-out; }
+    Rectangle {
+        width: 26px; height: 26px; border-radius: 13px;
+        x: root.dot-x - 13px; y: root.mid - 13px;
+        background: root.hot ? Theme.accent-soft-hover : transparent;
+        animate background { duration: Theme.anim; easing: ease-out; }
+        Rectangle {
+            width: root.diameter; height: root.diameter; border-radius: root.diameter / 2;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            background: Theme.text;
+        }
+    }
+
+    // Grabbing the edge of the dot preserves its centre. Pressing bare track
+    // jumps there immediately. Keep pointer capture through the full drag.
+    private property <length> grab;
+    function slide(mx: length) {
+        root.pick(4, Math.round(Math.pow(1600, clamp((mx - root.grab - root.inset) / root.span, 0, 1))));
+    }
+    slider := TouchArea {
+        x: 0px; y: root.mid - 15px; width: root.width; height: 30px;
+        enabled: root.valid && root.hit;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.cancel-edit();
+                if (Math.abs(self.mouse-x - root.dot-x) <= 9px) {
+                    root.grab = self.mouse-x - root.dot-x;
+                } else {
+                    root.grab = 0px;
+                    root.slide(self.mouse-x);
+                }
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                Gesture.input();
+                root.slide(self.mouse-x);
+            }
+        }
+    }
+
+    for label[i] in [@tr("falcon" => "Fit"), @tr("falcon" => "Width"), @tr("falcon" => "Height"), @tr("falcon" => "Fill")] : PillBtn {
+        width: (root.span - 3 * Theme.space-1) / 4; height: 24px;
+        x: root.inset + i * (self.width + Theme.space-1); y: 91px;
+        text: label;
+        enabled: root.valid && root.hit;
+        rest-fill: Theme.block;
+        border-width: 0px;
+        states [
+            chosen when root.mode == i && root.valid : { background: Theme.accent; }
+        ]
+        clicked => { root.pick(i, 0); }
+    }
+    private property <[int]> presets: [25, 50, 100, 200, 400];
+    stops := SegPill {
+        x: (root.width - self.width) / 2; y: 125px;
+        room: root.span; height: 26px;
+        opts: ["25%", "50%", "100%", "200%", "400%"];
+        sel: !root.valid || root.mode != 4 ? -1
+            : root.pct == 25 ? 0 : root.pct == 50 ? 1 : root.pct == 100 ? 2
+            : root.pct == 200 ? 3 : root.pct == 400 ? 4 : -1;
+        hit: root.valid && root.hit;
+        changed(i) => { root.pick(4, root.presets[i]); }
+    }
+    // The window switch needs no photo dimensions, even during a handover.
+    if !root.valid : TouchArea { y: 0px; height: navigator-switch.y; }
+    navigator-switch := ToggleRow {
+        x: 1px; y: stops.y + stops.height + 1px; width: root.width - 2px;
+        label: @tr("falcon" => "Show navigator");
+        on: root.navigator-enabled;
+        glass: root.glass;
+        opacity: self.row-opacity;
+        toggled => { root.cancel-edit(); root.toggle-navigator(); }
+    }
+    if !root.hit : TouchArea { }
+}

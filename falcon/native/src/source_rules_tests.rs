@@ -1603,7 +1603,7 @@ mod folder_rules {
             }
         }
         let fold = block(&app, "fn fold_move(");
-        assert!(!fold.contains("cur_dir") && fold.contains("scanned_dir"), "the fold arms a late move only while its folder is on screen");
+        assert!(!fold.contains("cur_dir") && fold.contains("scanned_dir"), "the fold parks steps only from the folder on screen");
         for (publish, arm) in [("set_can_undo_move", "move_arm("), ("set_can_recover", "delete_arm(")] {
             let sites = calls(&app, publish, Call::Method);
             assert!(sites.iter().any(|s| s.args.contains(arm)), "{publish} is published from the history");
@@ -2174,6 +2174,18 @@ mod folder_rules {
         assert!(write(".move_slot") < write(".reload_req"), "the worker posts its pairs before it asks for the reread");
         let fold = named_block(&app, "fold_move");
         assert!(pos(&fold, "park_steps(", "the fold") < pos(&fold, "push_move(", "the fold"), "the fold parks the moved photos' steps into the move's record");
+    }
+
+    /// The two callbacks are wired to the full window. Their workers must supply the same origin on
+    /// success and on panic, even if another folder is on screen when the card is raised.
+    #[test]
+    fn late_transfer_workers_post_their_own_folders() {
+        let app = app_code();
+        for callback in ["copy_picks", "move_rejects"] {
+            let code = handler(&app, callback);
+            assert!(code.contains("origin: Some(dir.clone())"), "{callback} guard takes the worker's folder");
+            assert!(code.contains("Some(dir)"), "{callback} result takes the worker's folder");
+        }
     }
 
     /// RULE (fix round 1, CS-26): THE SIDE FILES TRAVEL AFTER THE PENDING STAR WRITES. Copy picks and Move rejected

@@ -686,8 +686,8 @@ fn back_and_forward_walk_a_chain_of_three_places_and_the_arrow_keys_keep_it() {
     assert_eq!(app.get_nav_back_label(), "event");
 }
 
-/// A child photo, Show all in photo view on its parent, then the child again. Returning to a combined
-/// list's photo opens it in its own folder. The same photo can therefore stand for three different visits.
+/// A child photo, Show all in photo view on its parent, then the child again. The same
+/// photo stands for three different visits. Only the combined list's landing restores its step.
 #[test]
 fn back_and_forward_walk_combined_photo_history_in_the_same_child_folder() {
     use front_nav::{look_at_window, place_now};
@@ -717,6 +717,15 @@ fn back_and_forward_walk_combined_photo_history_in_the_same_child_folder() {
     visit(false);
     assert_eq!(app.get_nav_back_label(), "year");
 
+    let combined = |to: &Path| {
+        let target = memory.front.borrow_mut().history.go(false).unwrap();
+        assert_eq!((target.folder.as_path(), target.photo.as_deref()), (parent, Some(to)));
+        let (landed, _) = front_nav::State::defer_combined(&memory.front, parent, false);
+        visit(false);
+        assert!(!app.get_nav_forward_on(), "the old list stays until the replacement lands");
+        landed();
+        look(&child, true, to);
+    };
     let reopen = |id, forward, from: &Path, to: &Path| {
         let labels = || (app.get_nav_back_label(), app.get_nav_forward_label());
         let before = labels();
@@ -725,21 +734,21 @@ fn back_and_forward_walk_combined_photo_history_in_the_same_child_folder() {
         assert_eq!(target, to);
         memory.front.borrow_mut().resolved(id, trip);
         memory.front.borrow_mut().land(0, false); // an unrelated reread
-        // A same-folder reopen leaves the old list visible while the worker reads it.
-        look(&child, false, from);
+        // Reopening the ordinary folder leaves the combined list visible while the worker reads it.
+        look(&child, true, from);
         assert_eq!(labels(), before, "a tick before the landing cannot move history");
         memory.front.borrow_mut().land(id, false);
         look(&child, false, to);
     };
-    reopen(1, false, &shot, &shot);
+    combined(&shot);
     assert!(app.get_nav_forward_on(), "Back reached the combined visit");
     assert_eq!(app.get_nav_back_label(), "event");
     // Step to another photo in this visit. Both neighbours must still remember the original.
     let other = child.join("2.jpg");
-    look(&child, false, &other);
+    look(&child, true, &other);
     reopen(2, true, &other, &shot);
     assert!(!app.get_nav_forward_on(), "Forward reached the newest visit");
-    reopen(3, false, &shot, &other);
+    combined(&other);
     reopen(4, false, &other, &shot);
     assert_eq!(app.get_nav_back_label(), "older");
     app.invoke_nav_back();
@@ -883,7 +892,7 @@ fn back_returns_the_photo_first_seen_and_the_front_pages_scroll_not_what_lies_un
 /// deleted. Back: "Event 03" is opened all the same (the open worker's own target, `front_nav::open_target`), its
 /// listing fails (the open then shows the empty view "Couldn't read this folder"), and the place stays in the chain
 /// with Back and Forward both lit. Back: the front page of "2026", at its scroll place. Forward: "Event 03" opened
-/// again. A photo gone from a folder still there, and an ordinary open of the gone folder, fail as before.
+/// again. Outside history, a missing file or folder still fails to open.
 ///
 /// FALSIFIER (front_nav.rs `open_target`): `resolve_existing_target` alone, without the gone place's fallback (Back
 /// finds no target: the open is dropped and nothing shows).
@@ -927,9 +936,9 @@ fn back_to_a_place_whose_folder_is_gone_opens_it_and_the_next_back_goes_on() {
     std::fs::remove_dir_all(&event).unwrap();
     // Back: "Event 03" opened all the same.
     app.invoke_nav_back();
-    let (target, trip) = next.take().expect("Back opens the gone place");
+    let (target, mut trip) = next.take().expect("Back opens the gone place");
     assert_eq!(target, event);
-    let resolved = open_target(&target, trip.as_ref());
+    let resolved = open_target(&target, trip.as_mut());
     assert_eq!(resolved.as_ref().ok(), Some(&(std::path::absolute(&event).unwrap(), None)), "Back opens the gone folder all the same: {resolved:?}");
     assert!(listing_fails(event.clone()), "its listing fails: the open shows the view of a folder that cannot be read");
     land(&event, false, 4, trip);
@@ -947,12 +956,10 @@ fn back_to_a_place_whose_folder_is_gone_opens_it_and_the_next_back_goes_on() {
     assert!(!app.get_nav_back_on() && app.get_nav_forward_on());
     // Forward: "Event 03" opened again.
     app.invoke_nav_forward();
-    let (target, trip) = next.take().expect("Forward opens the gone place");
+    let (target, mut trip) = next.take().expect("Forward opens the gone place");
     assert_eq!(target, event);
-    assert!(open_target(&target, trip.as_ref()).is_ok(), "Forward opens the gone folder all the same");
-    // A photo gone from a folder still there, and an ordinary open of the gone folder: as before.
-    let kept = Trip { folder: Some(other.clone()), ..Trip::default() };
-    assert!(open_target(&other.join("9.jpg"), Some(&kept)).is_err(), "a photo gone from a folder still there is not opened");
+    assert!(open_target(&target, trip.as_mut()).is_ok(), "Forward opens the gone folder all the same");
+    assert!(open_target(&other.join("9.jpg"), None).is_err(), "a direct open never substitutes the parent folder");
     assert!(open_target(&event, None).is_err(), "an ordinary open of the gone folder is as before");
     std::fs::remove_dir_all(&base).unwrap();
 }
@@ -1016,11 +1023,11 @@ fn back_to_a_library_place_whose_folder_is_gone_opens_it_and_the_next_back_goes_
     std::fs::remove_dir_all(&event).unwrap();
     // Back: "Event 03" opened all the same, in the Library.
     app.invoke_nav_back();
-    let (target, trip) = next.take().expect("Back opens the gone Library place");
+    let (target, mut trip) = next.take().expect("Back opens the gone Library place");
     assert_eq!(target, event);
     assert!(trip.as_ref().is_some_and(|t| t.folder.as_deref() == Some(event.as_path()) && !t.photo_view),
         "the Library way carries its place's trip, never the photo view after it");
-    let resolved = open_target(&target, trip.as_ref());
+    let resolved = open_target(&target, trip.as_mut());
     assert_eq!(resolved.as_ref().ok(), Some(&(std::path::absolute(&event).unwrap(), None)), "Back opens the gone folder all the same: {resolved:?}");
     assert!(listing_fails(event.clone()), "its listing fails: the Library on it stays empty");
     land(&event, false, 4, trip);
@@ -1040,9 +1047,9 @@ fn back_to_a_library_place_whose_folder_is_gone_opens_it_and_the_next_back_goes_
     assert!(!app.get_nav_back_on() && app.get_nav_forward_on());
     // Forward: "Event 03" opened again the same way.
     app.invoke_nav_forward();
-    let (target, trip) = next.take().expect("Forward opens the gone Library place");
+    let (target, mut trip) = next.take().expect("Forward opens the gone Library place");
     assert_eq!(target, event);
-    assert!(open_target(&target, trip.as_ref()).is_ok(), "Forward opens the gone folder all the same");
+    assert!(open_target(&target, trip.as_mut()).is_ok(), "Forward opens the gone folder all the same");
     // The press's trip never lingers: an ordinary "Show in library view" carries none.
     app.invoke_row_menu_library(other.to_string_lossy().as_ref().into());
     assert!(next.take().is_some_and(|(_, trip)| trip.is_none()), "an ordinary open after it carries no trip");

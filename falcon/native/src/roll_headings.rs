@@ -138,6 +138,48 @@ fn year_words(snapshot: &RollSnapshot, group: usize) -> Option<(String, String)>
     Some((year_name(value), if snapshot.date_progress.complete { count_words(year.ranks.len()) } else { String::new() }))
 }
 
+/// The jump list has no separate year heading above the month. For a
+/// photo use its displayed day and the known time for the active sort.
+/// The provisional placement of an unread camera date supplies no time.
+pub(crate) fn jump_label(snapshot: &RollSnapshot, band: usize, item: usize) -> Option<(String, String)> {
+    use crate::{library_record::DateSlot, support::SortMethod};
+    let same = |name: String| (name.clone(), name);
+    if snapshot.cut == Cut::Folder {
+        return snapshot.order.slices.get(band).map(name_words).map(same);
+    }
+    let index = snapshot.order.timeline.as_ref()?;
+    if let Some(groups) = snapshot.card_groups() {
+        return match groups.groups.get(item)?.calendar {
+            CalendarGroup::Month(year, m) => Some(tr_format!("{month} {year}", month = month_name(m as usize), year = year)),
+            CalendarGroup::Year(year) => Some(year_name(year)),
+            _ => None,
+        }.map(same);
+    }
+    let day = &index.days.groups[index.days.group_at(item)?];
+    let (y, m, d) = civil(day.span.0);
+    let mut label = format!("{y:04}-{m:02}-{d:02}");
+    let mut full = span_words(day.span.0, day.span.0);
+    let photo = snapshot.order.photos.get(item)?;
+    let record = &snapshot.folders.get(&photo.folder)?.record;
+    let row = photo.row as usize;
+    let time = match index.sort().0 {
+        SortMethod::Modified => record.primary_modified(row).map(crate::wall_clock::wall_clock_secs),
+        SortMethod::Created => record.created(row).map(crate::wall_clock::wall_clock_secs),
+        _ => match record.date(row) {
+            DateSlot::Known(time) if !record.picture_cloud(row) => Some(time),
+            _ => None,
+        },
+    };
+    if let Some(time) = time {
+        let time = day_times((time, time));
+        for text in [&mut label, &mut full] {
+            text.push_str(" · ");
+            text.push_str(&time);
+        }
+    }
+    Some((label, full))
+}
+
 fn card_words(snapshot: &RollSnapshot, group: usize) -> Option<(String, String)> {
     let group = snapshot.card_groups()?.groups.get(group)?;
     let name = match group.calendar {

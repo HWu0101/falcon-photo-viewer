@@ -1,0 +1,175 @@
+// The single-photo navigator shares the stage's whole picture (including its
+// orientation and any RAW/JPG change). The sharper region is only a crop.
+import { Theme } from "theme.slint";
+import { IconBtn } from "controls.slint";
+import { PinGlyph, CloseGlyph } from "glyphs.slint";
+
+export component ZoomNavigator inherits Rectangle {
+    in property <image> photo;
+    in property <int> photo-index;
+    in property <bool> can-pan;
+    in property <length> img-w;
+    in property <length> img-h;
+    in property <length> stage-w;
+    in property <length> stage-h;
+    in property <length> pan-x;
+    in property <length> pan-y;
+    in property <bool> pinned;
+    in property <bool> on-glass;
+    in property <color> icon-ink: root.on-glass ? Theme.icon-glass : Theme.icon;
+    in property <bool> hit: true;
+    out property <bool> hovered: pad.has-hover || pin.hovered || close.hovered;
+    out property <bool> dragging: root.held && pad.pressed;
+    callback toggle-pin();
+    callback dismiss();
+    callback zoom-here(float, float);
+    callback pan-start();
+    callback pan-move(length, length);
+
+    width: 198px;
+    height: 136px;
+    property <float> scale: root.img-w > 0px && root.img-h > 0px
+        ? max(0, min((root.width - 12px) / root.img-w, (root.height - 12px) / root.img-h)) : 0;
+    property <length> range-x: max(0px, root.img-w - root.stage-w);
+    property <length> range-y: max(0px, root.img-h - root.stage-h);
+
+    // Fit an axis exactly until the grip would get too small. Map the full
+    // pan range onto the remaining travel, with zero pan at its midpoint.
+    property <length> travel-x: max(0px, picture.width - max(36px, root.stage-w * root.scale));
+    property <length> travel-y: max(0px, picture.height - max(24px, root.stage-h * root.scale));
+    pure function position(pan: length, span: length, travel: length) -> length {
+        return span > 0px ? travel * clamp(0.5 - pan / span, 0, 1) : 0px;
+    }
+
+    picture := Rectangle {
+        width: root.img-w * root.scale;
+        height: root.img-h * root.scale;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        border-radius: Theme.radius-sm;
+        clip: true;
+        preview := Image { width: 100%; height: 100%; source: root.photo; image-fit: fill; }
+
+        // Shade just the four strips outside the view, drawing the photo once.
+        property <color> shade: #00000061;
+        Rectangle {
+            x: 0px; y: 0px; width: 100%; height: frame.y;
+            background: picture.shade;
+        }
+        Rectangle {
+            x: 0px; y: frame.y + frame.height; width: 100%; height: root.travel-y - frame.y;
+            background: picture.shade;
+        }
+        Rectangle {
+            x: 0px; y: frame.y; width: frame.x; height: frame.height;
+            background: picture.shade;
+        }
+        Rectangle {
+            x: frame.x + frame.width; y: frame.y; width: root.travel-x - frame.x; height: frame.height;
+            background: picture.shade;
+        }
+        frame := Rectangle {
+            x: root.position(root.pan-x, root.range-x, root.travel-x);
+            y: root.position(root.pan-y, root.range-y, root.travel-y);
+            width: picture.width - root.travel-x;
+            height: picture.height - root.travel-y;
+            border-radius: root.travel-x == 0px && root.travel-y == 0px ? picture.border-radius : 2px;
+            border-width: 2px;
+            border-color: Theme.accent;
+        }
+    }
+
+    property <bool> held;
+    property <bool> click-pending;
+    changed photo-index => { root.held = false; }
+    changed can-pan => { root.held = false; }
+    changed hit => { if (!root.hit) { root.held = false; } }
+    property <length> jump-x;
+    property <length> jump-y;
+    // A click anywhere centres the actual point in the photo, even
+    // when the enlarged grip covers more than the stage really shows.
+    pure function jump(offset: length, span: length, pan: length) -> length {
+        return clamp(offset / root.scale, -span / 2, span / 2) - pan;
+    }
+    pure function drag(delta: length, span: length, travel: length, side: length) -> length {
+        // A very thin panorama can fit entirely inside the minimum grip on
+        // one axis. In that case the full side is still available to drag.
+        return delta * (span / (travel > 0px ? travel : side));
+    }
+    function seek(mx: length, my: length) {
+        root.pan-move(
+            root.jump-x + root.drag(pad.pressed-x - mx, root.range-x, root.travel-x, picture.width),
+            root.jump-y + root.drag(pad.pressed-y - my, root.range-y, root.travel-y, picture.height));
+    }
+
+    pad := TouchArea {
+        enabled: root.hit;
+        property <length> px: self.mouse-x - picture.x;
+        property <length> py: self.mouse-y - picture.y;
+        property <bool> inside: self.px >= 0px && self.px <= picture.width && self.py >= 0px && self.py <= picture.height;
+        // If the fixed buttons cover part of the grip, extend its grab area
+        // towards the centre so a corner can still be pulled out easily.
+        property <bool> covered: picture.x + frame.x + frame.width > pin.x
+            && picture.y + frame.y < pin.y + pin.height;
+        property <length> grip-bottom: self.covered
+            ? max(frame.y + frame.height, pin.y + pin.height - picture.y) + 8px : frame.y + frame.height;
+        property <bool> over-frame: self.px >= frame.x - (self.covered ? 8px : 0px)
+            && self.px <= frame.x + frame.width && self.py >= frame.y && self.py <= self.grip-bottom;
+        // Match the stage's click tolerance. A drag stays a drag if it comes back.
+        property <bool> displaced: Math.abs(self.mouse-x - self.pressed-x) > 4px
+            || Math.abs(self.mouse-y - self.pressed-y) > 4px;
+        mouse-cursor: root.dragging && root.can-pan ? MouseCursor.grabbing
+            : !self.inside ? MouseCursor.default
+            : root.can-pan && self.over-frame ? MouseCursor.grab : MouseCursor.pointer;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left && self.inside && root.scale > 0) {
+                root.held = true;
+                root.pan-start();
+                // Keep the grab offset until release. Outside the grip the
+                // existing jump-and-drag starts immediately on the press.
+                root.click-pending = !root.can-pan || self.over-frame;
+                root.jump-x = root.click-pending ? 0px : root.jump(root.width / 2 - self.mouse-x, root.range-x, root.pan-x);
+                root.jump-y = root.click-pending ? 0px : root.jump(root.height / 2 - self.mouse-y, root.range-y, root.pan-y);
+                if (!root.click-pending) { root.pan-move(root.jump-x, root.jump-y); }
+            } else if (e.kind == PointerEventKind.cancel) {
+                root.held = false;
+            } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
+                if (root.held && root.click-pending && !self.displaced && self.inside && root.scale > 0) {
+                    if (root.can-pan) {
+                        root.pan-move(root.jump(root.width / 2 - self.mouse-x, root.range-x, root.pan-x),
+                                      root.jump(root.height / 2 - self.mouse-y, root.range-y, root.pan-y));
+                    } else {
+                        root.zoom-here(self.px / picture.width, self.py / picture.height);
+                    }
+                }
+                root.held = false;
+            }
+        }
+        moved => {
+            if (root.dragging && self.displaced) { root.click-pending = false; }
+            if (root.dragging && root.can-pan && !root.click-pending) { root.seek(self.mouse-x, self.mouse-y); }
+        }
+    }
+
+    pin := IconBtn {
+        on-glass: root.on-glass;
+        x: close.x - self.width; y: 8px; width: 28px; height: 28px;
+        hit: root.hit;
+        clicked => { root.toggle-pin(); }
+        PinGlyph {
+            x: 6px; y: 6px; width: 16px; height: 16px;
+            tint: root.pinned ? Theme.accent : root.icon-ink;
+            fill-tint: root.pinned ? Theme.accent : transparent;
+        }
+    }
+    close := IconBtn {
+        on-glass: root.on-glass;
+        x: parent.width - 36px; y: 8px; width: 28px; height: 28px;
+        hit: root.hit;
+        clicked => { root.dismiss(); }
+        CloseGlyph {
+            x: 6px; y: 6px; width: 16px; height: 16px;
+            tint: root.icon-ink;
+        }
+    }
+}

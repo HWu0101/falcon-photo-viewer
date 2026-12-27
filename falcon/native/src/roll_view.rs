@@ -13,7 +13,7 @@
 //!   (`roll.slint`); the position is the band's base plus the place in the band, and the base moves when the place
 //!   nears an end of the band. The scroll bar reads and seeks a fraction of the `f64` range.
 //! - **The target** (`roll_stand`). Until the person moves the roll themselves it holds its target through every new
-//!   snapshot: the top, or the photo the photo view showed when the Library was entered.
+//!   snapshot: the top, the photo shown on entry, or the photo carried into a parent folder.
 //! - **The anchor.** After the person moves the roll, a new snapshot keeps an anchor photo at its distance from the
 //!   view's top. This is usually the first tile in view. Capture-ordered folders and Timeline prefer the visible
 //!   outline, and deliberate switches and resizes can name their own anchor.
@@ -287,6 +287,8 @@ pub(crate) use select_new::{answer_waits as select_new_answer_waits, awaited as 
 mod review;
 #[path = "roll_groups.rs"]
 pub(crate) mod groups;
+#[path = "roll_jump.rs"]
+mod jump;
 #[path = "roll_again.rs"]
 mod again;
 pub(crate) use review::wire as wire_review_panel;
@@ -302,7 +304,7 @@ enum AnchorHold { None, Switch, Resize }
 /// (`roll_headings::float_heading_top`) or on the bottom bar's Up button (`roll_headings::up_heading_top`), where the roll then stands as at its very top: at once, as the roll's other
 /// moves (it has no animation of its own; only the wheel's scroll eases).
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Seek { Fraction(f32), Heading(f64) }
+enum Seek { Fraction(f32), Heading(f64), Jump(i32) }
 
 struct Session {
     watch: Option<crate::roll_thumbs::watch::Watch>,
@@ -372,6 +374,12 @@ fn window_folder_sort(app: &MainWindow) -> crate::roll_model::PhotoSort {
 }
 
 impl Session {
+    fn manual_scroll(&mut self) {
+        self.abandon_empty_return();
+        self.hold_anchor = AnchorHold::None;
+        self.target = Target::Free;
+        self.group_hold = None;
+    }
     /// Both views consume the same bounded handover. Receiving it releases the
     /// picture worker to offer its next batch, even while its drawing is parked.
     fn accept_facts(&mut self) {
@@ -502,10 +510,13 @@ pub(crate) struct RollView {
     /// Total viewports scrolled by the person, independent of anchor placement and band rebasing.
     scroll_travel: f64,
     pub(crate) sizes: Rc<crate::inspection::RollSize>,
-    /// The person asked for a place with the scroll bar or a click on the floating heading (taken by the next frame).
+    /// Bar, preview or heading destination, taken by the next frame.
     seek: Rc<Cell<Option<Seek>>>,
+    jump: jump::Jump,
     /// The last frame did the roll's work with the Library mounted (the next such frame after a `false` is the entry).
     mounted: bool,
+    /// A path click that contains the current photo, until the ordinary folder open lands.
+    parent_crumb: Option<(PathBuf, roll_stand::Shown)>,
     #[cfg(windows)]
     return_held: bool,
     /// A front page card's pair, or the Folders panel's open row's on a folder the Library does not show, is opening its
@@ -700,6 +711,8 @@ impl RollView {
         let s = seek.clone();
         app.on_roll_seek(move |f| s.set(Some(Seek::Fraction(f))));
         let s = seek.clone();
+        app.on_roll_jump(move |i| s.set(Some(Seek::Jump(i))));
+        let s = seek.clone();
         app.on_roll_seek_top(move || s.set(Some(Seek::Heading(0.0))));
         // A click on the floating heading: its slice's own heading, where the picture on screen has it.
         let s = seek.clone();
@@ -714,8 +727,8 @@ impl RollView {
         Self {
             #[cfg(windows)]
             return_held: false,
-            behind: None, selection: None,
-            kept_new_marks: None, panel_open: Default::default(), turns: Default::default(), early_review_turns: Default::default(), hover: hover::Hover::default(), start, monitor_factory, monitor: None, volume_refresh: false, notice_requests: Vec::new(), session: None, scroll: Scroll::default(), scroll_travel: 0.0, sizes: Rc::default(), seek, mounted: false, held: false, unshown: false, unshown_list: None, photo: None, before_allocation: None, gear, returns: Vec::new(), tile_diagnostics: Default::default(), render_notice: None, cancelled: 0, previews: (false, false), review: Default::default(), again: None,
+            behind: None, selection: None, parent_crumb: None,
+            kept_new_marks: None, panel_open: Default::default(), turns: Default::default(), early_review_turns: Default::default(), hover: hover::Hover::default(), start, monitor_factory, monitor: None, volume_refresh: false, notice_requests: Vec::new(), session: None, scroll: Scroll::default(), scroll_travel: 0.0, sizes: Rc::default(), seek, jump: Default::default(), mounted: false, held: false, unshown: false, unshown_list: None, photo: None, before_allocation: None, gear, returns: Vec::new(), tile_diagnostics: Default::default(), render_notice: None, cancelled: 0, previews: (false, false), review: Default::default(), again: None,
         }
     }
 
@@ -878,6 +891,41 @@ impl RollView {
     pub(crate) fn photo_shown(&mut self, photo: Box<dyn Fn() -> Option<roll_stand::Shown>>) {
         self.photo = Some(photo);
     }
+    /// Capture before the ordinary open replaces the photo list. An outline takes precedence
+    /// over the photo view. A click during the initial walk can precede the first outlined tile.
+    pub(crate) fn opening_crumb(&mut self, path: &Path, photo: impl FnOnce() -> Option<crate::Shot>) {
+        self.parent_crumb = None;
+        let shot = match self.session.as_ref().filter(|_| self.mounted) {
+            // A fresh roll at the top has no browsed photo to carry.
+            Some(s) if s.current == Current::First => return,
+            Some(s) if s.current != Current::Aimed => {
+                let Some(snapshot) = s.shown.as_ref() else { return };
+                let Some(key) = s.current.photo(snapshot) else { return };
+                let node = &snapshot.folders[&key.folder];
+                node.record.shot(&node.path, key.row as usize)
+            }
+            _ => {
+                let Some(shot) = photo() else { return };
+                shot
+            }
+        };
+        let Some(folder) = crate::identity::primary_path(&shot).and_then(|p| p.parent()) else { return };
+        // A combined Library can show the photo's own folder below the active root.
+        // That name opens its enclosing folder just as a higher name opens a wider list.
+        if folder.starts_with(path) && self.folder().as_deref() != Some(path) {
+            let target = roll_stand::Shown::Within(folder.to_owned(), shot.name.clone(), roll_stand::Sources::of(&shot));
+            self.parent_crumb = Some((path.to_owned(), target));
+        }
+    }
+
+    /// Run after the roll gets first use of a landing. The same-folder scan
+    /// can still be running even once the open resolver has finished.
+    pub(crate) fn settle_crumb(&mut self, in_flight: bool, reopening: impl FnOnce() -> bool) {
+        if self.parent_crumb.is_some() && !in_flight && !reopening() {
+            self.parent_crumb = None;
+        }
+    }
+
     /// The session's picture, once a frame was drawn (the rows look at it).
     pub(crate) fn picture(&self) -> Option<&Picture> {
         self.session.as_ref()?.picture.as_ref()
@@ -1022,6 +1070,7 @@ impl RollView {
     /// person's own move (the target is dropped), the counter, and the roll moved just enough to show the tile.
     fn moved_to(&mut self, app: &MainWindow, snapshot: &Arc<RollSnapshot>, rank: usize) {
         let (pos, view) = (self.pos(app), f64::from(app.get_roll_view_h()));
+        self.parent_crumb = None;
         let Some(s) = self.session.as_mut() else { return };
         s.target = Target::Free;
         s.hold_anchor = AnchorHold::None;
@@ -1433,6 +1482,7 @@ impl RollView {
         self.tile_diagnostics.stop();
         let _frame_caller = i_slint_renderer_femtovg::frame_trace::caller(app.window(), i_slint_renderer_femtovg::frame_trace::Cause::Roll);
         self.hover.clear(app);
+        self.jump.clear(app);
         self.review_end(app); // the Review panel's list was this roll's
         self.retire_restore(app); // the Restore pill was about this roll
         if let Some(mut s) = self.session.take() {
@@ -1661,9 +1711,13 @@ impl RollView {
             if let Some(p) = s.picture.as_mut() { p.mounted(app.get_library_mounted()); }
         }
         if !app.get_library_mounted() {
+            self.parent_crumb = None;
             if self.session.is_some() { self.again = None; } // leaving the empty Library drops its held place
             edge_parked(app);
-            if self.mounted { self.review_parked(app); } // the Library was just left: its large preview goes with it
+            if self.mounted {
+                self.jump.clear(app);
+                self.review_parked(app);
+            } // the Library was just left: its large preview goes with it
             self.mounted = false;
             if self.session.as_ref().is_some_and(|s| Some(&*s.root) != open) {
                 self.leave(app);
@@ -1725,8 +1779,8 @@ impl RollView {
         let outline_moved = std::mem::take(&mut s.outline_moved);
         // THE TARGET (`roll_stand`). The person moved the roll themselves (the scroller's place is not the one the
         // last frame left: a plain wheel step; or the scroll bar asked for a position): the target is dropped. Then
-        // the entry sets it: the photo the photo view shows (a roll that starts while the Library is already shown
-        // has the top, from its start). A jump of that photo while the Library is shown (the Resume button:
+        // an entry takes the photo the photo view shows. A parent click carries the Library's photo
+        // into the new roll. Other new rolls start at the top. A jump while shown (the Resume button:
         // `roll_stand::jumped`) sets it the same way, as at an entry over the roll kept. A folder dropped on the
         // Library that is this roll's own: the top.
         let band_y = app.get_roll_band_y();
@@ -1735,15 +1789,18 @@ impl RollView {
         if stepped && !entering {
             self.scroll_travel += f64::from((band_y - s.band_y).abs()) / view.max(1.0);
         }
-        if seek.is_some() || stepped {
+        if matches!(seek, Some(Seek::Heading(_) | Seek::Fraction(_))) || stepped {
+            self.parent_crumb = None;
             self.again = None;
-            s.abandon_empty_return();
-            s.hold_anchor = AnchorHold::None;
-            s.target = Target::Free;
-            s.group_hold = None;
+            s.manual_scroll();
         }
         let jumped = roll_stand::take_jump();
-        let set = if (entering || jumped) && !refreshing_volume { roll_stand::entered(self.photo.as_ref().and_then(|photo| photo()), parked) } else { None };
+        let parent = self.parent_crumb.take_if(|(root, _)| root.as_path() == s.root.as_ref());
+        let set = if let Some((_, photo)) = parent {
+            roll_stand::entered(Some(photo), parked)
+        } else if (entering || jumped) && !refreshing_volume {
+            roll_stand::entered(self.photo.as_ref().and_then(|photo| photo()), parked)
+        } else { None };
         let set = if roll_stand::take_top(&s.root) { Some(Target::Top) } else { set };
         let aimed = set.is_some();
         if let Some(target) = set {
@@ -1788,6 +1845,16 @@ impl RollView {
             again.apply(s);
         }
         let total = TOP_PAD + snapshot.layout.height() + end_pad(app);
+        // A background publication may have moved the pressed photo.
+        // An explicit view change or a resize still invalidates the hit.
+        let jump = if let Some(Seek::Jump(i)) = seek {
+            self.jump.seek(app, &snapshot, total - view, i).filter(|_| snapshot.cut == s.requested && !entering)
+        } else { None };
+        let seek = seek.filter(|to| !matches!(to, Seek::Jump(_)) || jump.is_some());
+        if jump.is_some() {
+            self.again = None;
+            s.manual_scroll();
+        }
         let mut pos = self.scroll.pos(band_y);
         let window_y = app.get_roll_view_y();
         // If the old order had another tick after the key, that tick would have saved the visible outline's
@@ -1890,6 +1957,11 @@ impl RollView {
                 // The heading stands as the roll's first heading stands at its very top: `TOP_PAD` under the roll's
                 // upper edge (the roll's place is the heading's top; `place` keeps it within the roll's range).
                 Seek::Heading(y) => y,
+                Seek::Jump(_) => {
+                    let to = jump.expect("validated jump");
+                    self.scroll_travel += (to - pos).abs() / view.max(1.);
+                    to
+                }
             };
             moved = Some(self.scroll.place(pos, total, view));
         } else if moved.is_none() {
@@ -1941,6 +2013,7 @@ impl RollView {
             s.model.view(&snapshot, ranks, resting);
         }
         s.dates.publish(app, s.requested, Some(&snapshot));
+        self.jump.frame(app, &snapshot, pos, total - view, s.picture.as_mut(), self.gear.as_ref());
         self.turns.shown = Arc::downgrade(&snapshot);
         s.shown = Some(snapshot);
         let band_h = Scroll::band_h(total, view) as f32;

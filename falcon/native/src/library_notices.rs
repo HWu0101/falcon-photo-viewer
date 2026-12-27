@@ -7,11 +7,11 @@
 //!   goes when every failed folder has saved; a new failure after that announces again. Its count is the failed
 //!   folders of `library_persistence::state` (Codex: unique folders with failed saves).
 //! - **A close that waits for saves** ([`CloseWait`], LQ14 A "wait, with close anyway"): a first close while the
-//!   Library owes saves keeps the window (`library_persistence::defer_close`). Nothing shows while the wait is under
+//!   photo folder or Library owes saves keeps the window (`SaveState::defer_close`). Nothing shows while the wait is under
 //!   ONE SECOND, measured from the first tick that sees the close waiting on saves, by the tick's own clock; past it,
 //!   the short notice says what it waits for and that a second close closes now, with the button "Close anyway" (the
-//!   notice's pill, as "Open Folders panel" on the end-of-folder notice; a press is that second close). When only failed
-//!   folders are left (they will not finish by themselves) it says so. The same words stand as ONE entry in the bell's
+//!   notice's pill, as on the Settings notice; a press is that second close). When only failed
+//!   folders are left it says so. The same words stand as ONE entry in the bell's
 //!   list for as long as the wait lasts, with the same button (the notice goes when the list opens, and after its ten
 //!   seconds); they are kept current there, and the entry goes when the wait ends. While no close is pending this costs
 //!   one `Cell` read and one `Option` look a tick.
@@ -131,7 +131,7 @@ pub(crate) struct CloseWait {
 pub(crate) const QUIET: Duration = Duration::from_secs(1);
 
 impl CloseWait {
-    /// Once a tick: `waiting` is whether a close is pending on the Library's saves. Answers the words to show when
+    /// Once a tick: `waiting` is whether a close is pending on saves. Answers the words to show when
     /// they are due or changed (`words` is asked only then).
     pub(crate) fn step(&mut self, waiting: bool, now: Instant, words: impl FnOnce() -> String) -> Option<String> {
         if !waiting {
@@ -166,7 +166,7 @@ pub(crate) struct BellList<'a> {
 }
 
 /// Once a tick (`settings_quit::quit_when_idle`): the waiting close's notice, when [`CloseWait::step`] has words, raised
-/// as the notice with the button "Close anyway" (`show_button_toast`, the end-of-folder notice's kind). Not written
+/// as the notice with the button "Close anyway" (`show_button_toast`). Not written
 /// while the bell's list covers the card; then said at a later tick. The same words stand in the bell's list as one entry
 /// with the same button, written in place when they change (its row rebuilt only then), and gone when the wait ends.
 pub(crate) fn step_close_notice(app: &crate::ui::MainWindow, wait: &RefCell<CloseWait>, waiting: bool, now: Instant,
@@ -289,7 +289,7 @@ mod tests {
         let (log, model) = (RefCell::new(VecDeque::new()), slint::VecModel::default());
         let list = BellList { log: &log, model: &model, live_dir: "" };
         let t0 = Instant::now();
-        app.set_toast_folders(true);
+        app.set_toast_settings(true);
         step_close_notice(&app, &wait, true, t0, || "Saving marks… Close again to close now".into(), &counted, &left, &list);
         assert!(!app.get_toast_show(), "under one second: nothing");
         app.set_notif_open(true);
@@ -300,7 +300,7 @@ mod tests {
         assert!(app.get_toast_show(), "said once the list is closed");
         assert_eq!(app.get_toast_text().as_str(), "Saving marks… Close again to close now");
         assert!(app.get_toast_close_anyway(), "the button 'Close anyway'");
-        assert!(!app.get_toast_folders() && !app.get_toast_settings(), "no other notice's button");
+        assert!(!app.get_toast_settings(), "no other notice's button");
         crate::show_transient_toast(&app, &counted, &left, "a later notice", 5_000);
         assert!(!app.get_toast_close_anyway(), "a later notice takes it away");
     }

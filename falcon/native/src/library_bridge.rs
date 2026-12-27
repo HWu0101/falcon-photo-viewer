@@ -4,6 +4,7 @@ use crate::*;
 
 pub(crate) struct State {
     pub roll: Rc<RefCell<roll_view::RollView>>,
+    pub neighbours: Rc<RefCell<folder_opening::folder_edges::Neighbours>>,
     pub overview: RefCell<crate::sort_overview::State>,
     /// What the Sort menu's folder overview was last given to draw (`sort_overview/panel.rs`).
     pub overview_panel: RefCell<crate::sort_overview::Panel>,
@@ -18,7 +19,7 @@ impl State {
         auto_orient: &Arc<AtomicBool>,
     ) -> Self {
         let roll = Rc::new(RefCell::new(roll_view::RollView::new(app, roll_picture::Gear::app(app, upload_job_tx.clone(), output_gamut.clone(), film.sources.clone(), auto_orient.clone()))));
-        Self { roll, overview: Default::default(), overview_panel: Default::default() }
+        Self { roll, neighbours: Default::default(), overview: Default::default(), overview_panel: Default::default() }
     }
 
     pub(crate) fn wire_early(&self, app: &MainWindow, last_input: &Rc<Cell<Instant>>) {
@@ -44,23 +45,30 @@ pub(crate) fn wire_title(
     let notif = shared.notices.pending.clone();
     crate::title_row::wire(app);
     crate::row_menu::wire(app);
+    let (shots, current) = (shared.photos.shots.clone(), shared.photos.current.clone());
     wire_title_crumb(app, move |path| {
         let _ = tx.send((PickKind::OpenFolder, Some(path)));
+    }, &shared.library.roll, move || {
+        shots.lock().unwrap_or_else(|e| e.into_inner()).get(*current.borrow()).cloned()
     }, move |app, path| {
         crate::clipboard::copy_paths_with_feedback(app, &tcu, &left, &notif, path, 1);
     });
 }
 
-/// Both views open a crumb through the same folder picker route. The mounted view stays mounted.
+/// Ordinary folder opens keep the mounted view. Ancestor names in photo view go to wire_front_with_photo.
 pub(crate) fn wire_title_crumb(app: &MainWindow, open: impl Fn(PathBuf) + 'static,
+    roll: &Rc<RefCell<roll_view::RollView>>, photo: impl Fn() -> Option<Shot> + 'static,
     copy: impl Fn(&MainWindow, &str) + 'static) {
     let weak = app.as_weak();
+    let roll = roll.clone();
     app.on_title_crumb(move |kind, path| {
         let Some(app) = weak.upgrade() else { return };
         if path.is_empty() { return; }
         if kind == 0 {
             log_event(&format!("title bar: open the folder {path}"));
-            open(PathBuf::from(path.as_str()));
+            let path = PathBuf::from(path.as_str());
+            if app.get_library_mounted() { roll.borrow_mut().opening_crumb(&path, &photo); }
+            open(path);
         } else {
             copy(&app, path.as_str());
         }
@@ -224,14 +232,17 @@ pub(crate) fn frame_title(
             let above = roll_open::library_above(app, open, installed);
             let reading = above.as_ref().is_some_and(|(_, reading)| *reading);
             let above = above.as_ref().map(|(folder, _)| &**folder);
-            r.hold(roll_held(&opening.memory.library_for, open, opening.open_in_flight(app), app.get_library_mounted()) || reading);
+            let in_flight = opening.open_in_flight(app);
+            r.hold(roll_held(&opening.memory.library_for, open, in_flight, app.get_library_mounted()) || reading);
             // "Show all in photo view" pressed where the Library is not shown: the roll makes that folder's list with the
             // Library unshown (and goes on while the list joins behind the photo it opened).
             let unshown = roll_open::unshown_folder(app.get_library_mounted());
             r.unshown(unshown.is_some());
             let notice = r.frame(app, unshown.as_deref().or(roll_view::library_folder(open, installed, kept, above)));
+            // A failed or superseded open must not aim a later visit to that same parent.
+            r.settle_crumb(in_flight, || opening.reopening_for_crumb());
             // "Show all in photo view": find the current photo or open the first one.
-            roll_open::first_tick(app, &r, opening.open_in_flight(app), open);
+            roll_open::first_tick(app, &r, in_flight, open);
             frame.shared.notices.requests.borrow_mut().extend(r.take_notice_requests());
             // The title bar's row of folders (ways A and B): in the Library its active folder is the same rule's answer,
             // and its names are those of the outlined photo's folder.
@@ -240,8 +251,17 @@ pub(crate) fn frame_title(
             // The title bar's Back and Forward: the place the window shows goes into their chain (`front_nav`), before
             // the row of folders is decided (the control's room is the row's) and before the front page's tick, which
             // keeps the pages the chain holds.
-            let place = crate::folder_opening::front_nav::place_now(app, open, library, installed, photo);
-            let under = crate::folder_opening::front_nav::photo_side(app, open, library, installed, photo);
+            // A revealed neighbour need not belong to the original Library walk. Remember the
+            // whole photo list's root, even under the Library, without moving the Library itself.
+            let under = {
+                let session = installed.then(library_open::session).flatten();
+                let opening = session.as_ref().and_then(|s| s.try_borrow().ok());
+                let scope = opening.as_ref().filter(|s| s.installed_session().is_some()).and_then(|s| s.scope_root()).or(library);
+                crate::folder_opening::front_nav::photo_side(app, open, scope, installed, photo)
+            };
+            let place = if app.get_library_mounted() {
+                crate::folder_opening::front_nav::place_now(app, open, library, installed, photo)
+            } else { under.clone() };
             nav_again = crate::folder_opening::front_nav::look_at_window(app, &opening.memory.front, opening.open_in_flight(app), place, under);
             steps.mark_fine("roll");
             title_row::tick(app, library, outlined.as_deref().map(|p| p.as_path()));
@@ -263,6 +283,7 @@ pub(crate) fn frame_title(
                 app, &frame.shared.folder_facts, active.as_deref(), Some(&opening.memory),
                 Some(&frame.shared.pinned.borrow()), activated,
             );
+            frame.shared.library.neighbours.borrow_mut().tick(app, &frame.shared.folder_facts, open);
             steps.mark_fine("folders_panel");
             if let Some(entry) = notice {
                 notif_pending_t.borrow_mut().push(entry);

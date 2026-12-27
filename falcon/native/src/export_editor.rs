@@ -807,8 +807,9 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
             });
         }
         // CANCEL restores it and returns to the list (or closes the sheet when there are no presets
-        // to return to) — the SAME body the Cancel button, Esc-in-the-editor and the sheet's × all
-        // run, so the editor has exactly two exit semantics: commit (Save) or revert (L18).
+        // to return to) — the SAME body the Cancel button, Esc-in-the-editor, the sheet's × and a
+        // folder switch under the sheet (`invalidate_sheet`) all run, so the editor has exactly two
+        // exit semantics: commit (Save) or revert (L18).
         {
             let snap_ec = state.export_snapshot.clone();
             let presets_ec = state.export_presets.clone();
@@ -1105,6 +1106,28 @@ pub(crate) fn publish_presets(
             .collect::<Vec<_>>(),
     );
     briefs.set_vec(presets.iter().map(support::wm_preset_brief).collect::<Vec<_>>());
+}
+
+/// F31.1: an Export sheet not yet pressed belongs to the folder it was opened over. Its Export reads the folder on
+/// screen at the press (`transfers::export_web`; over the Library, `library_export::go` reads the roll, which follows the
+/// opened folder), so a sheet left open across a drop or an outside open would silently export the new folder.
+/// `apply_scan` calls this when another folder lands (never on a same-folder rescan or a Library move). It closes the
+/// sheet the way its × does: the font picker and the delete-preset question that belong to it close, and an open
+/// preset draft goes through the editor's own Cancel (`export-editor-cancel`), which reverts it. A pressed export is
+/// left alone: its inputs were pinned at the press (`PendingWeb`, the Library's `Run`), and its questions were already
+/// closed by `reset_transient_ui`.
+pub(crate) fn invalidate_sheet(app: &MainWindow) {
+    if !app.get_export_open() {
+        return;
+    }
+    app.set_wm_font_open(false);
+    app.set_wm_del_confirm(-1);
+    app.set_wm_large(false);
+    if app.get_export_mode() == 1 {
+        app.invoke_export_editor_cancel();
+    }
+    app.set_export_open(false);
+    log_event("export: the sheet closed because another folder opened under it; nothing exported");
 }
 
 /// v1.0.0-rc EXPORT FORMAT tail (§R-A A-Y ii) — **THE OUTPUT SECTION'S TWO COMPOSED CAPTIONS, FROM

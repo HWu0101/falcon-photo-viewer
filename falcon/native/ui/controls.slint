@@ -4,18 +4,29 @@
 import { Theme, Tip } from "theme.slint";
 import { LibraryViewGlyph, FolderGlyph, PhotoViewGlyph, MenuGlyph, AaHairline } from "glyphs.slint";
 
-    // v0.8.125 (C2 / design-sweep O3+Y73): THE zoom / focus-check readout, lifted out of the single
-    // view's RAW panel so COMPARE can host the SAME control instead of a compare-only twin (the UI
-    // CONSISTENCY lens: reveal the existing interactive component, never mint a read-only lookalike).
-    // Three inputs decide every state, and they are the three the single view always used: the
-    // honest percentage against SOURCE pixels, whether that percentage describes the shot on screen
-    // (`pct-valid`), and whether the full-res DETAIL frame is what is being shown (`detail-live`).
-    // A tap toggles 1:1 / Fit — which is why this is a control and not a label.
-    //
-    // `compact` is the compare CONTROL-BAR dialect: same words, same colour rule, same click, as a
-    // chip beside its "Center" sibling instead of the panel's 30px block chip: 20 px high unless its
-    // host sets the height (the corner pill's zoom button, and the bar's with the new glass: 26 px).
-    // ONE component, two host dialects (ledger L7) — not two designs.
+// The two adjoining hover regions of a folder in the title bar and the zoom
+// control. Only the outer edges are rounded. The brighter part takes the click.
+export component TbPart inherits Rectangle {
+    in property <bool> bright;
+    in property <bool> left;
+    in property <length> ro: Theme.radius-sm;
+    property <length> lr: root.left ? root.ro : 0px;
+    property <length> rr: !root.left ? root.ro : 0px;
+    if root.bright : bright := Rectangle {
+        background: rgba(255, 255, 255, 0.24);
+        border-top-left-radius: root.lr; border-bottom-left-radius: root.lr;
+        border-top-right-radius: root.rr; border-bottom-right-radius: root.rr;
+    }
+    if !root.bright : quiet := Rectangle {
+        background: rgba(255, 255, 255, 0.1);
+        border-top-left-radius: root.lr; border-bottom-left-radius: root.lr;
+        border-top-right-radius: root.rr; border-bottom-right-radius: root.rr;
+    }
+}
+
+    // The zoom / focus-check readout shared by Compare, the photo panel, the fullscreen line and
+    // the corner pill. Compare toggles 1:1 / Fit. For single photos ZoomReadout adds an
+    // arrow beside the Fit / 100% toggle. All four share the detail, failure and pending signals.
     export component FocusBadge inherits Rectangle {
         in property <int> pct: 100;
         in property <bool> pct-valid: true;   // G1: false = the % would describe another shot → "—"
@@ -26,26 +37,24 @@ import { LibraryViewGlyph, FolderGlyph, PhotoViewGlyph, MenuGlyph, AaHairline } 
         // screen is still OWED. The host publishes it from `support::detail_pending`; this
         // component only reads it, and only at Fit.
         in property <bool> pending: false;
-        // v0.8.125 (C2): the action cannot run on this shot at all (compare's `native_w == 0` — a
-        // RAW-only shot or an unreadable header). DIMMED but still clickable: the handler's refusal
-        // names WHICH of those two it is, and a greyed-out inert control could say neither (L21).
+        // Compare can probe a finished file on a click. A RAW-only half needs its own
+        // photo on screen and a measured developed size before it can target 1:1.
+        // A dimmed control still accepts the click so the handler can explain the wait.
         in property <bool> available: true;
-        // Lane Z (glass trial, 13 November 2026): does the frame on screen CARRY the photograph's own
-        // resolution? False only on a RAW-only shot whose frame is smaller than its developed size (the
-        // RAW's ~1600 px embedded preview in Preview mode, a capped develop). The percentage is still
-        // true there, but neither the 1:1 claim nor "Loading…" (nothing sharper is on its way), so the
-        // word stays the zoom band's own "Zoomed". True = exactly as before.
+        // For a RAW-only photo, the full frame or a native tile covering the view
+        // must carry the developed resolution. A smaller camera preview keeps
+        // the measured percentage without claiming 1:1 or promising a sharper copy.
         in property <bool> full-res: true;
         in property <bool> compact: false;
-        // Glass trial, step 3 (branch `claude/glass-trial`): the left pill's dialect, "today's focus badge
-        // without its box" (BRIEF-3): the same words, number, click and text colours, no fill, no border, no
-        // padding, Inter 12 medium; where the boxed badge fills with the accent at a sharp 1:1, the bare text
-        // takes the accent instead (a stand-in nobody chose). False everywhere else = exactly as before.
+        // ZoomReadout reserves the right end for the arrow. An exact percentage can be below
+        // Fit, so that readout gets the chosen mode independently of the relative zoom.
+        in property <length> arrow-w: 0px;
+        in property <bool> at-fit: root.zoom <= 1.0;
+        in property <bool> accent-rim: false;
+        callback arrow-clicked();
+        // The fullscreen line has no fill, border or padding. Its sharp text takes the accent.
         in property <bool> bare: false;
-        // The bare dialect's resting text colour for the word AND the number (the owner, on the left pill:
-        // "the "Fit" text need to be brighter"): the host passes its value ink (#f7f7f7 over the glass,
-        // #cccccc on a frame without it). The accent at a sharp 1:1 and the warning colour while a zoomed
-        // photo still loads are kept. Unused by the boxed dialects.
+        // The fullscreen line and corner pill each supply their resting ink.
         in property <brush> bare-ink: Theme.text-dim;
         // Brief 4, T6 (the owner on the left pill: "the zoom x% has no hover so make it look similar to the
         // zoom fit button in AB compare"): the left pill now wears the COMPACT dialect (the Compare bar's
@@ -63,17 +72,22 @@ import { LibraryViewGlyph, FolderGlyph, PhotoViewGlyph, MenuGlyph, AaHairline } 
         out property <brush> face: self.background;
         in property <bool> hit: true;         // M6 input gate
         callback clicked();
-        // The badge is mount-gated in both hosts, and a destroyed TouchArea never fires
+        // The badge is mount-gated, and a destroyed TouchArea never fires
         // `changed has-hover` — so hover is PUSHED to the host, which latches it (the v0.8.98 rule).
         callback hover-changed(bool);
         // Language packs (round 2): the width the badge's current words need — its row's preferred
         // width, padding included. The compare bar sizes its fixed-width badge to max(<the tuned
         // width>, this) while Settings → Developer → Widen controls to fit text is on.
-        out property <length> fit-width: fblay.preferred-width;
+        out property <length> fit-width: root.arrow-w > 0px
+            ? max(80px, fblay.preferred-width + (fbtext.text == "" ? 0px : 6px))
+            : fblay.preferred-width;
         // N25: only claim SHARP 1:1 (solid accent "Focus 1:1") when the full-res detail is actually
         // shown. At 1:1 over the still-loading proxy → amber "Loading…" (no accent), so a sharpness
         // judgement is never made on an upscaled proxy.
-        property <bool> sharp: root.pct >= 100 && root.detail-live && root.pct-valid && root.full-res;
+        // On the percentage control, only actual size gets the 1:1 label. Above it the
+        // percentage stands alone once detail arrives.
+        property <bool> sharp: (root.arrow-w > 0px ? root.pct == 100 : root.pct >= 100)
+            && root.detail-live && root.pct-valid && root.full-res;
         // `zoom > 1.0` too: the producers fall back to pct=100 when the base width is momentarily 0
         // (no layout yet), which would blink amber "Loading…" at Fit — nonsensical.
         property <bool> softzoom: root.pct >= 100 && root.zoom > 1.0 && !root.detail-live && root.pct-valid && root.full-res;
@@ -91,33 +105,59 @@ import { LibraryViewGlyph, FolderGlyph, PhotoViewGlyph, MenuGlyph, AaHairline } 
         // resolves). And it appears in the WORD ternary only: no colour, background or border
         // binding reads it, so this state wears the resting grey, and `softzoom` keeps the
         // `zoom > 1.0` term that is the sole reason amber cannot reach Fit.
-        property <bool> fitloading: root.zoom <= 1.0 && root.pending;
+        property <bool> fitloading: root.at-fit && root.pending;
         height: root.compact ? 20px : 30px;
         border-radius: root.compact ? Theme.radius-xs : Theme.radius-ctrl;
         opacity: root.available ? 1.0 : 0.35; // CL3 (14 November 2026): one switched-off level, 35 %
         // RAISED chip (M3) in the panel — a well vanished on dark photos; in the bar it wears the
         // bar's own chip material so it sits with its neighbours.
+        // With an arrow, use the folder row's two adjoining highlights instead
+        // of tinting the whole badge. Compare still has one action and one hover.
+        property <bool> whole-hover: root.arrow-w == 0px && zta.has-hover;
+        property <length> arrow-start: self.width - self.arrow-w;
+        // When idle, opening Settings changes hit testing but no pixel in this badge.
+        // Read the gate only for a visible wash so the resting layer stays cached.
+        property <bool> highlight: root.arrow-w > 0px && (zta.has-hover || root.accent-rim) && root.hit;
+        property <bool> arrow-hot: zta.has-hover ? zta.mouse-x >= root.arrow-start : root.accent-rim;
         background: root.bare ? transparent : root.sharp ? Theme.accent
-            : (root.compact ? (zta.has-hover ? Theme.hover : transparent)
-                            : (zta.has-hover ? Theme.block-hover : Theme.block));
+            : (root.compact ? (root.whole-hover ? Theme.hover : transparent)
+                            : (root.whole-hover ? Theme.block-hover : Theme.block));
         border-width: root.compact ? 1px : 0px; // flat in the panel: accent TEXT signals 1:1
-        border-color: root.sharp ? Theme.accent
+        border-color: root.sharp || root.accent-rim ? Theme.accent
             : (root.softzoom ? Theme.warn : (root.compact ? Theme.border-strong : Theme.no-line));
         animate background { duration: Theme.anim; easing: ease; }
+        if root.highlight : number-wash := TbPart {
+            x: 0px; y: 0px; width: root.arrow-start; height: root.height;
+            left: true; ro: root.border-radius; bright: !root.arrow-hot;
+        }
+        if root.highlight : arrow-wash := TbPart {
+            x: root.arrow-start; y: 0px; width: root.arrow-w; height: root.height;
+            left: false; ro: root.border-radius; bright: root.arrow-hot;
+        }
         fblay := HorizontalLayout {
             padding-left: root.bare ? 0px : root.compact ? Theme.space-2 : Theme.space-3;
-            padding-right: root.bare ? 0px : root.compact ? Theme.space-2 : Theme.space-3;
-            spacing: Theme.space-1;
+            // An empty word must leave the number on the left. When the word is present
+            // its cell stretches, leaving the number against the reserved arrow space.
+            x: 0px;
+            width: root.arrow-w > 0px && fbtext.text == "" ? self.preferred-width : root.width;
+            // Keep the percent sign clear of the split. The arrow owns its whole
+            // cell with an equal inset on either side of its 14 px glyph box.
+            padding-right: root.arrow-w > 0px ? root.arrow-w + Theme.space-2
+                : root.bare ? 0px : root.compact ? Theme.space-2 : Theme.space-3;
+            spacing: root.arrow-w > 0px ? 0px : Theme.space-1;
             // `fbtext` is named for the rig: a Text's default accessible-label IS its text, so the
             // states are readable through the element finder — the only way a test can pin WHICH
             // claim the badge is making.
-            // v0.8.119 (design-sweep Y69): "Fit" means zoom == 1.0 and nothing else; the band
-            // between Fit and 1:1 reads "Zoomed" (the percentage beside it stays the precise value).
+            // Single-photo controls drop "Zoomed" in favour of the percentage alone.
             fbtext := Text {
+                // An empty Text still has a layout width on some backends.
+                min-width: self.text == "" ? 0px : self.preferred-width;
+                max-width: self.text == "" ? 0px : self.preferred-width + 1000px;
                 text: root.sharp ? @tr("falcon" => "Focus 1:1")
-                    : (root.stalled ? @tr("falcon" => "Not sharp")
-                    : (root.softzoom ? @tr("falcon" => "Loading…")
-                    : (root.fitloading ? @tr("falcon" => "Loading…") : (root.zoom > 1.0 ? @tr("falcon" => "Zoomed") : @tr("falcon" => "Fit")))));
+                    : root.stalled ? @tr("falcon" => "Not sharp")
+                    : root.softzoom || root.fitloading ? @tr("falcon" => "Loading…")
+                    : root.at-fit ? @tr("falcon" => "Fit")
+                    : root.arrow-w > 0px ? "" : @tr("falcon" => "Zoomed");
                 color: root.word-ink;
                 font-size: root.compact ? Theme.font-sm : Theme.font-md;
                 font-weight: root.bare ? 500 : root.compact ? 700 : 600;
@@ -142,7 +182,13 @@ import { LibraryViewGlyph, FolderGlyph, PhotoViewGlyph, MenuGlyph, AaHairline } 
         }
         zta := TouchArea {
             enabled: root.hit;
-            clicked => { root.clicked(); }
+            clicked => {
+                if (root.arrow-w > 0px && self.pressed-x >= root.arrow-start) {
+                    root.arrow-clicked();
+                } else {
+                    root.clicked();
+                }
+            }
             changed has-hover => { root.hover-changed(self.has-hover); }
         }
     }
@@ -409,6 +455,8 @@ import { LibraryViewGlyph, FolderGlyph, PhotoViewGlyph, MenuGlyph, AaHairline } 
         in property <bool> glass: false;
         in property <brush> field-bg: root.glass ? Theme.dark-glass : Theme.well;
         in property <bool> words: false;
+        // A right-aligned number with a suffix supplied by the host (zoom).
+        in property <bool> align-right: false;
         in-out property <string> text: root.value;
         in property <string> placeholder;
         in property <int> lead-icon: 0;        // a `MenuGlyph` kind (0: none)
@@ -425,6 +473,11 @@ import { LibraryViewGlyph, FolderGlyph, PhotoViewGlyph, MenuGlyph, AaHairline } 
         public function take-focus() {
             ti.focus();
             ti.set-selection-offsets(root.text.character-count, root.text.character-count);
+            root.tell(true);
+        }
+        public function select-value() {
+            ti.focus();
+            ti.set-selection-offsets(0, root.text.character-count);
             root.tell(true);
         }
         property <bool> told;
@@ -463,6 +516,7 @@ import { LibraryViewGlyph, FolderGlyph, PhotoViewGlyph, MenuGlyph, AaHairline } 
                         width: root.words ? max(parent.width, self.preferred-width) : parent.width;
                         height: 100%; vertical-alignment: center;
                         color: Theme.text; font-size: Theme.font-md;
+                        horizontal-alignment: root.align-right ? right : left;
                         input-type: root.words ? InputType.text : InputType.number; single-line: true;
                         // Slint's own caret: none in a words field (the blue one below stands for it); in a numbers field
                         // the 1 px both of Falcon's widget styles give it (fluent on Windows, cupertino on a Mac).

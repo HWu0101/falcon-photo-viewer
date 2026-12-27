@@ -92,7 +92,8 @@ pub(crate) struct FolderResult {
     pub(crate) refused: usize,
     pub(crate) cloud: usize,
     pub(crate) cancelled: usize,
-    pub(crate) no_content: usize,
+    /// Copy found no requested content, or Move kept a local file beside its unavailable partner.
+    pub(crate) skipped: usize,
     pub(crate) side_completed: usize,
     pub(crate) side_refused: usize,
     pub(crate) side_cancelled: usize,
@@ -265,6 +266,16 @@ pub(crate) fn install(
 /// is deleted for good. A file "sent to the bin" is renamed into `bin` under a number; Recover renames it back.
 #[cfg(test)]
 pub(crate) fn install_with_bin_folder(busy: Arc<AtomicBool>, root: PathBuf, bin: PathBuf) -> Rc<FileActions> {
+    install_with_bin_folder_on(busy, Rc::default(), root, bin)
+}
+
+/// [`install_with_bin_folder`] on the act clock `clock`: the app's ONE clock, which the Library's marks take their
+/// stamps off too (`library_marks::bind`), so a row can order a delete or a move against a star as Ctrl+Z does. A row
+/// keeps a delete on its way for as long as the file `hold` stands in `bin`: the job waits there before it sends its
+/// first file (30 seconds at most, so a row that fails cannot leave a worker waiting). A row that ended took `bin`
+/// away: a delete of its still waiting or running then sends nothing more.
+#[cfg(test)]
+pub(crate) fn install_with_bin_folder_on(busy: Arc<AtomicBool>, clock: Rc<Cell<u64>>, root: PathBuf, bin: PathBuf) -> Rc<FileActions> {
     struct FolderBin {
         root: PathBuf,
         bin: PathBuf,
@@ -275,13 +286,21 @@ pub(crate) fn install_with_bin_folder(busy: Arc<AtomicBool>, root: PathBuf, bin:
             false
         }
         fn recycle_each(&self, paths: &[PathBuf], verify: &(dyn Fn(&Path) -> bool + Sync), record: &mut dyn FnMut(PathBuf, Option<PathBuf>)) {
+            let end = std::time::Instant::now() + Duration::from_secs(30);
+            while self.bin.join("hold").exists() && std::time::Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(2));
+            }
             for original in paths {
                 assert!(original.starts_with(&self.root), "only the row's generated files");
                 if !verify(original) {
                     continue;
                 }
                 let held = self.bin.join(self.next.fetch_add(1, Ordering::Relaxed).to_string());
-                std::fs::rename(original, &held).unwrap();
+                if let Err(refused) = std::fs::rename(original, &held) {
+                    // A row that ended took its bin folder away: its delete, still waiting or running, sends no more.
+                    assert!(!self.bin.is_dir(), "the stand-in bin takes {}: {refused}", original.display());
+                    return;
+                }
                 record(original.clone(), Some(held));
             }
         }
@@ -298,7 +317,7 @@ pub(crate) fn install_with_bin_folder(busy: Arc<AtomicBool>, root: PathBuf, bin:
         }
     }
     let io = Arc::new(FolderBin { root, bin, next: Default::default() });
-    install_over(crate::file_queue::FileQueue::new(), busy, Arc::default(), Rc::default(), Arc::default(), Rc::new(|_, _| {}), io)
+    install_over(crate::file_queue::FileQueue::new(), busy, Arc::default(), clock, Arc::default(), Rc::new(|_, _| {}), io)
 }
 
 fn install_over(
@@ -461,6 +480,20 @@ impl FileActions {
             .unwrap_or_else(|e| e.into_inner())
             .reports
             .pop_front()
+    }
+
+    /// The newest stamp handed out by the app's one act clock. Read straight after `move_rejected` or `delete` accepted
+    /// a press, it is that act's own stamp: each takes exactly one, on this thread, as the last thing it reads of the
+    /// clock (`library_file_ops::answered` notes the act as on its way under it, for Ctrl+Z).
+    pub(crate) fn newest_stamp(&self) -> u64 {
+        self.clock.get()
+    }
+
+    /// No file operation runs and no job waits in the file queue. Read BEFORE the results are taken, a true answer
+    /// means every act accepted so far has its result ready to take: a move's busy flag falls under the results' lock
+    /// just before its result is pushed, and the queue reads quiet only after a job has pushed its own.
+    pub(crate) fn idle(&self) -> bool {
+        !self.busy.load(Ordering::SeqCst) && self.queue.quiet()
     }
 
     fn start(

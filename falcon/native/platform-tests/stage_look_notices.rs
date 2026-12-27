@@ -1,6 +1,6 @@
 //! THE END-OF-FOLDER NOTICE AND THE "DRIVE DISCONNECTED" NOTIFICATION: THE OWNER'S SHEET'S FRAMES
 //! (`FALCON_LOOK_NOTICES=<folder>`, 30 November 2026). It checks nothing. At 150 % in a 4K window, the real window drawn
-//! offscreen over a photo (the photo view): the end-of-folder card with its pill "Open Folders panel", the "Drive
+//! offscreen over a photo (the photo view): the settings card with its pill "Open Settings", the "Drive
 //! disconnected" card, and the bell's list open showing that notification's row, each in the new glass and in legacy
 //! blur. Added 6 December 2026 (the brief NOTICES3): the bell's list during a close that waits for the Library's saves,
 //! its row with "Close anyway" (`close-*`), and the progress card of a running export (`export-*`) beside the same card
@@ -8,7 +8,7 @@
 //! the new glass, no glass of the canvas), so for them only `<shot>-open` and `<shot>.txt` (the card's rectangle).
 //!
 //! `FALCON_LOOK_NOTICES_PHOTO=<folder>` holds `photo.rgba` + `photo.txt` ("w h"): the photo shown (one of the approved
-//! test photos). The words are the app's (`roll_events::END_WORDS`; `operation_notices::present` for a drive at `E:\`),
+//! test photos). The words are the app's (the settings notice; `operation_notices::present` for a drive at `E:\`),
 //! written here as they read: the lane does not compile those files.
 //!
 //! THE GLASS IS DRAWN BY THE PYTHON REAL GLASS, so for each shot in the new glass the lane writes `<shot>-open` (the
@@ -28,7 +28,7 @@ use std::path::Path;
 
 const SCALE: f32 = 1.5;
 const K4: (u32, u32) = (3840, 2160);
-const END_WORDS: &str = "End of this folder. Show the folders next to it in the Folders panel to keep going.";
+const SETTINGS_WORDS: &str = "Your auto-detected monitor profile isn't available — showing sRGB for now. Falcon will try it again next launch.";
 const DRIVE_WORDS: &str = "Drive disconnected: E:";
 /// `library_notices::close_words` for one folder still saving.
 const CLOSE_WORDS: &str = "Saving marks… Close again to close now";
@@ -36,7 +36,7 @@ const CLOSE_WORDS: &str = "Saving marks… Close again to close now";
 /// What the shot shows.
 #[derive(Clone, Copy, PartialEq)]
 enum What {
-    EndCard,
+    SettingsCard,
     DriveCard,
     List,
     /// The bell's list with the waiting close's row and its "Close anyway".
@@ -110,10 +110,10 @@ fn ground(r: &Rig, photo: Option<&Image>, v: u8) {
 fn show(r: &Rig, what: What, on: bool) {
     let ui = &r.ui;
     match what {
-        What::EndCard | What::DriveCard => {
-            ui.set_toast_text(if what == What::EndCard { END_WORDS } else { DRIVE_WORDS }.into());
+        What::SettingsCard | What::DriveCard => {
+            ui.set_toast_text(if what == What::SettingsCard { SETTINGS_WORDS } else { DRIVE_WORDS }.into());
             ui.set_toast_kind(0);
-            ui.set_toast_folders(what == What::EndCard);
+            ui.set_toast_settings(what == What::SettingsCard);
             ui.set_toast_show(on);
         }
         What::List | What::CloseList => {
@@ -210,7 +210,7 @@ pub fn run(gpu: &Gpu, out: &Path) {
     let v: Vec<u32> = t.split_whitespace().map(|x| x.parse().expect("a size")).collect();
     let photo = Image::from_rgba8(SharedPixelBuffer::clone_from_slice(&std::fs::read(data.join("photo.rgba")).expect("the photo"), v[0], v[1]));
     for (glass, look) in [(true, "glass"), (false, "legacy")] {
-        shoot(gpu, out, &format!("end-{look}"), &photo, What::EndCard, glass);
+        shoot(gpu, out, &format!("settings-{look}"), &photo, What::SettingsCard, glass);
         shoot(gpu, out, &format!("drive-{look}"), &photo, What::DriveCard, glass);
         shoot(gpu, out, &format!("list-{look}"), &photo, What::List, glass);
         shoot(gpu, out, &format!("close-{look}"), &photo, What::CloseList, glass);

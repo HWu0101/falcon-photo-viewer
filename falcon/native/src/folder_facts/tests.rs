@@ -62,6 +62,48 @@ pub(super) fn service_with_gates(reader: covers::Reader, gates: Arc<TestGates>) 
     )
 }
 
+/// The worker fences hold the refresh across a tick even when the listing is immediate.
+#[test]
+fn sibling_controls_stay_during_a_focus_refresh_until_the_new_names_arrive() {
+    let app = crate::test_rig::boot_photo(1200., 820.);
+    let scratch = Scratch::new();
+    let parent = scratch.0.join("trip");
+    let [a, b, c] = ["A", "B", "C"].map(|name| parent.join(name));
+    for dir in [&a, &b, &c] { fs::create_dir_all(dir).unwrap(); }
+    let facts = service();
+    let mut neighbours = crate::folder_opening::folder_edges::Neighbours::default();
+    let mut tick = |root: &Path| {
+        neighbours.tick(&app, &facts, Some(root));
+        (app.get_previous_folder(), app.get_next_folder())
+    };
+    let pause = || {
+        let (release, held) = mpsc::channel::<()>();
+        facts.names.send(NamesJob::Inspect(Box::new(move || { let _ = held.recv(); }))).unwrap();
+        release
+    };
+    tick(&b);
+    names_activity(&facts);
+    assert_eq!(tick(&b), (true, true));
+    fs::remove_dir(&c).unwrap();
+    let release = pause();
+    facts.window_returned();
+    assert_eq!(tick(&b), (true, true), "keep both while the refreshed names are pending");
+    release.send(()).unwrap();
+    names_activity(&facts);
+    assert_eq!(tick(&b), (true, false), "replace the pair on success");
+
+    let release = pause();
+    assert_eq!(tick(&a), (false, false), "never keep a different folder's buttons");
+    release.send(()).unwrap();
+    names_activity(&facts);
+    assert_eq!(tick(&a), (false, true));
+    for dir in [&a, &b, &parent] { fs::remove_dir(dir).unwrap(); }
+    facts.window_returned();
+    tick(&a);
+    names_activity(&facts);
+    assert_eq!(tick(&a), (false, false), "a failed listing removes stale destinations");
+}
+
 pub(super) fn names_activity(service: &FolderFacts) -> usize {
     let (send, recv) = mpsc::channel();
     service

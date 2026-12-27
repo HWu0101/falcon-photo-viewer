@@ -216,31 +216,29 @@ pub(crate) const MAX_FAST_INFLIGHT: usize = 2;
 // dropped so it never touches the new folder's state. The other workers' drains live with their
 // features (the upload drain in `render_upload.rs`, the thumbnails' in `folder_grid.rs`).
 
-/// The dims worker's answer: `(idx, gen, the finished file's header dims, the RAW's developed dims)`.
-/// The last is filled only for a shot whose picture is its RAW (RAW-only, or a passenger), where the
-/// header probe has nothing to read (`falcon_decode::raw_picture_dimensions`). Both are UNORIENTED.
-pub(crate) type DimsAnswer = (usize, u64, Option<(u32, u32)>, Option<(u32, u32)>);
+/// Unoriented dimensions by position and folder generation. A camera JPEG
+/// informs the crop, but can never establish the size of the RAW photograph.
+pub(crate) enum PictureSize {
+    Finished((u32, u32)),
+    Developed((u32, u32)),
+    Camera((u32, u32)),
+}
 
-/// 0d) source-dimension probes (off-thread, E) → ROI source-size cache (first zoom won't block).
-/// Lane Z (glass trial, 13 November 2026): …and a RAW-only shot's developed size → `raw_src`, a memo
-/// of its own that only the zoom chips read. It is deliberately NOT `roi_src`: the ROI tile path,
-/// the aspect re-anchor and both 1:1 actions read `roi_src` as "this shot has a finished file of
-/// this size", and a RAW-only shot's tiles need the leak-safe develop sizes `step_roi` documents.
-pub(crate) fn drain_dims(
-    rx: &Receiver<DimsAnswer>,
-    gen_now: u64,
-    roi_src: &RefCell<crate::roi::SourceDims>,
-    raw_src: &RefCell<HashMap<usize, (u32, u32)>>,
-) {
-    while let Ok((id, gen, dims, raw_dims)) = rx.try_recv() {
-        if gen == gen_now {
-            if let Some(d) = dims {
-                roi_src.borrow_mut().insert(id, d);
-            }
-            if let Some(d) = raw_dims {
-                raw_src.borrow_mut().insert(id, d);
-            }
-        }
+pub(crate) type DimsAnswer = (usize, u64, Option<PictureSize>);
+
+pub(crate) fn record_dims((id, gen, size): DimsAnswer, gen_now: u64, roi: &RoiZoom) {
+    if gen != gen_now { return; }
+    match size {
+        Some(PictureSize::Finished(d)) => { roi.src.borrow_mut().insert(id, d); }
+        Some(PictureSize::Developed(d)) => { roi.raw_src.borrow_mut().insert(id, d); }
+        Some(PictureSize::Camera(d)) => { roi.camera_src.borrow_mut().insert(id, d); }
+        None => {}
+    }
+}
+
+pub(crate) fn drain_dims(rx: &Receiver<DimsAnswer>, gen_now: u64, roi: &RoiZoom) {
+    while let Ok(answer) = rx.try_recv() {
+        record_dims(answer, gen_now, roi);
     }
 }
 

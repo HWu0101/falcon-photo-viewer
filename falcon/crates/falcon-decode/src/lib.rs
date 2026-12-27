@@ -4763,8 +4763,8 @@ pub fn reference_frame_rgba(shot: &Shot, max_dim: u32) -> Result<(Vec<u8>, u32, 
 /// Dispatches by format; JPEG reads a bounded prefix, PNG/TIFF read the header IFD/chunk, WebP reads
 /// the container header via `image-webp`, HEIC asks the OS codec (WIC / Image I/O) for the frame size
 /// (header-only). Returns
-/// `None` for a RAW-only shot (no finished-image path — its embedded preview is small) and for
-/// unsupported shots.
+/// `None` for a RAW-only shot and for unsupported shots. A camera preview can
+/// be full size, but its size is known only after selecting the embedded JPEG.
 ///
 /// Open-time check (2 November): the bytes are checked first, before the `!has_jpg` answer, because
 /// this is the probe every settled photo gets with no kind gate: a JPEG named `.avif` is found here.
@@ -5080,8 +5080,18 @@ pub fn try_crop_region_yuv(
 
 /// CPU true raw develop as raw RGBA (the fallback when no GPU is present).
 pub fn develop_raw_rgba(shot: &Shot, max_dim: u32) -> Result<(Vec<u8>, u32, u32)> {
-    let (rgb, w, h) = develop_raw_rgb(shot, max_dim)?;
-    Ok((try_rgb_to_rgba(&rgb)?, w, h))
+    develop_raw_rgba_with_size(shot, max_dim).map(|(frame, _)| frame)
+}
+
+/// RGBA pixels with their output size, followed by the uncapped active crop size.
+pub type DevelopedRgba = ((Vec<u8>, u32, u32), (u32, u32));
+
+/// The viewer needs the original crop even when the uploaded frame is capped.
+/// Report the size of the same develop, before resizing and display rotation.
+pub fn develop_raw_rgba_with_size(shot: &Shot, max_dim: u32) -> Result<DevelopedRgba> {
+    let (rgb, sw, sh) = develop_raw_rgb_full(shot)?;
+    let (rgb, w, h) = resize_to_long(rgb, sw, sh, max_dim)?;
+    Ok(((try_rgb_to_rgba(&rgb)?, w, h), (sw, sh)))
 }
 
 /// CPU RAW develop to the source RGB8 pixels for the requested detail size.

@@ -310,17 +310,15 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
     app.on_film_seek(move |frac| {
         let ff_sk = &film_seek.filmstrip.film_follow;
         let ftgt_sk = &film_seek.filmstrip.film_target;
-        let len_sk = &film_seek.photos.len;
         let li_sk = film_seek.navigation_input_stamp();
         let fsa_sk = &film_seek.filmstrip.free_scroll_at;
         let fclamp_sk = &film_seek.filmstrip.film_clamp;
-        let len = len_sk.load(Ordering::Relaxed);
-        // The bar spans what the strip shows (`library_open::shown_span`): the list, or the Compare half's stretch.
-        let shown = crate::library_open::shown_span(*film_seek.photos.current.borrow(), len);
-        if shown.len() > 1 {
+        // Seek and draw use the same legal travel, including the room for end controls.
+        let (start, end) = fclamp_sk.get();
+        if end > start && end != f32::MAX {
             let Some(next) = support::film_scroll_target(
                 ftgt_sk.get(),
-                shown.start as f32 + frac.clamp(0.0, 1.0) * (shown.len() - 1) as f32,
+                start + frac.clamp(0.0, 1.0) * (end - start),
                 fclamp_sk.get(),
             ) else {
                 return;
@@ -429,11 +427,9 @@ pub(crate) struct Chase {
     half: i64,
     count: usize,
     vis_half: f32,
-    /// The list the tick saw, for a picture that has to move the window of tiles itself, and the places of it the strip
-    /// shows (`library_open::shown_span`: the whole list, or a Compare half's stretch).
+    /// The list the tick saw, for a picture that has to move the window of tiles itself.
     c: usize,
     len: usize,
-    shown: (usize, usize),
     generation: u64,
     scope: support::ThumbScope,
 }
@@ -464,11 +460,10 @@ impl Chase {
         ((self.w / 2.0 - ((pos - base as f32) * PITCH + CELL0)) * self.sf).round() / self.sf
     }
 
-    /// The bottom scrollbar's thumb: the strip centre's fraction of what it shows (the folder, or a Compare half's
-    /// stretch).
+    /// The thumb reaches each end even though the strip cannot centre the end photos.
     fn frac(&self, pos: f32) -> f32 {
-        let (first, end) = self.shown;
-        if end > first + 1 { ((pos - first as f32) / (end - first - 1) as f32).clamp(0.0, 1.0) } else { 0.0 }
+        let (start, end) = self.ends;
+        if end > start { ((pos - start) / (end - start)).clamp(0., 1.) } else { 0. }
     }
 }
 
@@ -680,15 +675,16 @@ pub(crate) fn step_filmstrip(
     // window-centred bottom edge pill already assume).
     let w = app.get_strip_w();
     let vis_half = w / (2.0 * pitch); // half the viewport, in cells
-    // clamp so the visible window never extends more than 1 cell past either end.
-    let edges = photo_open::pending_edges(app);
+    // Leave one more cell at an end with a loading tile or a sibling button.
+    let edges = photo_open::display_edges(app);
     // What the strip shows: the whole list, or the stretch of the Compare half on screen (`library_open::shown_span`),
     // whose ends are the strip's ends.
     let shown = crate::library_open::shown_span(c, len);
     let (first, end) = (shown.start as f32, shown.end as f32);
     let lo = first + vis_half - 1.0 - u8::from(edges.0) as f32;
     let hi = end - vis_half + u8::from(edges.1) as f32;
-    let fixed = first + (end - first - 1.0).max(0.0) / 2.0;
+    // A short strip remains centred whenever possible; shift it only enough to fit a lone end control.
+    let fixed = (first + (end - first - 1.0).max(0.0) / 2.0).clamp(hi.min(lo), lo);
     let clamp_pos = |p: f32| -> f32 {
         if lo <= hi { p.clamp(lo, hi) } else { fixed }
     };
@@ -730,7 +726,7 @@ pub(crate) fn step_filmstrip(
     let base = pos.round() as i64 - half; // model's first ABS index (may be negative near the start)
     let chase = Chase {
         at: now, pos, to, follow, ends: film_clamp.get(), w, sf: app.window().scale_factor(), half, count, vis_half,
-        c, len, shown: (shown.start, shown.end), generation: gen_now, scope,
+        c, len, generation: gen_now, scope,
     };
     film.strip_chase.set(Some(chase));
     // THE TICK NEVER MOVES THE STRIP: a picture does (`before_picture`). The place the strip is drawn at stays; when
@@ -746,16 +742,20 @@ pub(crate) fn step_filmstrip(
         film.strip_drawn.set(Some(pos));
     }
     film_base.set(base);
+    if app.get_film_base() != base as i32 { app.set_film_base(base as i32); }
     if picture_owed(app, film, pos, base) {
         app.window().request_redraw();
     }
-    // Bottom scrollbar feed: thumb position = the strip centre's fraction of the folder (each picture's place,
+    // Bottom scrollbar feed: thumb position = the fraction of the strip's travel (each picture's place,
     // `before_picture`; here for a strip nothing draws), thumb width = the visible fraction (bar hides itself when
     // the whole folder fits, vis-frac ≥ 1).
     if drawn.is_none() {
         app.set_film_frac(chase.frac(pos));
     }
-    app.set_film_vis_frac(if !shown.is_empty() { ((2.0 * vis_half) / shown.len() as f32).min(1.0) } else { 1.0 });
+    // A folder that would otherwise fit can scroll when the end controls are present.
+    let controls = usize::from(app.get_previous_folder()) + usize::from(app.get_next_folder());
+    let slots = shown.len() + controls + usize::from(controls > 0);
+    app.set_film_vis_frac(if slots > 0 { ((2.0 * vis_half) / slots as f32).min(1.0) } else { 1.0 });
     // Delete round (R42): a landing's slide, placed from the place this step has just settled on, which a
     // plain update has too. Once per landing; the rows below take it at this and every later rebuild.
     // A Compare half's stretch alone: a landing there moves its tiles without a slide.
@@ -836,6 +836,7 @@ impl Rows<'_> {
             // longer this list's cells, so a row that would take another photo gets a new tile (`tile_rows.rs`).
             let was = Some(last_film_key.replace(key).0).filter(|&cell| cell != i64::MIN);
             film_base.set(base);
+            if app.get_film_base() != base as i32 { app.set_film_base(base as i32); }
             let sel = select.borrow();
             let cache = cache.borrow();
             let tc = thumb_cache.borrow();

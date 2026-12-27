@@ -21,10 +21,8 @@
 //!   • `failed` — the worker marks a broken, unsupported or over-cap source at (generation, index).
 //!                Its folder, RAW and explicit retry resets keep their usual scope. A memory refusal
 //!                belongs to the source receipt and is handled by `Sources`.
-//!   • `src`    — the per-shot UNORIENTED source-dimension memo (a cheap header probe), read by the focus
-//!                / 1:1 zoom math + `step_zoom_pct` so the true source long-side is known without
-//!                re-opening the file on the UI thread. UI-thread-only (was `roi_src`). Cleared on swap
-//!                only.
+//!   • `src`, `raw_src`, `camera_src` — unoriented finished-file, developed RAW and embedded JPEG
+//!                dimensions. All are folder-scoped. Only the first two measure a zoom percentage.
 //!
 //! DELIBERATELY OUT (shared with other consumers, not folder-swap-cleared, channel/atomic plumbing, or not
 //! a UI-thread handle at all — see the round-3 report):
@@ -103,13 +101,13 @@ pub(crate) fn crop_sampling(rect: DrawArea, dims: (u32, u32), output: u32) -> f3
     (output as f32 / native.max(1.0)).min(1.0)
 }
 
-/// The header describes the finished file. A RAW request may use a larger or smaller
-/// development, or fall back to that file. Measure the new rectangle in the same
-/// pixels as the worker measured the cached crop, allowing one pixel for rounding.
-fn enough_detail(tile: &RoiTile, rect: DrawArea, out: u32, finished_long: u32) -> bool {
+/// A paired RAW can fall back to a differently sized finished image. Measure
+/// the new rectangle in the same pixels as the worker measured the cached crop,
+/// allowing one pixel for rounding.
+fn enough_detail(tile: &RoiTile, rect: DrawArea, out: u32, source_long: u32) -> bool {
     let (w, h) = tile.format.source_dims;
     let dims = if tile.turns & 1 == 0 { (w, h) } else { (h, w) };
-    (tile.format.raw || tile.src_long >= finished_long)
+    (tile.format.raw || tile.src_long >= source_long)
         && tile.format.sampling + 0.00001 >= crop_sampling(rect, dims, out.saturating_sub(1))
 }
 
@@ -145,10 +143,9 @@ impl Crop {
     }
 
     fn requested(roi: &RoiZoom, app: &MainWindow, place: usize, gen: u64, raw_mode: bool,
-        has_raw: bool, turns: u8, half: Option<usize>, limits: (u32, f32)) -> Self {
+        has_raw: bool, dims: (u32, u32), turns: u8, half: Option<usize>, limits: (u32, f32)) -> Self {
         let key = roi.sources.key(place, gen, raw_mode && has_raw, Gamut::from_i32(app.get_output_gamut()),
             falcon_color::custom_profile_gen());
-        let dims = roi.src.borrow().get(&place).copied().unwrap_or((1, 1));
         Self { key, turns, has_raw, dims, view: CropView::read(app, half, limits) }
     }
 
@@ -182,16 +179,17 @@ impl Crop {
 
 pub(crate) struct RoiZoom {
     fixed_click: Cell<Option<(Instant, ClickView)>>,
+    pub(crate) zoom_anchor: Cell<Option<inspection::ZoomAnchor>>,
     pub(crate) sources: Arc<zoom_source::Sources>,
     pub(crate) tiles: RefCell<Vec<RoiTile>>,
     pub(crate) region: RefCell<Option<RegionState>>,
     pub(crate) failed: Arc<Mutex<HashSet<(u64, usize)>>>,
     pub(crate) src: RefCell<SourceDims>,
-    /// Lane Z (glass trial, 13 November 2026): the per-shot UNORIENTED DEVELOPED size of a shot whose
-    /// picture is its RAW (RAW-only, or a passenger), read from the RAW's metadata by the same dims
-    /// worker (`tick::drain_dims`). The zoom chips and the zoomed photo's rectangle read it.
-    /// The tile path and the 1:1 actions use `src`. Folder-scoped
-    /// like `src`: cleared on swap only.
+    /// Only the JPEG actually read from a RAW with no usable finished sibling.
+    /// A Library thumbnail or the size of the sensor cannot supply this value.
+    pub(crate) camera_src: RefCell<SourceDims>,
+    /// Unoriented developed sizes from RAW-only metadata or an actual RAW
+    /// develop, before the detail cap. A finished header remains separate in `src`.
     pub(crate) raw_src: RefCell<HashMap<usize, (u32, u32)>>,
     /// Keeping the view on a sort change: the tiles of a kept view, waiting for the next tick's
     /// `step_bookkeeping` to finish its clear (a swap resets `last_seen`, so that tick clears `tiles`).
@@ -200,6 +198,46 @@ pub(crate) struct RoiZoom {
 }
 
 impl RoiZoom {
+    /// The gate and both memory estimates need the same unrotated dimensions.
+    /// Only a pair can use the finished-file fallback while its develop is pending.
+    pub(crate) fn tile_dimensions(&self, index: usize, shot: Option<&Shot>, raw_mode: bool) -> Option<(u32, u32)> {
+        let finished = || self.src.borrow().get(&index).copied();
+        let dims = match shot {
+            Some(s) if raw_mode && s.has_raw => self.raw_src.borrow().get(&index).copied()
+                .or_else(|| if s.has_jpg { finished() } else { None }),
+            Some(s) if !s.has_jpg && s.has_raw => self.camera_src.borrow().get(&index).copied(),
+            _ => finished(),
+        };
+        dims.filter(|&(w, h)| w > 0 && h > 0)
+    }
+
+    /// A RAW-only photo's capped base can still reach native resolution across
+    /// the view. Check the texture actually shown, not another cached neighbour.
+    pub(crate) fn native_raw_tile(&self, app: &MainWindow, index: usize, turns: u8, half: Option<usize>) -> bool {
+        if !app.get_roi_hi_res() || app.get_compare() != half.is_some() { return false; }
+        let halves = || compare_draw_areas(app, app.get_cmp_hw(), app.get_cmp_hh());
+        let (image, view) = match half {
+            None if app.get_region_active() => (app.get_region_photo(),
+                visible_fraction(app.get_img_x(), app.get_img_y(), app.get_img_w(), app.get_img_h(), stage_draw_area(app))),
+            Some(0) if app.get_region_a_active() => (app.get_region_photo_a(),
+                visible_fraction(app.get_cmp_a_x(), app.get_cmp_a_y(), app.get_cmp_a_w(), app.get_cmp_a_h(), halves().0)),
+            Some(1) if app.get_region_b_active() => (app.get_region_photo_b(),
+                visible_fraction(app.get_cmp_b_x(), app.get_cmp_b_y(), app.get_cmp_b_w(), app.get_cmp_b_h(), halves().1)),
+            _ => return false,
+        };
+        let Some(view) = view else { return false };
+        let Some(shot) = identity::live_id(index) else { return false };
+        let Some(&(w, h)) = self.raw_src.borrow().get(&index) else { return false };
+        let raw = app.get_raw_mode();
+        self.tiles.borrow().iter().any(|tile| {
+            let (tw, th) = tile.format.source_dims;
+            tile.id == shot && tile.turns == turns && tile.format.raw == raw
+                && tile.format.sampling >= 1.0 && single_tile_covers(tile, view)
+                && navigation::frame_carries_source(tw, w) && navigation::frame_carries_source(th, h)
+                && crate::soft_edge_wire::Picture::same(&tile.img, &image)
+        })
+    }
+
     fn retain_display_tiles(&self, app: &MainWindow, raw_mode: bool, shots: &[Shot]) {
         let colour = support::cm_bake_key(app.get_output_gamut());
         self.tiles.borrow_mut().retain(|tile| {
@@ -236,6 +274,8 @@ impl RoiZoom {
         let raw = raw_mode && shot.has_raw;
         let dims = if raw {
             self.raw_src.borrow().get(&idx).copied()
+        } else if !shot.has_jpg {
+            self.camera_src.borrow().get(&idx).copied()
         } else {
             self.src.borrow().get(&idx).copied()
         }?;
@@ -245,7 +285,7 @@ impl RoiZoom {
     pub(crate) fn browse_aspect(&self, idx: usize, shot: &Shot, rot: &RotState, raw_mode: bool,
         film: &Film, detail: (&RefCell<DetailCache>, u32)) -> Option<f32> {
         self.picture_aspect(idx, shot, rot, raw_mode).or_else(|| {
-            if raw_mode && shot.has_raw { return None; }
+            if !shot.has_jpg || raw_mode && shot.has_raw { return None; }
             let dims = film.thumb_sources.borrow().get(&idx)?.source_dims?;
             Self::oriented_aspect(dims, rot.effective_from(idx, false))
         }).or_else(|| {
@@ -266,11 +306,13 @@ impl RoiZoom {
     pub(crate) fn new() -> RoiZoom {
         RoiZoom {
             fixed_click: Cell::new(None),
+            zoom_anchor: Cell::new(None),
             sources: Arc::default(),
             tiles: RefCell::new(Vec::new()),
             region: RefCell::new(None),
             failed: Arc::new(Mutex::new(HashSet::new())),
             src: RefCell::new(SourceDims::new()),
+            camera_src: RefCell::new(SourceDims::new()),
             raw_src: RefCell::new(HashMap::new()),
             kept_tiles: RefCell::new(Vec::new()),
         }
@@ -311,11 +353,13 @@ impl RoiZoom {
     ///     on the UI thread at the swap chokepoint.
     pub(crate) fn on_folder_swap(&self) {
         self.clear_click();
+        self.zoom_anchor.set(None);
         // The source receipts moved under the list lock, before this UI reset.
         self.clear_developed();
         self.region.borrow_mut().take();
         self.failed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.src.borrow_mut().clear();
+        self.camera_src.borrow_mut().clear();
         self.raw_src.borrow_mut().clear(); // lane Z: re-keyed with every other index
 
     }
@@ -593,9 +637,7 @@ pub(crate) fn step_roi_single(
     roi_settle: &RefCell<Instant>,
     last_motion: &RefCell<Instant>, // fix round 2 (CS-77): the photo-change stillness clock
     last_decode_ms: u32, // …and this view's most recent completed zoom decode, ms (0 = none yet)
-    // v0.8.31 (§64): the ROI/zoom-tier subsystem — this fn threads `roi.src` (source-dim memo), `roi.tiles`
-    // (the tile cache), `roi.region` (the overlay descriptor), and `roi.failed` (the (gen,idx) latch) into
-    // its scan-helper. Was four separate &-params (roi_src, roi_tiles, roi_region, roi_failed).
+    // The selected source dimensions, tile cache, overlay and per-photo failure latch.
     roi: &RoiZoom,
     dims_requested: &RefCell<HashSet<usize>>,
     dims_req_tx: &Sender<(usize, u64)>,
@@ -618,7 +660,7 @@ pub(crate) fn step_roi_single(
     // v0.8.31 (§64): the scan-helper keeps its individual &-params (a mixed consumer, FastTier/DetailTier
     // parity); pass `&roi.<field>` (the (gen,idx) latch `&roi.failed` Deref-coerces &Arc<Mutex> → &Mutex).
     let keep = roi_single_scan(
-        app, c, len, now, gen_now, scrubbing, compare, last_view, roi_settle, last_motion, last_decode_ms, roi, &roi.src,
+        app, c, len, now, gen_now, scrubbing, compare, last_view, roi_settle, last_motion, last_decode_ms, roi,
         dims_requested, dims_req_tx, &roi.tiles, &roi.region, roi_busy, &roi.failed, roi_req_tx, detail_cap,
         roi_max, detail_budget, roi_ss, raw_mode, animated, rot, shots,
     );
@@ -649,7 +691,6 @@ fn roi_single_scan(
     last_motion: &RefCell<Instant>, // fix round 2 (CS-77)
     last_decode_ms: u32,
     roi: &RoiZoom,
-    roi_src: &RefCell<crate::roi::SourceDims>,
     dims_requested: &RefCell<HashSet<usize>>,
     dims_req_tx: &Sender<(usize, u64)>,
     roi_tiles: &RefCell<Vec<RoiTile>>,
@@ -669,7 +710,7 @@ fn roi_single_scan(
     rot: &RotState,
     shots: &[Shot],
 ) -> bool {
-    // ROI tiling is for the single view only — compare has its own (detail-based) full-res path.
+    // Compare checks each half separately.
     if !(app.get_roi_hi_res() && len > 0 && !*scrubbing.borrow() && !compare.get()) {
         return false;
     }
@@ -701,13 +742,9 @@ fn roi_single_scan(
     if !(img_w.max(img_h) * sf > detail_cap.get() as f32) {
         return false;
     }
-    // The finished file's header gates entry to the tile path. RAW-only photos use the
-    // developed base texture. For a pair the tile itself supplies the crop dimensions.
-    // Source size comes from the OFF-THREAD dims worker, never a synchronous file read on the
-    // tick (which froze the 60 Hz loop on each newly-seen shot — esp. while browsing in compare).
-    // On a cache miss: request it (deduped) and skip the tile path THIS tick; the base texture
-    // shows meanwhile and `drain_dims` fills `roi_src` within a tick or two.
-    let src = roi_src.borrow().get(&c).copied();
+    // The header worker and detail decoder report their own sources off-thread.
+    // Keep the base picture while waiting for the selected source's measurement.
+    let src = roi.tile_dimensions(c, shots.get(c), raw_mode);
     if src.is_none() && dims_requested.borrow_mut().insert(c) {
         let _ = dims_req_tx.send((c, gen_now));
     }
@@ -725,7 +762,7 @@ fn roi_single_scan(
     let eff = rot.effective(c);
     let (dw0, dh0) = if eff & 1 == 1 { (sh0, sw0) } else { (sw0, sh0) };
     let src_aspect = dw0 as f32 / dh0.max(1) as f32;
-    if zoom <= 1.0 && (app.get_img_aspect() - src_aspect).abs() > 1e-4 {
+    if app.get_at_fit() && (app.get_img_aspect() - src_aspect).abs() > 1e-4 {
         let (ow, oh) = (img_w, img_h); // displayed dims under the OLD aspect (read above)
         app.set_img_aspect(src_aspect);
         let (nw, nh) = (app.get_img_w(), app.get_img_h()); // pull-lazy: NEW-aspect dims
@@ -760,7 +797,7 @@ fn roi_single_scan(
     roi_single_request(
         app, has_raw, roi_max.get(), c, eff, now, gen_now, roi, roi.click_for_view(app, gen_now, [c, c], rot, *last_motion.borrow()),
         roi_tiles, roi_settle, last_motion, last_decode_ms, roi_busy, roi_failed, roi_req_tx,
-        roi_cap(roi_max.get(), grow_long), roi_budget(detail_budget, grow_area), roi_ss, raw_mode, nu0, nu1, nv0, nv1, img_w, img_h, sf, full_src_long,
+        roi_cap(roi_max.get(), grow_long), roi_budget(detail_budget, grow_area), roi_ss, raw_mode, nu0, nu1, nv0, nv1, img_w, img_h, sf, (sw0, sh0),
     );
     true
 }
@@ -803,6 +840,19 @@ fn roi_single_select(
     }
 }
 
+/// A fixed fraction of a large photo can be hundreds of screen pixels at 1600%.
+/// Inside the photo the extra 20% on each side of the crop already absorbs small
+/// pans. At the photo boundary the cropper truncates origin and extent separately
+/// and can stop one source pixel short. Asking for that crop again cannot help.
+pub(crate) fn single_tile_covers(t: &RoiTile, (u0, v0, u1, v1): DrawArea) -> bool {
+    let (w, h) = t.format.source_dims;
+    let (w, h) = if t.turns & 1 == 0 { (w, h) } else { (h, w) };
+    let dx = (1.0 / w as f32).min(ROI_EPS);
+    let dy = (1.0 / h as f32).min(ROI_EPS);
+    t.u0 <= u0.max(dx) + f32::EPSILON && t.u1 >= u1.min(1.0 - dx) - f32::EPSILON
+        && t.v0 <= v0.max(dy) + f32::EPSILON && t.v1 >= v1.min(1.0 - dy) - f32::EPSILON
+}
+
 /// Prefer the sharpest tile covering the view, then the sharpest one at its centre so part of the
 /// photo stays sharp when crossing a tile boundary. Eviction makes the same choice before the overlay updates.
 pub(crate) fn best_single_tile(
@@ -814,12 +864,7 @@ pub(crate) fn best_single_tile(
     let cx = (u0 + u1) * 0.5;
     let cy = (v0 + v1) * 0.5;
     let covers = |t: &RoiTile| {
-        Some(t.id) == shot
-            && t.turns == turns
-            && t.u0 <= u0 + ROI_EPS
-            && t.u1 >= u1 - ROI_EPS
-            && t.v0 <= v0 + ROI_EPS
-            && t.v1 >= v1 - ROI_EPS
+        Some(t.id) == shot && t.turns == turns && single_tile_covers(t, (u0, v0, u1, v1))
     };
     let center_in = |t: &RoiTile| {
         Some(t.id) == shot && t.turns == turns && t.u0 <= cx && t.u1 >= cx && t.v0 <= cy && t.v1 >= cy
@@ -828,8 +873,7 @@ pub(crate) fn best_single_tile(
         .or_else(|| tiles.iter().filter(|t| center_in(t)).max_by(|a, b| a.src_long.cmp(&b.src_long).then_with(|| a.format.sampling.total_cmp(&b.format.sampling))))
 }
 
-/// REQUEST a decode of the viewport tile + its 8 neighbours when no full-res tile already covers it
-/// (C11 extract — the request half of the old step_roi_single body, verbatim).
+/// Request the viewport tile and up to eight neighbours when no full-res tile already covers it.
 fn roi_single_request(
     app: &MainWindow,
     has_raw: bool,
@@ -858,18 +902,10 @@ fn roi_single_request(
     img_w: f32,
     img_h: f32,
     sf: f32,
-    full_src_long: u32,
+    dims: (u32, u32),
 ) {
     // The photo at place `c`, by its id: a tile is its photo's.
     let here = crate::identity::live_id(c);
-    let covers = |t: &RoiTile| {
-        Some(t.id) == here
-            && t.turns == eff
-            && t.u0 <= nu0 + ROI_EPS
-            && t.u1 >= nu1 - ROI_EPS
-            && t.v0 <= nv0 + ROI_EPS
-            && t.v1 >= nv1 - ROI_EPS
-    };
     let (cu, cv) = ((nu0 + nu1) * 0.5, (nv0 + nv1) * 0.5);
     let (vw, vh) = (nu1 - nu0, nv1 - nv0);
     let (hw, hh) = (vw * 0.5 * ROI_MARGIN, vh * 0.5 * ROI_MARGIN);
@@ -879,8 +915,11 @@ fn roi_single_request(
         (cx - hw).clamp(0.0, 1.0), (cy - hh).clamp(0.0, 1.0),
         (cx + hw).clamp(0.0, 1.0), (cy + hh).clamp(0.0, 1.0), out_long);
     let (u0, v0, u1, v1, _) = mk(cu, cv);
-    let enough = |tile: &RoiTile, rect| enough_detail(tile, rect, out_long, full_src_long);
-    let has_full_cover = roi_tiles.borrow().iter().any(|t| covers(t) && enough(t, (u0, v0, u1, v1)));
+    let covers = |t: &RoiTile, view, crop| {
+        Some(t.id) == here && t.turns == eff && single_tile_covers(t, view)
+            && enough_detail(t, crop, out_long, dims.0.max(dims.1))
+    };
+    let has_full_cover = roi_tiles.borrow().iter().any(|t| covers(t, (nu0, nv0, nu1, nv1), (u0, v0, u1, v1)));
     let view_at = *roi_settle.borrow();
     let moved = *last_motion.borrow();
     let (settled, skipped) = zoom_dispatch(now, view_at, moved, last_decode_ms, fixed_click);
@@ -908,15 +947,8 @@ fn roi_single_request(
         {
             let tiles = roi_tiles.borrow();
             rects.retain(|&(u0, v0, u1, v1, _)| {
-                !tiles.iter().any(|t| {
-                    Some(t.id) == here
-                        && t.turns == eff
-                        && enough(t, (u0, v0, u1, v1))
-                        && t.u0 <= u0 + ROI_EPS
-                        && t.u1 >= u1 - ROI_EPS
-                        && t.v0 <= v0 + ROI_EPS
-                        && t.v1 >= v1 - ROI_EPS
-                })
+                let crop = (u0, v0, u1, v1);
+                !tiles.iter().any(|t| covers(t, crop, crop))
             });
         }
         // Limit the batch to 90% of the budget, with room for rounding. A reduced allowance
@@ -931,7 +963,7 @@ fn roi_single_request(
             (tile_budget < ROI_TILE_BYTES && std::mem::take(&mut first)) || cum <= tile_budget * 9 / 10
         });
         if !rects.is_empty() {
-            let crop = Crop::requested(roi, app, c, gen_now, raw_mode, has_raw, eff, None,
+            let crop = Crop::requested(roi, app, c, gen_now, raw_mode, has_raw, dims, eff, None,
                 (base_max, roi_ss.get()));
             if !crop.eligible(&roi.sources, &rects) { return; }
             roi.clear_click();
@@ -971,8 +1003,6 @@ pub(crate) fn step_roi_compare(
     last_decode_ms: u32, // …from Compare's own most recent completed zoom decode (0 = none yet)
     cmp_a_idx: &Cell<usize>,
     cmp_b_idx: &Cell<usize>,
-    // v0.8.31 (§64): the ROI/zoom-tier subsystem — compare uses only `roi.src` (per-half source-dim memo)
-    // + `roi.tiles` (the tile cache). Was two separate &-params (roi_src, roi_tiles).
     roi: &RoiZoom,
     dims_requested: &RefCell<HashSet<usize>>,
     dims_req_tx: &Sender<(usize, u64)>,
@@ -985,9 +1015,6 @@ pub(crate) fn step_roi_compare(
     rot: &RotState,
     shots: &[Shot],
 ) {
-    // v0.8.31 (§64): rebind the two RoiZoom fields this fn uses to the locals its body already references,
-    // so not one logic line below changes (pure state-move extraction).
-    let roi_src = &roi.src;
     let roi_tiles = &roi.tiles;
     let mut showed_a = false;
     let mut showed_b = false;
@@ -1037,19 +1064,17 @@ pub(crate) fn step_roi_compare(
         };
         let a = cmp_a_idx.get().min(len - 1);
         let b = cmp_b_idx.get().min(len - 1);
-        // Source long side from the OFF-THREAD dims worker — NEVER a synchronous file read on the tick.
-        // Called every tick for BOTH halves, so a sync read here froze the loop on each new shot the
-        // browsing half landed on (the compare dual-scrub stutter). On a miss: request (deduped) + return
-        // 0 → that half just skips its tile this tick; `drain_dims` fills `roi_src` within a tick or two.
-        let src_long = |id: usize| -> u32 {
-            if let Some((w, h)) = roi_src.borrow().get(&id).copied() {
+        // One half can be a RAW-only preview while the other is a finished image.
+        // Missing dimensions never delay a measured half or trigger a read on the tick.
+        let dimensions = |id: usize| {
+            if let Some(dims) = roi.tile_dimensions(id, shots.get(id), raw_mode) {
                 if crate::zoom_trace::active() { crate::zoom_trace::dimensions(id, now); }
-                return w.max(h);
+                return Some(dims);
             }
             if dims_requested.borrow_mut().insert(id) {
                 let _ = dims_req_tx.send((id, gen_now));
             }
-            0
+            None
         };
         // v0.8.0: each half's live display turns — tile trust + the request are per half.
         let (effa, effb) = (rot.effective(a), rot.effective(b));
@@ -1091,8 +1116,8 @@ pub(crate) fn step_roi_compare(
                     && t.v0 <= rv0 + ROI_EPS && t.v1 >= rv1 - ROI_EPS
             })
         };
-        let a_long = src_long(a);
-        let b_long = src_long(b);
+        let [a_dims, b_dims] = [a, b].map(dimensions);
+        let [a_long, b_long] = [a_dims, b_dims].map(|dims| dims.map_or(0, |(w, h)| w.max(h)));
         // a half needs a tile only when it's magnified past the base cap AND its source exceeds it —
         // gate on the displayed LONG side (max of w,h) so zoomed PORTRAIT halves aren't stuck blurry (#16).
         let recta = if iwa.max(iha) * sf > cap as f32 && a_long > cap { visrect(iwa, iha, pax, pay, a_area) } else { None };
@@ -1191,10 +1216,12 @@ pub(crate) fn step_roi_compare(
                 let (ru, out, growth) = target(need_a, need_b);
                 let rects = vec![(ru.0, ru.1, ru.2, ru.3, out)];
                 let mut crops = Vec::new();
-                for (half, i, turns, needed) in [(0, a, effa, need_a), (1, b, effb, need_b)] {
-                    if (include_both || needed) && !(half == 1 && a == b && !crops.is_empty()) {
+                for (half, i, turns, needed, dims, visible) in [
+                    (0, a, effa, need_a, a_dims, recta), (1, b, effb, need_b, b_dims, rectb)
+                ] {
+                    if (needed || include_both && visible.is_some()) && !(half == 1 && a == b && !crops.is_empty()) {
                         crops.push(Crop::requested(roi, app, i, gen_now, raw_mode,
-                            shots.get(i).is_some_and(|s| s.has_raw), turns, Some(half),
+                            shots.get(i).is_some_and(|s| s.has_raw), dims?, turns, Some(half),
                             (roi_max.get(), roi_ss.get())));
                     }
                 }
@@ -1257,6 +1284,66 @@ mod tests {
         slint::Image::from_rgba8(slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(1, 1))
     }
 
+    #[test]
+    fn single_tile_rounding_at_the_photo_edge_does_not_restart_the_same_crop() {
+        let mut tile = RoiTile {
+            format: TileFormat { source_dims: (9504, 6336), ..Default::default() }, timing: None,
+            id: crate::identity::live_id(0).unwrap(), turns: 1, src_long: 9504, img: img(), bytes: 4,
+            u0: 1. / 6336., v0: 0.98, u1: 0.02, v1: 9503. / 9504.,
+        };
+        let corner = (0., 0.99, 0.01, 1.);
+        assert!(single_tile_covers(&tile, corner), "one source pixel after a quarter turn");
+        tile.v1 = 9502. / 9504.;
+        assert!(!single_tile_covers(&tile, corner), "two pixels are not crop rounding");
+        tile.v1 = 9503. / 9504.;
+        tile.u1 = 0.01 - 1. / 6336.;
+        assert!(!single_tile_covers(&tile, corner), "an interior gap must always refill");
+    }
+
+    #[test]
+    fn single_pan_refills_a_partial_tile_once_and_keeps_small_pans_cached() {
+        let app = crate::test_rig::boot(1440., 900.);
+        let shot = crate::identity::live_id(0).unwrap();
+        let dims = (9504, 6336);
+        for scale in [16., 1.] {
+            let roi = RoiZoom::new();
+            roi.src.borrow_mut().insert(0, dims);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let still = RefCell::new(Instant::now());
+            let now = *still.borrow() + Duration::from_secs(1);
+            let (w, h) = (dims.0 as f32 * scale, dims.1 as f32 * scale);
+            let view = |dx: f32, dy: f32| {
+                visible_fraction(720. - 0.5 * w - dx, 450. - 0.5 * h - dy, w, h, (0., 0., 1440., 900.)).unwrap()
+            };
+            let request = |(u0, v0, u1, v1): DrawArea| {
+                roi_single_request(&app, false, 4096, 0, 0, now, 1, &roi, None, &roi.tiles, &still, &still,
+                    0, &AtomicBool::new(false), &roi.failed, &tx, 4096, 420_000_000, &Cell::new(1.), false,
+                    u0, u1, v0, v1, w, h, 1., dims);
+                rx.try_recv().ok()
+            };
+            let tile = |(u0, v0, u1, v1, _)| RoiTile {
+                format: TileFormat { source_dims: dims, ..Default::default() }, timing: None,
+                id: shot, u0, v0, u1, v1, src_long: dims.0, img: img(), bytes: 4, turns: 0,
+            };
+            let initial = request(view(0., 0.)).unwrap();
+            roi.tiles.borrow_mut().extend(initial.rects.into_iter().map(tile));
+            assert!(request(view(180., -120.)).is_none(), "inside the 20% margin");
+            assert!(request(view(1440., 0.)).is_none(), "a preloaded neighbour covers the view");
+            // At 1600% the old 0.004 tolerance hid both the 216 px gap in the view
+            // and the 504 px shift of the requested crop. Neither may suppress a refill.
+            let panned = view(504., 0.);
+            let refill = request(panned).expect("pan beyond the margin");
+            assert!((1..=9).contains(&refill.rects.len()));
+            // A late partial tile with equal sampling must not beat the complete tile.
+            roi.tiles.borrow_mut().insert(0, tile(refill.rects[0]));
+            let tiles = roi.tiles.borrow();
+            let picked = best_single_tile(&tiles, Some(shot), 0, panned).unwrap();
+            assert!(picked.u0 <= panned.0 && picked.u1 >= panned.2);
+            assert!(request(panned).is_none());
+            assert!(request(view(520., -50.)).is_none());
+        }
+    }
+
     /// Populate EVERY owned store to a known non-empty state (used by both clearing tests).
     fn populate(r: &RoiZoom) {
         r.tiles.borrow_mut().push(RoiTile { format: Default::default(), timing: None,
@@ -1274,12 +1361,13 @@ mod tests {
             Some(RegionState { id: 7, u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0, src_long: 8192 });
         r.failed.lock().unwrap().insert((3, 7));
         r.src.borrow_mut().insert(7, (8192, 5464));
+        r.camera_src.borrow_mut().insert(8, (1600, 1067));
         r.raw_src.borrow_mut().insert(8, (6024, 4024));
     }
 
     /// The direct swap-clear test (the round-1 review's "cheap first target", ROI edition): populate every
-    /// owned store, call `on_folder_swap`, assert each is empty — INCLUDING the three swap-EXTRAs
-    /// (`region`, `failed`, `src`) that `clear_developed` alone leaves alone. Before this round the only
+    /// owned store, call `on_folder_swap`, assert each is empty — INCLUDING the overlay,
+    /// failure latch and source sizes that `clear_developed` alone leaves alone. Before this round the only
     /// proof that a folder swap clears the ROI tier was a live boot; now it is a unit test that can't rot.
     #[test]
     fn roi_zoom_swap_clears_everything() {
@@ -1292,6 +1380,7 @@ mod tests {
         assert!(r.region.borrow().is_none(), "ROI overlay descriptor cleared on swap");
         assert!(r.failed.lock().unwrap().is_empty(), "(gen,idx) ROI failure latch cleared on swap");
         assert!(r.src.borrow().is_empty(), "ROI source-dim memo cleared on swap");
+        assert!(r.camera_src.borrow().is_empty(), "the old folder's camera dimensions cannot survive");
         // Lane Z: an index from the old folder must not size a RAW-only shot of the new one.
         assert!(r.raw_src.borrow().is_empty(), "RAW developed-size memo cleared on swap");
     }
@@ -1322,6 +1411,7 @@ mod tests {
         r.clear_developed();
 
         assert!(r.tiles.borrow().is_empty(), "clear_developed drops the ROI zoom tiles");
+        assert!(!r.camera_src.borrow().is_empty(), "a mode change does not change the embedded picture");
         assert!(
             r.region.borrow().is_some(),
             "clear_developed MUST preserve the overlay descriptor (a swap-extra, cleared at call sites)"

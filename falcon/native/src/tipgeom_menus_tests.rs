@@ -2831,6 +2831,44 @@ fn refinement_sort_options_wait_for_complete_folder_identity() {
     assert_eq!(row.accessible_enabled(),Some(true));
 }
 
+/// RC3 (owner, 27 December 2026): sorting by Size orders by the file's bytes, so in Chinese the Sort menu's row reads
+/// 文件大小 (file size), not 尺寸 (dimensions), while English keeps "Size". The row found by its words is the one that
+/// picks method 4, and no 尺寸 row is left in the Chinese menu.
+/// FALSIFIER: put the row back on the shared "Size" message and the Chinese block finds 尺寸.
+#[test]
+fn rc3_size_sort_row_names_file_size_in_chinese() {
+    use i_slint_backend_testing::ElementHandle as E;
+    use std::{cell::Cell, rc::Rc};
+    for (lang, want) in [("en", "Size"), ("zh-CN", "文件大小")] {
+        let app = boot_titlebar();
+        slint::select_bundled_translation(lang).expect("the language is bundled");
+        app.set_motion_ui(false);
+        let picked = Rc::new(Cell::new(-1));
+        let p = picked.clone();
+        app.on_sort_pick(move |m| p.set(m));
+        app.set_sort_open(true);
+        hover(&app, 800., 500.);
+        let panel = crate::test_rig::find(&app, "MainWindow::sortmenu / MenuPanel::panel").into_iter().next().expect("the Sort menu");
+        let (pp, ps) = (panel.absolute_position(), panel.size());
+        let in_menu = |label: &str| -> Vec<E> {
+            E::find_by_accessible_label(&app, label)
+                .filter(|e| {
+                    let (p, s) = (e.absolute_position(), e.size());
+                    s.width > 1.0 && p.x >= pp.x && p.y >= pp.y && p.x + s.width <= pp.x + ps.width + 0.5 && p.y + s.height <= pp.y + ps.height + 0.5
+                })
+                .collect()
+        };
+        if lang == "zh-CN" {
+            assert!(in_menu("尺寸").is_empty(), "no dimensions word in the Chinese Sort menu");
+        }
+        let rows = in_menu(want); // the row and its words both carry the label
+        assert!(!rows.is_empty(), "[{lang}] a {want:?} row in the Sort menu");
+        let (pos, size) = (rows[0].absolute_position(), rows[0].size());
+        click(&app, pos.x + size.width / 2., pos.y + size.height / 2., i_slint_core::items::PointerEventButton::Left);
+        assert_eq!(picked.get(), 4, "[{lang}] {want:?} is the Size sort row");
+    }
+}
+
 /// Queue entry 6: the photo menu while the folder loads, through its real `menu-action` body (the rows'
 /// clicks and their keys both run it). Its star, flag, reject, unmark and turn rows act on the photo the
 /// menu was opened on; its Delete and Copy rows still wait for the whole folder; Home and End wait; a

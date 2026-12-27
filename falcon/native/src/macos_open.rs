@@ -179,12 +179,12 @@ pub(crate) fn install_odoc_handler() {
 // same is true of every OTHER route into `terminate:`: the Dock's Quit item, `killall -TERM`-style
 // polite quits, Apple-events quit, a restart/shut-down request. They all arrive HERE first.
 //
-// WHAT IT DOES FOR AN ORDINARY QUIT: nothing but ask for the loop to end. It sets the latch the
-// shutdown tail reads, raises the workers' cancel flags so an in-flight batch stops at its next
-// file boundary, asks Slint to leave the loop, and answers `NSTerminateCancel` — "do not tear the
-// process down; I am leaving under my own power". `app.run()` then returns into `main()`, which
-// runs the shared save sequence; the tail's `Once` is what stops this door and the ⌘Q door from
-// both running it. No explicit hide: Slint's generated `run()` hides the window before it returns.
+// Ordinary Quit signals the workers to stop at the next file boundary before checking review saves.
+// While saving, it answers Cancel without consuming the first request to leave the loop. Once
+// ready, it sets the latch the shutdown tail reads, asks Slint to leave the loop, and answers
+// `NSTerminateCancel` so AppKit lets Falcon exit on its own. `app.run()` then returns into
+// `main()`, which runs the shared save sequence. The tail's `Once` keeps this hook and ⌘Q
+// from both running it. Slint's generated `run()` hides the window before it returns.
 //
 // 1.0.16 — A SYSTEM LOG-OUT, RESTART OR SHUT-DOWN (owner-approved 22 Oct; round
 // `2026-10-22_mac_logout`). Answering those with Cancel made macOS report that Falcon interrupted
@@ -219,7 +219,7 @@ pub(crate) fn terminate_was_requested() -> bool {
     TERMINATE_REQUESTED.load(Ordering::SeqCst)
 }
 
-/// Dock or Apple-event ordinary Quit observes the same Library save wait as the menu.
+/// Dock or Apple-event ordinary Quit observes the same review save wait as the menu.
 pub(crate) fn register_library_close_wait(wait: impl Fn() -> bool + 'static) {
     LIBRARY_CLOSE_WAIT.with(|slot| slot.replace(Some(Box::new(wait))));
 }
@@ -322,7 +322,8 @@ extern "C" fn should_terminate(_this: &AnyObject, _cmd: Sel, _app: &NSApplicatio
             && LIBRARY_CLOSE_WAIT.with(|slot| slot.borrow().as_ref().is_some_and(|wait| wait())) {
             return TerminateReply::Cancel;
         }
-        // The first request of either kind raises the cancels; `swap` makes it the only one.
+        // Only the first request past the save wait invokes the registered cancels. These
+        // idempotent stores also cover system quits, which bypass the ordinary wait entirely.
         let first_arrival = !TERMINATE_REQUESTED.swap(true, Ordering::SeqCst);
         let mut raise_cancels = || {
             for raise in QUIT_CANCELS.lock().unwrap_or_else(|e| e.into_inner()).iter() {

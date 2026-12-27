@@ -599,8 +599,7 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
                 // v0.8.93 (ruling 1): the i key ARMS the fully-off stub's reveal countdown (notices'
                 // `info_left`, through `Shared::apply_info_key`).
                 "info" => key_typed.apply_info_key(&app, pms_key),
-                // v0.8.38 (G6): Selection panel toggle — the Slint body applies the top-left panel
-                // exclusivity (closes settings/speed) and no-ops while immersive.
+                // The shared Review toggle leaves immersive before showing the panel.
                 "selpanel" => app.invoke_toggle_sel_panel(),
                 "zoom" => app.invoke_pan_reset(),
                 "full" => app.invoke_toggle_fullscreen(),

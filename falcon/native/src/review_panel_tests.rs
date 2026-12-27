@@ -181,6 +181,46 @@ fn panel(feed: Feed, n: usize, starts: &[usize]) -> ui::MainWindow {
     app
 }
 
+/// Falsifier: the old close-only branch for an open panel ignores S while fullscreen hides it.
+#[test]
+fn review_key_reveals_the_existing_panel_after_fullscreen() {
+    use crate::test_rig::key;
+    let app = panel(Feed::Photo, 4, &[0]);
+    let selection = Rc::new(crate::review_selection::State::default());
+    crate::review_selection::wire_filter(&app, &selection);
+    app.invoke_set_filter(3);
+    app.set_sel_rating_filter(4);
+    let weak = app.as_weak();
+    app.on_key_typed(move |text, _| {
+        if crate::ACTIONS.iter().any(|&(action, _, binding)| action == "selpanel" && binding == text.as_str()) {
+            weak.unwrap().invoke_toggle_sel_panel();
+        }
+    });
+    for pin in [false, true] {
+        app.set_sel_pin(pin);
+        app.set_immersive(true);
+        flush();
+        assert!(!app.get_review_mounted());
+        app.on_exit_immersive(|| panic!("a modal blocks leaving fullscreen"));
+        app.set_rot_reminder_open(true);
+        key(&app, "s");
+        app.set_rot_reminder_open(false);
+        app.on_exit_immersive(|| false); // native fullscreen transition in progress
+        key(&app, "s");
+        assert!(app.get_immersive() && app.get_sel_open());
+        let weak = app.as_weak();
+        app.on_exit_immersive(move || {
+            weak.unwrap().set_immersive(false);
+            true
+        });
+        key(&app, "s");
+        assert!(app.get_review_mounted() && !app.get_immersive());
+        assert_eq!((app.get_sel_pin(), app.get_filter_mode(), app.get_sel_rating_filter()), (pin, 3, 4));
+    }
+    key(&app, "s");
+    assert!(!app.get_sel_open(), "a visible Review panel closes as usual");
+}
+
 /// The panel's rectangle in the window (its place and size are the window's: 3 px in, under the title bar).
 fn panel_rect(app: &ui::MainWindow) -> R {
     let top = app.get_content_top() + 3.0;

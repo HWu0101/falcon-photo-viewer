@@ -160,14 +160,16 @@ impl ZoomRig {
             [rig.comparison.cmp_a_idx.get(), rig.comparison.cmp_b_idx.get()]
         } else { [current; 2] };
         for i in places {
-            if i >= list.len() || rig.roi.src.borrow().contains_key(&i) { continue; }
+            if i >= list.len() || rig.roi.src.borrow().contains_key(&i)
+                || (!list[i].has_jpg && rig.roi.raw_src.borrow().contains_key(&i)) { continue; }
             self.dims.send((i, gen)).unwrap();
-            let (place, generation, dims, _) = self.dimensions.recv_timeout(ZOOM_WAIT).unwrap();
-            assert_eq!((place, generation), (i, gen));
-            if let Some(dims) = dims { rig.roi.src.borrow_mut().insert(i, dims); }
+            let answer = self.dimensions.recv_timeout(ZOOM_WAIT).unwrap();
+            assert_eq!((answer.0, answer.1), (i, gen));
+            tick::record_dims(answer, gen, &rig.roi);
         }
         let dims_tx = &self.dims;
-        let dims_requested = RefCell::default();
+        // Above, we synchronously ran each probe the interface would queue once.
+        let dims_requested = RefCell::new(places.into_iter().collect());
         let raw = rig.raw.load(Ordering::Relaxed);
         let now = self.clock.get() + Duration::from_secs(2);
         // Present an already settled pose. A synthetic clock keeps wait durations out of the test.
@@ -428,6 +430,197 @@ fn round248_compare_crops_waiting_for_upload_reach_their_own_halves() {
         assert!(rig.app.get_region_b_u1() < 0.65 && rig.app.get_region_b_v1() < 0.65,
             "the inspected region stayed near the upper-left");
         probe.quiet();
+    }
+}
+
+// Uncompressed 384 × 256 GRBG DNG. A small JPEG precedes the larger camera preview.
+// The three sizes differ so no view can pass by mistaking a thumbnail for a source.
+fn zoom_dng(path: &Path, preview: u16) {
+    let mut b = b"II*\0\x08\0\0\0".to_vec();
+    let tags = [
+        (256u16, 4u16, 1u32, 384u32), (257, 4, 1, 256), (258, 3, 1, 16), (259, 3, 1, 1),
+        (262, 3, 1, 32803), (271, 2, 7, 320), (272, 2, 7, 320), (273, 4, 1, 512),
+        (274, 3, 1, 1), (277, 3, 1, 1), (278, 4, 1, 256), (279, 4, 1, 384 * 256 * 2),
+        (33421, 3, 2, 0x00020002), (33422, 1, 4, 0x01020001), (50706, 1, 4, 0x0401),
+        (50707, 1, 4, 0x0101), (50708, 2, 7, 320), (50714, 3, 1, 0), (50717, 4, 1, 4095),
+        (50721, 10, 9, 328), (50728, 5, 3, 400), (50778, 3, 1, 21),
+    ];
+    b.extend((tags.len() as u16).to_le_bytes());
+    for (tag, kind, count, value) in tags {
+        b.extend(tag.to_le_bytes());
+        b.extend(kind.to_le_bytes());
+        b.extend(count.to_le_bytes());
+        b.extend(value.to_le_bytes());
+    }
+    b.resize(320, 0);
+    b.extend(b"Falcon\0\0");
+    for n in [3240i32,-1537,-499,-969,1876,42,56,-204,1057] {
+        b.extend(n.to_le_bytes());
+        b.extend(1000i32.to_le_bytes());
+    }
+    b.extend(1u32.to_le_bytes().repeat(6));
+    b.resize(512, 0);
+    b.extend(512u16.to_le_bytes().repeat(384 * 256));
+    for (w, red) in [(48u16, 25), (preview, 215)] {
+        let h = w * 2 / 3;
+        jpeg_encoder::Encoder::new(&mut b, 90).encode(&[red, 42, 64].repeat(usize::from(w) * usize::from(h)),
+            w, h, jpeg_encoder::ColorType::Rgb).unwrap();
+    }
+    std::fs::write(path, b).unwrap();
+}
+
+// Restoring the finished-file-only gate skips the cropped RAW in both views.
+#[test]
+fn raw_only_zoom_developed_crop() {
+    if !own_room(module_path!(), "raw_only_zoom_developed_crop") { return; }
+    raw_only_zoom(true, false);
+}
+
+// Restoring the finished-file-only gate drops the embedded picture. Charging
+// its crop at the RAW size instead would also fail the byte-count assertion.
+#[test]
+fn raw_only_zoom_camera_preview() {
+    if !own_room(module_path!(), "raw_only_zoom_camera_preview") { return; }
+    raw_only_zoom(false, false);
+}
+
+// Looking up only the finished header for a Compare half leaves the RAW side soft.
+#[test]
+fn raw_only_zoom_compare() {
+    if !own_room(module_path!(), "raw_only_zoom_compare") { return; }
+    for raw in [false, true] { raw_only_zoom(raw, true); }
+}
+
+fn raw_only_zoom(raw: bool, compare: bool) {
+    let samples = Samples::new("raw-only-zoom", 0);
+    let path = samples.dir.join("camera.dng");
+    zoom_dng(&path, 192);
+    let rig = Rig::new();
+    (rig.actions.apply_scan)(open_scan(&samples.dir, 1));
+    let list = rig.list();
+    let a = list.iter().position(|s| s.raw.as_ref() == Some(&path)).unwrap();
+    assert!(!list[a].has_jpg && list[a].has_raw);
+    assert_eq!(falcon_decode::raw_picture_dimensions(&list[a]), Some((384, 256)));
+    (rig.navigation.prime_jump())(a);
+    setup_stage(&rig);
+    rig.raw.store(raw, Ordering::Relaxed);
+    rig.rot.set_raw_mode(raw);
+    rig.app.set_raw_mode(raw);
+    let zoom = ZoomRig::new(&rig, None);
+    rig.detail_dim.store(zoom.cap.get(), Ordering::Relaxed);
+    let sharp = SharpWorker::new(&rig);
+    sharp.request(&rig);
+    let base = sharp.wait();
+    assert_eq!((base.id, base.w, base.h), (a, 96, 64));
+    tick::drain_dims(&sharp.dimensions, base.gen, &rig.roi);
+    rig.rot.show_turn(a, 1);
+    rig.app.set_img_aspect(2. / 3.);
+    if compare {
+        set_compare_pair(&rig, a, samples.index(&list));
+        rig.app.set_cmp_aspect_a(2. / 3.);
+        rig.app.set_cmp_aspect_b(1.);
+    }
+    // Put the rotated photo at exactly 100% on the test stage.
+    rig.app.window().set_size(slint::LogicalSize::new(340., 290.));
+    rig.app.set_zoom_mode(4);
+    let height = || if compare { rig.app.get_cmp_a_h() } else { rig.app.get_img_h() };
+    rig.app.set_zoom(384. / height());
+    assert!((height() - 384.).abs() < 0.01 && rig.app.get_zoom() > 1.);
+    zoom.tick(&rig);
+    let mut jobs = zoom.stage(&rig);
+    let want = if raw { (384, 256) } else { (192, 128) };
+    let Some(UploadJob::Roi(tile)) = jobs.first() else { panic!("no native crop for {want:?}"); };
+    assert_eq!((tile.id, tile.turns, tile.source_dims, tile.crop.key.raw), (a, 1, want, raw));
+    assert_eq!(tile.crop.full_bytes(), zoom_source::rgb_bytes(want));
+    assert_eq!(tile.sampling, 1.);
+    let source_key = tile.crop.key.clone();
+    jobs.truncate(1);
+    zoom.present(&rig, jobs);
+    let image = if compare {
+        assert!(rig.app.get_region_a_active() && !rig.app.get_region_b_active());
+        rig.app.get_region_photo_a()
+    } else {
+        assert!(rig.app.get_region_active());
+        rig.app.get_region_photo()
+    };
+    let red = red_at_centre(image);
+    assert!(if raw { (80..125).contains(&red) } else { red.abs_diff(215) <= 2 }, "{red}");
+    zoom.tick(&rig);
+    assert!(zoom.stage(&rig).is_empty(), "a still picture is already covered");
+
+    // Checking only the capped frame hides a sharp RAW. Checking only the
+    // presence of an overlay makes the half-size JPEG falsely claim 1:1.
+    let badge = || {
+        if compare {
+            let cmp = &rig.comparison;
+            cmp.cmp_half_a.set(comparison::HalfFrame {
+                gen: base.gen, idx: a as i64, detail: true, raw_mode: raw, w: base.h, h: base.w,
+                ..Default::default()
+            });
+            comparison::step_compare_zoom(&rig.app, list.len(), base.gen, &list, &cmp.compare,
+                &cmp.cmp_a_idx, &cmp.cmp_b_idx, &cmp.cmp_half_a, &cmp.cmp_half_b, &rig.roi,
+                &Default::default(), &zoom.dims, &rig.rot, zoom.cap.get(), &rig.detail.cache,
+                &rig.detail.failed);
+            assert_eq!(rig.app.get_cmp_zoom_pct(), 100);
+            rig.app.get_cmp_zoom_full_res()
+        } else {
+            rig.app.set_photo_ready(true);
+            navigation::step_zoom_pct(&rig.app, a, &rig.roi, &RefCell::new((base.h, base.w)),
+                &rig.rot, false, true, zoom.cap.get(), raw);
+            assert_eq!(rig.app.get_zoom_pct(), 100);
+            rig.app.get_zoom_full_res()
+        }
+    };
+    assert_eq!(badge(), raw);
+    if raw {
+        rig.roi.tiles.borrow_mut()[0].format.sampling = 0.5;
+        assert!(!badge(), "a downsampled tile is not native");
+        rig.roi.tiles.borrow_mut()[0].format.sampling = 1.;
+        rig.roi.tiles.borrow_mut()[0].u1 = 0.6;
+        assert!(!badge(), "a partial tile leaves part of the base visible");
+        rig.roi.tiles.borrow_mut()[0].u1 = 1.;
+    }
+    assert!(view::accept_raw_mode(&rig.app, !raw, &rig.raw, &rig.rot, &rig.detail_epoch));
+    assert!(!badge(), "a ticket for the other source cannot earn 1:1");
+    rig.roi.clear_developed();
+    rig.roi.region.borrow_mut().take();
+    zoom.tick(&rig);
+    assert!(!rig.app.get_region_active() && !rig.app.get_region_a_active());
+    let next = zoom.stage(&rig);
+    if raw {
+        assert!(next.is_empty(), "no Preview size yet, never substitute the developer's size");
+    } else {
+        assert!(matches!(next.first(), Some(UploadJob::Roi(t)) if t.crop.key.raw && t.source_dims == (384, 256)));
+        if !compare {
+            // Carrying the camera size by position would hand it to the new JPEG.
+            assert!(view::accept_raw_mode(&rig.app, false, &rig.raw, &rig.rot, &rig.detail_epoch));
+            samples.jpeg("ahead.jpg");
+            compare_reread_land(&rig, &samples.dir);
+            let moved = *rig.current.borrow();
+            assert_ne!(a, moved);
+            assert_eq!(rig.list()[moved].raw.as_ref(), Some(&path));
+            assert!(!rig.roi.camera_src.borrow().contains_key(&a));
+            assert_eq!(rig.roi.camera_src.borrow()[&moved], want);
+            assert_eq!(source_key.destination().unwrap().1, moved);
+            assert!(matches!(rig.roi.sources.lookup(source_key.clone()), zoom_source::Lookup::Ready(..)));
+            rig.roi.clear_developed();
+            zoom.tick(&rig);
+            let cached = zoom.stage(&rig);
+            assert!(matches!(cached.first(), Some(UploadJob::Roi(t)) if t.id == moved
+                && !t.crop.key.raw && t.source_dims == want && t.crop.full_bytes() == zoom_source::rgb_bytes(want)));
+
+            // An overwrite must discard both the cached source and its measurement.
+            zoom_dng(&path, 72);
+            compare_reread_land(&rig, &samples.dir);
+            assert!(source_key.destination().is_none());
+            assert!(!rig.roi.camera_src.borrow().contains_key(&moved));
+            sharp.request(&rig);
+            let small = sharp.wait();
+            tick::drain_dims(&sharp.dimensions, small.gen, &rig.roi);
+            assert_eq!(rig.roi.camera_src.borrow()[&moved], (72, 48));
+            zoom.tick(&rig);
+            assert!(zoom.stage(&rig).is_empty(), "a smaller preview cannot sharpen at the RAW's size");
+        }
     }
 }
 

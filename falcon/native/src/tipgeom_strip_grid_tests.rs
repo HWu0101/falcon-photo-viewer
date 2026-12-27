@@ -72,7 +72,7 @@ impl GridRig {
     fn landed(&self, app: &ui::MainWindow, kept: Option<&crate::photo_open::KeptScroll>, list: &[crate::Shot], c: usize, generation: u64) {
         self.grid_vp_prog.set(None);
         if let Some(kept) = kept {
-            crate::folder_grid::hold_grid_on_landing(app, kept, generation, list.len(), &self.last_grid_view, &self.last_grid_c, &self.grid_vp_prog);
+            crate::folder_grid::hold_grid_on_landing(app, kept, generation, list.len(), self.film.grid_buttons.get(), &self.last_grid_view, &self.last_grid_c, &self.grid_vp_prog);
         }
         self.step(app, list, c, generation);
     }
@@ -3083,4 +3083,91 @@ fn a_far_compare_shows_only_the_stretch_of_the_half_on_screen() {
     let held = names(&grid.grid_model);
     assert!(held.iter().all(|&i| i >= 20) && held.contains(&30), "on B the grid holds B's stretch: {held:?}");
     crate::library_open::install_context(false, std::sync::Arc::new(Vec::new()), std::sync::Arc::new(crate::identity::ShotIndex::default()));
+}
+
+/// Without compensating for late names, the photo a user has scrolled to
+/// moves down when the Previous folder button arrives.
+#[test]
+fn sibling_controls_keep_scrolled_grid_in_place_as_names_arrive() {
+    let app = boot();
+    let list = numbered_photos(120);
+    let grid = GridRig::open(&app, &list, 1, 4);
+    app.set_grid_vp_y(-1069.);
+    grid.step(&app, &list, 1, 4);
+    let y = grid.tile_y(&app, "HWU_0036").unwrap();
+    let height = app.get_grid_virtual_h();
+    app.set_next_folder(true);
+    for offer in [true, false] {
+        app.set_previous_folder(offer);
+        grid.step(&app, &list, 1, 4);
+        assert_eq!(grid.tile_y(&app, "HWU_0036"), Some(y));
+        let before = if offer { 40. } else { 0. };
+        assert_eq!(app.get_grid_vp_y(), -1069. - before);
+        assert_eq!(app.get_grid_virtual_h(), height + before + 40.);
+    }
+    grid.step(&app, &list, 119, 4);
+    assert_eq!(app.get_grid_vp_y(), app.get_grid_vp_h() - height - 40.);
+    app.set_next_folder(false);
+    grid.step(&app, &list, 119, 4);
+    assert_eq!(app.get_grid_vp_y(), app.get_grid_vp_h() - height);
+}
+
+#[test]
+fn sibling_controls_recheck_hover_and_keep_the_same_photo_during_delete_and_undo() {
+    use crate::tile_window_tests::{hovered_tiles, rest_pointer, tile_middle};
+    let all = numbered_photos(120);
+    let rig = SlideRig::new(all.clone(), "HWU_0001", true, true);
+    let app = &rig.app;
+    let (x, y) = tile_middle(app, &rig.grid, 1);
+    rest_pointer(app, (x, y - 24.));
+    assert_eq!(hovered_tiles(app, &rig.grid), vec![1]);
+    app.set_previous_folder(true);
+    app.set_next_folder(true);
+    rig.frame(None);
+    assert_eq!(app.get_grid_vp_y(), 0.);
+    crate::test_rig::frame(app);
+    // Allow the old tile's normal 120 ms hover release to finish.
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(150));
+    assert!(hovered_tiles(app, &rig.grid).is_empty(), "Previous is under the pointer now");
+    crate::tile_rows::note_pointer(None);
+
+    // Five pixels into row 12, with both folder buttons present.
+    app.set_grid_vp_y(-1109.);
+    rig.frame(None);
+    let before = rig.drawn();
+    // Remove a full row above the grid and one visible photo so the grid actually slides.
+    rig.land(without(&all, &["HWU_0020", "HWU_0021", "HWU_0022", "HWU_0040"]), "HWU_0001");
+    assert!(rig.live.get());
+    assert_nothing_jumped("delete", &before, &rig);
+    rig.settle();
+    assert_eq!(rig.grid_home("HWU_0036").unwrap().1, -5.);
+    let before = rig.drawn();
+    rig.land(all, "HWU_0001");
+    assert!(rig.live.get());
+    assert_nothing_jumped("undo", &before, &rig);
+    rig.settle();
+    assert_eq!(rig.grid_home("HWU_0036").unwrap().1, -5.);
+}
+
+#[test]
+fn sibling_controls_leave_the_photo_rows_and_loading_rows_intact() {
+    use slint::Model;
+    let app = boot();
+    let list = numbered_photos(6);
+    app.set_previous_folder(true);
+    app.set_next_folder(true);
+    let grid = GridRig::open(&app, &list, 0, 4);
+    assert_eq!(grid.tile_y(&app, "HWU_0000"), Some(48.));
+    assert_eq!(grid.grid_model.row_count(), 6);
+    assert_eq!(app.get_grid_virtual_h(), 8. + 2. * 88. + 2. * 40.);
+    app.set_previous_folder(false);
+    app.set_next_folder(false);
+    app.set_opening_photo(true);
+    app.set_opening_before(true);
+    app.set_opening_after(true);
+    grid.step(&app, &list, 0, 5);
+    assert_eq!(grid.tile_y(&app, "HWU_0000"), Some(96.));
+    assert_eq!(grid.grid_model.row_count(), 12);
+    assert_eq!(app.get_grid_virtual_h(), 8. + 4. * 88.);
+    for i in [0, 1, 2, 9, 10, 11] { assert!(grid.grid_model.row_data(i).unwrap().pending); }
 }

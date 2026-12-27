@@ -2,6 +2,18 @@ use super::*;
 use crate::test_rig::hover;
 use crate::tipgeom_tests::{boot, panel_seen};
 
+#[test]
+fn mac_quit_stops_both_batches_before_waiting_for_marks() {
+    let op = AtomicBool::new(false);
+    let export = support::ExportProgress::default();
+    assert!(defer_mac_quit(&op, &export.cancel, || {
+        assert!(op.load(Ordering::Relaxed), "stop after the current file");
+        assert!(export.cancel.load(Ordering::Relaxed), "stop the export");
+        true
+    }));
+    assert!(!defer_mac_quit(&op, &export.cancel, || false), "a second quit can proceed");
+}
+
 // v0.8.90 (v0.8.89-audit FIX 2+3): the ONE panel-min recorder body, shared by the tick recorder and
 // apply_scan's cross-folder pre-flush capture. Pure over its arguments — tested directly.
 #[cfg(test)]

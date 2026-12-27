@@ -411,9 +411,8 @@ impl State {
     }
 }
 
-/// Only the mover reports a step. Preparing photos ahead also calls `next_photo`. An unpinned step past the last photo
-/// asks for the end-of-folder notice, in a Library list and in a folder opened outside the Library alike (the owner,
-/// 30 November 2026, pick "3b": the same notice at its last photo; the arrows stay inside that folder).
+/// Only the mover reports a step. The end of a folder stays quiet. A pinned
+/// selection still explains when its limits prevented a step.
 pub(crate) fn note_step(app: &MainWindow, next: Next, from: usize, pinned: bool) {
     if !pinned {
         library_open::note_list_step(app, next);

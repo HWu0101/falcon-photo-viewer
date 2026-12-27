@@ -445,3 +445,102 @@ fn the_jump_list_s_pictures_are_asked_while_it_is_open_nearest_the_pointer_first
     p.tick(2);
     assert_eq!(asks().1, withdrawn + 2, "the panel closed: one empty request");
 }
+
+/// The roll's own bar opens to the left. A long folder has many stops, and a
+/// press or drag changes only the scroll position, never Review or the outline.
+#[test]
+fn roll_jump_opens_left_of_the_bar_and_preserves_the_photo_and_choice() {
+    const NAME: &str = "a long folder heading that needs an ellipsis in a small preview";
+    let rig = panel_rig(&[NAME], 300);
+    rig.ctrl("a");
+    let before = (rig.current(), rig.chosen());
+    let app = &rig.app;
+    let bar = crate::test_rig::rect(&E::find_by_element_id(app, "RollStage::rollbar").next().unwrap());
+    let near = (bar.0 - 9.0, bar.1 + bar.3 / 2.0);
+    rig.point(near);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(160));
+    rig.point(near);
+    assert!(rig.jump_card().is_none());
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(180));
+    rig.point(near);
+    rig.timer(2);
+    let card = rig.jump_card().expect("jump list for the Library scroll bar");
+    assert!(card.0 + card.2 < bar.0);
+    rig.point((bar.0 + 4., near.1));
+    let points = centres(&rig.jump_entries());
+    assert_eq!(E::find_by_element_id(app, "PhotoJump::jumpword").count(), points.len());
+    assert!((12..=64).contains(&points.len()));
+    assert_eq!(rig.jump_plate(), Some(0));
+    let middle = points.len() / 2;
+    rig.point(points[middle]);
+    assert_eq!(rig.jump_label().as_deref(), Some(NAME));
+    let words = E::find_by_element_id(app, "PhotoJump::jumpword").next().unwrap();
+    let full = E::find_by_element_id(app, "PhotoJump::poslab").next().unwrap();
+    assert!(words.size().width < full.size().width && full.absolute_position().x >= 0.0);
+    click(app, points[middle]);
+    rig.timer(2);
+    assert_eq!(rig.jump_plate(), Some(middle));
+    assert!((0.4..0.6).contains(&app.get_roll_bar_frac()));
+    mouse(app, points[middle].0, points[middle].1, Some(true));
+    let last = *points.last().unwrap();
+    rig.point(last);
+    mouse(app, last.0, last.1, Some(false));
+    rig.timer(2);
+    assert_eq!(app.get_roll_bar_frac(), 1.0);
+    click(app, points[0]);
+    rig.timer(2);
+    assert_eq!(app.get_roll_bar_frac(), 0.0);
+    wheel(app, points[middle], -80.0);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    rig.timer(2);
+    assert!(app.get_roll_bar_frac() > 0.0);
+    assert_eq!((rig.current(), rig.chosen()), before);
+    assert!(!app.get_lib_jump_open());
+    mouse(app, bar.0 + 4., bar.1 + bar.3 * 0.3, Some(true));
+    rig.point((bar.0 + 4., bar.1 + bar.3 * 0.7));
+    mouse(app, bar.0 + 4., bar.1 + bar.3 * 0.7, Some(false));
+    assert!(app.get_roll_bar_frac() > 0.6, "the list never takes the bar's drag");
+    rig.jump_leave();
+    app.set_roll_bar_on_edge(true);
+    let edge = (bar.0 + 8., near.1);
+    rig.point(edge);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(340));
+    rig.point(edge);
+    rig.timer(2);
+    assert!(rig.jump_card().is_some());
+    app.set_update_prompt_open(true);
+    rig.timer(2);
+    assert!(!app.get_roll_jump_open() && rig.jump_card().is_none());
+    assert_eq!(app.get_roll_jump_tiles().row_count(), 0);
+}
+
+/// On a narrow window the left preview sits inside Review's rectangle.
+/// A list mounted inside RollStage loses the click to the panel on top.
+#[test]
+fn roll_jump_previews_receive_clicks_over_pinned_review() {
+    use slint::ComponentHandle;
+    let rig = panel_rig(&["Harbour"], 300);
+    rig.ctrl("a");
+    rig.panel_open(3);
+    let app = &rig.app;
+    app.window().set_size(slint::LogicalSize::new(640., 780.));
+    rig.timer(5);
+    let bar = crate::test_rig::rect(&E::find_by_element_id(app, "RollStage::rollbar").next().unwrap());
+    let near = (bar.0 + 3., bar.1 + bar.3 / 2.);
+    rig.point(near);
+    i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(300));
+    rig.point(near);
+    rig.timer(2);
+    let entries = rig.jump_entries();
+    assert!(entries.len() >= 12, "entries: {entries:?}");
+    let target = entries.len()/2;
+    let (x, y, _, h) = entries[target];
+    let hit = (x + 10., y + h / 2.);
+    assert!(hit.0 < 490., "the left-hand preview is over the panel: {hit:?}");
+    let old = app.get_lib_sel_vp_y();
+    rig.point(hit);
+    click(app, hit);
+    rig.timer(2);
+    assert_eq!(rig.jump_plate(), Some(target));
+    assert_eq!(app.get_lib_sel_vp_y(), old);
+}

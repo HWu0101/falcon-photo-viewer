@@ -24,6 +24,12 @@
 //!   `undo-move` and `recover-delete`, which hand a Library stamp here first ([`take_back`]): stamps come from one
 //!   clock, so a stamp is the Library's or the photo view's, never both. The engine takes the act back from its own
 //!   record, so a press while the Library walks its folders again is carried out at once ([`back_asked`]).
+//! - **Ctrl+Z over the Library** reaches these acts in the app's one line of history, by their stamps (the interaction
+//!   audit's F17.3, 27 December 2026): [`undo_top`] is the Library's newest delete or move, which
+//!   `transfers::library_top` orders against its marks, and `transfers::undo_step` against the photo view's acts. For an
+//!   act its notice offers back, the key presses that notice's own door ([`take_back`]), so the button's safeguards are
+//!   the key's. An act still on its way (pressed, its result not said yet: [`on_its_way`]) can be taken back by nothing
+//!   yet, and the key takes nothing OLDER back in its place.
 //! - **After an action** the Library shows the truth: new Picks folders are taken in by the walk that runs
 //!   (`RollView::take_in`, as the export's); anything that removed or returned photos asks ONE fresh walk that keeps
 //!   the person's place (`RollView::walk_again`), since the roll has no way to list one shown folder again.
@@ -72,10 +78,74 @@ struct Door {
     deletes: Vec<u64>,
     /// Every stamp the engine held at the last tick, offered or not: a notice is retired when its stamp leaves it.
     held: Vec<u64>,
+    /// The deletes and the moves pressed over the Library whose results are not said yet, oldest first
+    /// ([`on_its_way`], [`landed`]).
+    flights: Vec<Flight>,
+}
+
+/// A delete or a move the engine accepted at a press over the Library, until its result is said.
+struct Flight {
+    /// A delete; false: a move.
+    delete: bool,
+    /// The act's stamp (`FileActions::newest_stamp`, read at the press).
+    seq: u64,
+    /// The Library's top folder at the press (`None`: not known then).
+    root: Option<PathBuf>,
+    /// The Library is shown on that top folder: true at the press, which is made there, then asked each tick
+    /// ([`offered`]).
+    here: bool,
 }
 
 thread_local! {
     static DOOR: RefCell<Door> = RefCell::default();
+}
+
+/// THE LIBRARY'S NEWEST DELETE OR MOVE IN THE ONE LINE OF HISTORY ([`undo_top`]): what Ctrl+Z, the bell's Undo control
+/// and the Mac's Undo row order against the Library's marks and the photo view's acts (`transfers::library_top`,
+/// `transfers::undo_step`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileAct {
+    /// A delete, which its notice's Recover takes back ([`take_back`]'s `recover`); false: a move, its notice's Undo.
+    pub(crate) recover: bool,
+    /// The act's stamp, off the app's one act clock, taken at the press: a star made while the act runs is the newer
+    /// act, whichever ends first.
+    pub(crate) seq: u64,
+    /// Its notice offers the button now ([`offers`]). False: the act is still on its way (pressed, its result not said
+    /// yet), so nothing can take it back yet.
+    pub(crate) offered: bool,
+}
+
+/// The newest delete or move Ctrl+Z reaches in the Library shown now: of the acts its notices offer to take back
+/// ([`offered`]: the Library is shown and its roll covers the act, so never another top folder's) and of the acts
+/// still on their way under the shown top folder. `None`: the Library has no such act, or is not shown.
+pub(crate) fn undo_top() -> Option<FileAct> {
+    DOOR.with(|d| {
+        let d = d.borrow();
+        let moves = d.moves.iter().map(|&seq| FileAct { recover: false, seq, offered: true });
+        let deletes = d.deletes.iter().map(|&seq| FileAct { recover: true, seq, offered: true });
+        // An act whose notice already offers the button is on its way no longer, whatever this list still says.
+        let flights = d.flights.iter().filter(|f| f.here && !d.moves.contains(&f.seq) && !d.deletes.contains(&f.seq));
+        moves.chain(deletes).chain(flights.map(|f| FileAct { recover: f.delete, seq: f.seq, offered: false })).max_by_key(|act| act.seq)
+    })
+}
+
+/// The engine accepted a delete (or a move) pressed over the Library: until its result is said ([`landed`]) it is the
+/// Library's newest act and nothing can take it back yet, so Ctrl+Z pressed meanwhile does nothing; above all it takes
+/// nothing OLDER back in its place ([`undo_top`]).
+fn on_its_way(w: &Window<'_>, actions: &FileActions, delete: bool) {
+    let flight = Flight { delete, seq: actions.newest_stamp(), root: top_now(w), here: true };
+    DOOR.with(|d| d.borrow_mut().flights.push(flight));
+}
+
+/// The result of a delete (or a move) is said: the oldest one on its way is on its way no longer. The engine reports
+/// each kind in the order of the presses (one move runs at a time; the deletes go through the one file queue).
+fn landed(delete: bool) {
+    DOOR.with(|d| {
+        let mut d = d.borrow_mut();
+        if let Some(at) = d.flights.iter().position(|f| f.delete == delete) {
+            d.flights.remove(at);
+        }
+    });
 }
 
 /// The Library's menu and the Del key: these photos are asked about at the next tick.
@@ -660,7 +730,10 @@ pub(crate) fn answered(w: &Window<'_>, code: i32) {
             let Some(selection) = roll.file_selection_of(&set).filter(|_| !set.is_empty()) else { return close() };
             drop(roll);
             match actions.move_rejected(selection) {
-                Ok(()) => started("Move", i18n::tr("Moving rejects…")),
+                Ok(()) => {
+                    on_its_way(w, actions, false);
+                    started("Move", i18n::tr("Moving rejects…"));
+                }
                 Err(why) => {
                     close();
                     refused(w, "Move", why);
@@ -676,6 +749,7 @@ pub(crate) fn answered(w: &Window<'_>, code: i32) {
         },
         (2, Stage::Delete(plan, _)) => match actions.delete(plan.after_confirmation()) {
             Ok(()) => {
+                on_its_way(w, actions, true);
                 close();
                 log_event("library files: Delete queued");
             }
@@ -704,6 +778,9 @@ fn notice(text: String, failed: bool, partial: bool) -> NotifEntry {
 /// The engine's results, each said as one notice; a result that changed files asks the roll to show it.
 fn results(w: &Window<'_>) {
     let Some(actions) = w.actions.clone() else { return };
+    // Asked before the results are taken: with the engine idle now, every act accepted so far has its result among
+    // the ones taken below (`FileActions::idle`).
+    let idle = actions.idle();
     while let Some(result) = actions.take_result() {
         file_result(w, &result);
     }
@@ -712,6 +789,11 @@ fn results(w: &Window<'_>) {
     }
     while let Some(result) = actions.take_empty_rejected_result() {
         empty_result(w, &result);
+    }
+    // So nothing is on its way after them: an act whose result never came (its worker ended without one) must not
+    // hold Ctrl+Z over the Library for the rest of the session ([`on_its_way`]).
+    if idle {
+        DOOR.with(|d| d.borrow_mut().flights.clear());
     }
 }
 
@@ -725,9 +807,12 @@ fn changed(w: &Window<'_>, root: &Path) {
 }
 
 fn file_result(w: &Window<'_>, result: &FileResult) {
+    if matches!(result.kind, ResultKind::Move) {
+        landed(false);
+    }
     let sum = |f: fn(&library_files::FolderResult) -> usize| result.folders.values().map(f).sum::<usize>();
-    let (done, there, refused_n, cloud, cancelled, none) =
-        (sum(|r| r.completed), sum(|r| r.already_there), sum(|r| r.refused), sum(|r| r.cloud), sum(|r| r.cancelled), sum(|r| r.no_content));
+    let (done, there, refused_n, cloud, cancelled, skipped) =
+        (sum(|r| r.completed), sum(|r| r.already_there), sum(|r| r.refused), sum(|r| r.cloud), sum(|r| r.cancelled), sum(|r| r.skipped));
     let (side_refused, side_cloud) = (sum(|r| r.side_refused + r.side_cancelled), sum(|r| r.side_cloud));
     let received: Vec<&PathBuf> = result.folders.iter().filter(|(_, r)| r.completed > 0).map(|(dir, _)| dir).collect();
     let root = result.root().to_path_buf();
@@ -742,7 +827,7 @@ fn file_result(w: &Window<'_>, result: &FileResult) {
         format!(
             "{}{}{}{}{}{}",
             support::clause_already_there(there),
-            support::clause_skipped(none + result.missing_keys),
+            support::clause_skipped(skipped + result.missing_keys),
             words::clause_cloud(cloud + side_cloud),
             support::clause_failed(refused_n),
             words::clause_not_reached(cancelled),
@@ -810,6 +895,9 @@ fn take_in(w: &Window<'_>, root: &Path, made: Vec<PathBuf>) {
 }
 
 fn delete_result(w: &Window<'_>, result: &DeleteResult) {
+    if !result.recovering {
+        landed(true);
+    }
     w.roll.borrow().forget_selected(result.departed_names());
     let sum = |f: fn(&library_files::delete::DeleteFolderResult) -> usize| result.folders.values().map(f).sum::<usize>();
     let (bin, for_good, by_hand) = (sum(|r| r.bin.files), sum(|r| r.for_good.files), sum(|r| r.bin_without_receipt));
@@ -882,10 +970,21 @@ fn empty_result(w: &Window<'_>, result: &EmptyRejectedResult) {
 ///   a Picks folder the act touched) is only hidden: its button comes back when the Library covers it again.
 /// - **Retired** (its notice stops offering the button for good): ONLY an act whose record the engine no longer holds
 ///   (`FileActions::held`: taken back, or its files emptied from the Rejected folder), wherever the person is.
+/// - **On its way** ([`on_its_way`]): an act counts for Ctrl+Z while the Library is shown on the act's top folder, as
+///   an offered one does. A top folder not known, at the press or now, counts as the act's: for that moment the key
+///   takes nothing older back.
 fn offered(w: &Window<'_>) {
     let Some(actions) = w.actions.as_ref() else { return };
     let held = actions.held();
     let mounted = w.app.get_library_mounted();
+    if let Ok(roll) = w.roll.try_borrow() {
+        let top = roll.folder();
+        DOOR.with(|d| {
+            for flight in &mut d.borrow_mut().flights {
+                flight.here = mounted && top.as_deref().zip(flight.root.as_deref()).is_none_or(|(now, then)| now == then);
+            }
+        });
+    }
     let (moves, deletes) = DOOR.with(|d| {
         let d = d.borrow();
         if !mounted {

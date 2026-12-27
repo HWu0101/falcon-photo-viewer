@@ -7,6 +7,9 @@
 //! names the edits that make it fail (each seen red).
 use super::*;
 
+#[path = "library_file_ops_undo_key_tests.rs"]
+mod key_rows; // the audit's F17.3: Ctrl+Z in the Library takes back the Library's own newest delete or move (its rows use this file's helpers)
+
 /// Marks three rejects in `a` and `b`, moves them over the Library and waits for the move's notice: its stamp. The
 /// fresh walk after the move may not have started yet.
 fn move_rejects(rig: &Rig, win: &Win) -> u64 {

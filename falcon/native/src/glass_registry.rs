@@ -103,6 +103,7 @@ pub(crate) enum Surface {
     Speed,
     Sections,
     Jump,
+    RollJump,
     /// The title bar's folder row (29 November 2026): its menu (the folders beside the open folder and the row's
     /// actions) and the list behind its "…" (the folders that left the row), menus as the Sort menu is.
     RowMenu,
@@ -137,6 +138,8 @@ pub(crate) enum Surface {
     PresetDel,
     DisplayDel,
     About,
+    ZoomControls,
+    ZoomNavigator,
     /// LGLASS (25 November 2026): THE LIBRARY'S SURFACES OVER THE MOVING ROLL, in roll.slint: the floating heading
     /// (`floathead`), the reading line (`dateline`), the note "Putting the dates in order…" (`datenote`) and the bottom
     /// bar (`bottombar`); and, in a narrow window, the upper bar (`levelsbar`, [`GlassId::LibraryLevels`]). The owner's bar (15 November 2026): clear glass "as the corner pills"; asked whether the floating
@@ -179,7 +182,9 @@ pub(crate) enum GlassId {
     RightPill,
     /// The colour space's note above the full-screen line's row (`fsnotebox`): the note's second host.
     NoteFs,
-    /// LGLASS: the Library's five surfaces over the roll, on `RollStage` (roll.slint), in its paint order: the floating
+    ZoomControls,
+    ZoomNavigator,
+    /// LGLASS: the Library's five small surfaces over the roll, on `RollStage` (roll.slint), in its paint order: the floating
     /// heading (`floathead`, its picture `glasshead` in the headings' layer), the reading line (`dateline`, picture
     /// `glassline`), the note (`datenote`, picture `glassdates`), both pictures before the bar's area, and the bottom bar
     /// (`bottombar`, picture `glassbar` in the bar's area); then the upper bar of a narrow window (`levelsbar`, picture
@@ -198,6 +203,8 @@ pub(crate) enum GlassId {
     /// review_panel.slint).
     Review,
     Jump,
+    /// The Library’s jump list and full label are above the pinned Review panel.
+    RollJump,
     /// The Folders panel (`fppanel`, on its own shell `FoldersPanel`, folders_panel.slint).
     FoldersPanel,
     /// The notification toast (`toastcard`), then the notifications panel (`evpanel`).
@@ -246,10 +253,11 @@ pub(crate) enum GlassId {
 impl GlassId {
     /// Every id, in paint order.
     #[rustfmt::skip]
-    pub(crate) const ALL: [GlassId; 44] = [
+    pub(crate) const ALL: [GlassId; 47] = [
         GlassId::CompareA, GlassId::CompareB, GlassId::CompareBar, GlassId::NoteStage, GlassId::InfoStub, GlassId::Info,
-        GlassId::RightPill, GlassId::NoteFs, GlassId::LibraryHeading, GlassId::LibraryLine, GlassId::LibraryNote,
-        GlassId::LibraryBar, GlassId::LibraryLevels, GlassId::Settings, GlassId::Sections, GlassId::Speed, GlassId::Review, GlassId::Jump,
+        GlassId::RightPill, GlassId::NoteFs, GlassId::ZoomControls, GlassId::ZoomNavigator,
+        GlassId::LibraryHeading, GlassId::LibraryLine, GlassId::LibraryNote,
+        GlassId::LibraryBar, GlassId::LibraryLevels, GlassId::Settings, GlassId::Sections, GlassId::Speed, GlassId::Review, GlassId::Jump, GlassId::RollJump,
         GlassId::FoldersPanel, GlassId::Toast, GlassId::Events,
         GlassId::Confirm, GlassId::RotReminder, GlassId::Export, GlassId::Welcome, GlassId::AssocPrompt, GlassId::UpdatePrompt,
         GlassId::FloatExif0, GlassId::FloatExif1, GlassId::FloatExif2, GlassId::FloatExif3,
@@ -275,11 +283,14 @@ impl GlassId {
             GlassId::Info => "info",
             GlassId::RightPill => "right-pill",
             GlassId::NoteFs => "note-fs",
+            GlassId::ZoomControls => "zoom-controls",
+            GlassId::ZoomNavigator => "zoom-navigator",
             GlassId::LibraryHeading => "library-heading",
             GlassId::LibraryLine => "library-line",
             GlassId::LibraryNote => "library-note",
             GlassId::LibraryBar => "library-bar",
             GlassId::LibraryLevels => "library-levels",
+            GlassId::RollJump => "roll-jump",
             GlassId::Settings => "settings",
             GlassId::Sections => "sections",
             GlassId::Speed => "speed",
@@ -488,7 +499,7 @@ fn compare(w: &ui::MainWindow) -> bool {
     w.get_compare()
 }
 
-/// The Library's roll and its five surfaces (`library-mounted`, the `if` of `rollstage` in main_window.slint).
+/// The Library's roll and the surfaces mounted over it (`library-mounted`, the `if` of `rollstage` in main_window.slint).
 fn library(w: &ui::MainWindow) -> bool {
     w.get_library_mounted()
 }
@@ -550,7 +561,7 @@ const fn dialog(id: GlassId, surface: Surface, mounted: fn(&ui::MainWindow) -> b
 
 /// THE TABLE: one row an id, in the window's paint order (the order of [`GlassId`]; `glass_registry_tests` checks both).
 #[rustfmt::skip]
-pub(crate) const TABLE: [Row; 44] = [
+pub(crate) const TABLE: [Row; 47] = [
     // Stage 5d (BRIEF-5 A1 and C4): A/B Compare's two labels and its bar, the pills' thin glass, painted on the stage;
     // each eased under the pointer as a corner pill (16 November 2026, small panels: this replaces AB6 of 14 November,
     // which held the bar at the hovered look); without it the frost. The bar carries the darker patch under Fit and
@@ -582,6 +593,11 @@ pub(crate) const TABLE: [Row; 44] = [
           dark_under_mac_bar: false, radius: Radius::Panel, hover: Hover::Pushed, fallback: Fallback::Frost, big: None, extra: None },
     Row { id: GlassId::NoteFs, surface: Pick::One(Surface::Note), mounted: |w| w.get_cs_note_fs(), gate: Gate::Glass,
           dark_under_mac_bar: true, radius: Radius::Small, hover: Hover::Zero, fallback: Fallback::Solid, big: None, extra: None },
+    // Above the image/RAW controls, including their full-screen and legacy forms.
+    Row { id: GlassId::ZoomControls, surface: Pick::One(Surface::ZoomControls), mounted: |w| w.get_zoom_panel_mounted(), gate: Gate::Glass,
+          dark_under_mac_bar: false, radius: Radius::Panel, hover: Hover::Fixed(1.0), fallback: Fallback::Solid, big: None, extra: None },
+    Row { id: GlassId::ZoomNavigator, surface: Pick::One(Surface::ZoomNavigator), mounted: |w| w.get_navigator_mounted(), gate: Gate::Glass,
+          dark_under_mac_bar: false, radius: Radius::Panel, hover: Hover::Fixed(1.0), fallback: Fallback::Solid, big: None, extra: None },
     // LGLASS (25 November 2026; the owner's bar of 15 November, glass "as the corner pills", and their "B": the floating
     // heading and the note in this job too): the Library's surfaces over the roll (five with the upper bar), each the corner pills' glass at
     // its own corner (the heading and the reading line the floating label's 8, the note the tooltips' 6, the bar the
@@ -626,6 +642,10 @@ pub(crate) const TABLE: [Row; 44] = [
           dark_under_mac_bar: false, radius: Radius::Panel, hover: Hover::Fixed(1.0), fallback: Fallback::Solid,
           big: Some((|b| b.get_sel(), |b, v| b.set_sel(v))), extra: None },
     Row { id: GlassId::Jump, surface: Pick::One(Surface::Jump), mounted: |w| w.get_jump_mounted(), gate: Gate::BigPanels,
+          dark_under_mac_bar: false, radius: Radius::Panel, hover: Hover::Fixed(1.0), fallback: Fallback::Solid, big: None, extra: None },
+    // Same material as Review's list, separate slot through both fades.
+    Row { id: GlassId::RollJump, surface: Pick::One(Surface::RollJump),
+          mounted: |w| library(w) && w.get_roll_jump_shown() && w.get_roll_jump_labels().row_count() > 0, gate: Gate::BigPanels,
           dark_under_mac_bar: false, radius: Radius::Panel, hover: Hover::Fixed(1.0), fallback: Fallback::Solid, big: None, extra: None },
     // Stage 6 (the owner, 18 November 2026: "the folder panel count as a big panel like any other ones opens from the top
     // bar"): the Folders panel, as the Review panel (it stands in the same place, so the two never show together); its

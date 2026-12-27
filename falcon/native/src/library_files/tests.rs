@@ -721,9 +721,10 @@ fn replacement_missing_source_and_foreign_manifest_are_refused_untouched() {
     );
 }
 
+// Falsifier: check each file separately in group_files and the first two photos split.
 #[test]
-fn listed_cloud_partner_is_counted_without_touching_its_bytes_or_sidecar() {
-    let mut t = Tree::small(&[0, 1], true);
+fn move_skips_pairs_with_either_partner_listed_cloud_and_undo_returns_only_the_local_pair() {
+    let mut t = Tree::small(&[0, 3], true);
     let node = Arc::make_mut(&mut t.snapshot).folders.get_mut(&1).unwrap();
     let shots = node.record.shots(&node.path);
     node.record = Arc::new(FolderRecord::from_shots(
@@ -732,44 +733,77 @@ fn listed_cloud_partner_is_counted_without_touching_its_bytes_or_sidecar() {
         &shots,
         |p| {
             let mut facts = FileFacts::of(&fs::metadata(p).unwrap());
-            facts.cloud = p.extension().unwrap() == "dng";
+            facts.cloud = p.ends_with("00000.dng") || p.ends_with("00001.bmp");
             Some(facts)
         },
     ));
-    let r = t.moved(&fresh());
-    assert_eq!(
-        (
-            sum(&r, |r| r.completed),
-            sum(&r, |r| r.cloud),
-            sum(&r, |r| r.side_completed)
-        ),
-        (1, 1, 1)
-    );
-    assert!(t.folder(1).join("00000.dng").exists());
-    assert!(t.folder(1).join("00000.xmp").exists());
+    let a = fresh();
+    let moved = t.moved(&a);
+    let dir = t.folder(1);
+    let r = &moved.folders[dir];
+    assert_eq!((r.completed, r.side_completed, r.cloud), (2, 2, 2));
+    assert_eq!((r.skipped, r.refused), (2, 0));
+    assert_eq!(r.pairs.len(), 4);
+    for ext in ["bmp", "dng", "xmp", "bmp.xmp"] {
+        for row in 0..3 {
+            let file = format!("{row:05}.{ext}");
+            assert_eq!(dir.join(&file).exists(), row < 2, "{file}");
+            assert_eq!(dir.join("Rejected").join(&file).exists(), row == 2, "{file}");
+        }
+    }
+    a.undo_move(t.snapshot.clone(), moved.stamp.unwrap()).unwrap();
+    let restored = wait(&a);
+    let r = &restored.folders[dir];
+    assert_eq!((r.completed, r.side_completed, r.refused, r.side_refused), (2, 2, 0, 0));
+    assert_eq!(a.offer(&t.snapshot), None);
+    for ext in ["bmp", "dng", "xmp", "bmp.xmp"] {
+        assert!(dir.join(format!("00002.{ext}")).exists());
+    }
 }
 
 #[cfg(windows)]
-#[test]
-fn cloud_residency_changed_after_listing_skips_the_file_and_cloud_sidecar() {
+fn mark_offline(path: &Path) {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
     }
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    assert_ne!(
+        unsafe { SetFileAttributesW(wide.as_ptr(), falcon_decode::FILE_ATTRIBUTE_OFFLINE) },
+        0
+    );
+}
+
+// Falsifier: trust just the listing for the pair and the local image moves before
+// transfer_one sees that the RAW is now offline. No read access to the RAW is needed.
+#[cfg(windows)]
+#[test]
+fn move_skips_pair_when_raw_goes_offline_after_listing() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let t = Tree::small(&[0, 1], true);
+    let dir = t.folder(1);
+    let raw = dir.join("00000.dng");
+    mark_offline(&raw);
+    let _held = fs::OpenOptions::new().read(true).share_mode(0).open(&raw).unwrap();
+    let a = fresh();
+    let moved = t.moved(&a);
+    let r = &moved.folders[dir];
+    assert_eq!((r.completed, r.side_completed, r.cloud), (0, 0, 1));
+    assert_eq!((r.skipped, r.refused), (1, 0));
+    assert!(r.pairs.is_empty() && moved.rereads_for(&t.snapshot).is_empty());
+    assert!(moved.stamp.is_none() && a.offer(&t.snapshot).is_none());
+    for ext in ["bmp", "dng", "xmp", "bmp.xmp"] {
+        assert!(dir.join(format!("00000.{ext}")).exists());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn cloud_residency_changed_after_listing_skips_the_file_and_cloud_sidecar() {
     let t = Tree::small(&[0, 1], true);
     for name in ["00000.dng", "00000.bmp.xmp"] {
-        let wide: Vec<_> = t
-            .folder(1)
-            .join(name)
-            .as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-        assert_ne!(
-            unsafe { SetFileAttributesW(wide.as_ptr(), falcon_decode::FILE_ATTRIBUTE_OFFLINE) },
-            0
-        );
+        mark_offline(&t.folder(1).join(name));
     }
     let r = t.copy(
         &fresh(),
@@ -805,6 +839,7 @@ fn grouped_undo_waits_behind_the_existing_queue_and_blocks_a_bulk_copy() {
     }));
     a.queue.push(
         crate::file_queue::FileJob::UndoMove {
+            tracking: Default::default(),
             seq: 1,
             dir: String::new(),
             pairs: Vec::new(),

@@ -369,6 +369,43 @@ fn the_jump_lists_rows_stay_when_a_pick_comes_in_and_resample_after_a_bigger_cha
 }
 
 
+/// Falsifier: refusing every clear in Compare leaves both selected photos after the ×.
+#[test]
+fn compare_selected_cross_clears_only_the_selection() {
+    use crate::{identity, review_selection, test_rig};
+    use std::{rc::Rc, sync::Arc};
+    let app = test_rig::boot(1400.0, 900.0);
+    let state = Rc::new(review_selection::State::default());
+    let shots = Arc::new(sel_rig_shots(4, "pair"));
+    let index = identity::ShotIndex::first(shots.len()).owned_by(identity::FolderIx::of("C:/rig"));
+    state.restore_scan_selection(None, shots, Arc::new(index), false, false);
+    assert_eq!(state.select_set.borrow_mut().select_all(&[1, 3]), 2);
+    review_selection::wire_filter(&app, &state);
+    let selection = state.clone();
+    review_selection::wire_clear(&app, state.clone(), move |a, (count, _)| {
+        assert_eq!(count, 2);
+        selection.leave_empty_filter(a);
+    });
+    app.set_count_selected(2);
+    app.set_selected_chip_label(crate::support::selected_chip_label(2).into());
+    app.set_sel_open(true);
+    app.invoke_set_filter(1);
+    app.invoke_set_filter(5);
+    app.set_compare(true);
+    app.set_cmp_a_idx(1);
+    app.set_cmp_b_idx(3);
+    app.set_cmp_focus(1);
+    test_rig::flush();
+    assert!(!app.get_bulk_actions_armed());
+    let cross = test_rig::rect_of(&app, "SelectedChip::selchipx").expect("Selected ×");
+    let (x, y) = test_rig::mid(cross);
+    test_rig::click(&app, x, y);
+    assert!(state.select_set.borrow().is_empty());
+    assert_eq!(app.get_filter_mode(), 1, "return to Picks");
+    assert!(app.get_compare());
+    assert_eq!((app.get_cmp_a_idx(), app.get_cmp_b_idx(), app.get_cmp_focus()), (1, 3, 1));
+}
+
 #[test]
 fn review_chips_wait_for_the_folder_and_update_both_filter_values() {
     let app = boot();

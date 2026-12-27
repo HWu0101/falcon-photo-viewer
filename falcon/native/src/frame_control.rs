@@ -1277,12 +1277,10 @@ pub(crate) fn start(
                     // v0.8.121 (Round-B fix F5 = audit A7): the scrim-bearing subset, so the
                     // menubar can mirror the in-app O8/O9 gate the title-bar buttons carry.
                     modal_blocking: app.get_modal_blocking(),
-                    typing: app.get_folders_find_typing(),
+                    typing: app.get_folders_find_typing() || app.get_zoom_typing(),
                     compare: app.get_compare(),
-                    // at_fit = on_photo_clicked's own resting-state test (zoom ≈ 1.0, ±0.01): the live
-                    // `zoom` property the toggle handler reads. Drives the honest Zoom 1:1 / Zoom to
-                    // Fit enablement split (menubar_model::enabled_for, L17).
-                    at_fit: (app.get_zoom() - 1.0).abs() <= 0.01,
+                    // Match the click toggle and the photo menu, including below-Fit sizes.
+                    at_fit: app.get_at_fit(),
                     immersive: app.get_immersive(),
                     // v0.9.63 (B-R5-2): the NSWindow's own fullscreen state, from the 4 Hz poll's
                     // cache — a property read, not an AppKit call, so the scalar half of this
@@ -2586,12 +2584,15 @@ pub(crate) fn start(
 }
 
 /// A mouse button went down in the window, BEFORE Slint dispatches the press (the window's event hook calls this; a
-/// press does not move the keyboard focus by itself). While the Folders panel's search field is typed in, the window
+/// press does not move the keyboard focus by itself). Leave the Zoom field before dispatch so the
+/// pressed control can take focus itself. While the Folders panel's search field is typed in, the window
 /// decides whether the press is beside the search (`folders-find-pressed`: the field goes to rest) or on it (the
 /// field, its cancel button, the search's list and its scroll bar: nothing here, their own handlers act).
 pub(crate) fn pointer_pressed(app: &ui::MainWindow) {
     if app.get_folders_find_typing() {
         app.invoke_folders_find_pressed();
+    } else if app.get_zoom_typing() {
+        app.invoke_zoom_field_pressed();
     }
 }
 

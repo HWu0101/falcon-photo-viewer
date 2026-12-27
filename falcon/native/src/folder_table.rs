@@ -257,8 +257,8 @@ impl FolderTable {
     }
 
     /// A landing on `spelling`, phase one: the row the landing fills. `same_folder` is
-    /// `apply_scan`'s one answer for the whole landing (the scan domain's memory, less a retry that
-    /// starts afresh): a same-folder landing gets the open row, with everything live in it, and
+    /// `apply_scan`'s one answer for the whole landing. A same-folder landing, including a
+    /// retry of a failed review read, gets the open row with everything live in it, and
     /// anything else a NEW row for a new visit. The new row is NOT the open one yet: `row()` goes
     /// on answering with the row that was open until [`FolderTable::open`], which the landing
     /// calls in the same stretch that swaps the list. So whatever asks the table "the open folder's
@@ -471,7 +471,7 @@ mod tests {
         assert_eq!(again.folder, a.folder, "the same folder for the session");
         assert!(!Rc::ptr_eq(&again, &a), "and a new visit of it");
         assert_fresh(&again, "A");
-        // A reopen that starts afresh (its review file reads now) is a new visit of the same spelling.
+        // A fresh visit can have the same spelling.
         fill(&again);
         let afresh = table.land_open("A", false);
         assert!(!Rc::ptr_eq(&afresh, &again));
@@ -699,8 +699,7 @@ mod tests {
         let again: HashSet<ShotId> = live.index().ids().collect();
         assert!(again.is_disjoint(&in_a) && again.is_disjoint(&in_b), "a new visit of A: new ids, never an old number again");
         assert_eq!(verdict, LandingVerdict::nothing_from(2));
-        // A reopen that starts afresh: the same folder, the same files, a new row. Nothing is
-        // carried into it today, and the verdict says so although every file is in both lists.
+        // A fresh visit gets a new row even when every file is in both lists.
         let verdict = land(&table, &mut live, "A", false, folder_of("A", &["one", "two"]));
         assert_eq!(verdict, LandingVerdict::nothing_from(2), "a fresh visit has no predecessor");
         assert!(live.index().ids().all(|id| !again.contains(&id)));

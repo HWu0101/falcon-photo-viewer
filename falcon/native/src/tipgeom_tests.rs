@@ -724,7 +724,7 @@ impl SlideRig {
             &self.film_clamp, &v.last_film_key, &self.strip, &self.land.rot, crate::support::ThumbScope::Nearby,
         );
         if let Some(kept) = kept {
-            crate::folder_grid::hold_grid_on_landing(&self.app, kept, generation, list.len(), &self.last_grid_view, &self.last_grid_c, &self.grid_vp_prog);
+            crate::folder_grid::hold_grid_on_landing(&self.app, kept, generation, list.len(), self.land.film.grid_buttons.get(), &self.last_grid_view, &self.last_grid_c, &self.grid_vp_prog);
         }
         crate::folder_grid::step_folder_grid(
             &self.app, c, list.len(), generation, &list, &plan, &self.cache, &self.land.film, &self.thumb_gen, &self.thumb_req,
@@ -844,7 +844,8 @@ impl SlideRig {
 /// R46: an Undo move's job on a disk that brings back every pair it's told, so nothing here touches a disk.
 struct EdgeDisk;
 impl crate::file_queue::FileIo for EdgeDisk {
-    fn undo_moves(&self, pairs: &[(std::path::PathBuf, std::path::PathBuf)]) -> (usize, usize, usize, usize) {
+    fn undo_moves(&self, pairs: &[(std::path::PathBuf, std::path::PathBuf)], _tracking: &mut crate::support::MoveTracking,
+            _lost: &mut std::collections::HashMap<std::path::PathBuf, String>) -> (usize, usize, usize, usize) {
         (pairs.len(), 0, 0, 0)
     }
 }
@@ -882,7 +883,7 @@ impl SlideRig {
             let file = std::path::PathBuf::from(format!("{p}.jpg"));
             (file.clone(), std::path::PathBuf::from("Rejected").join(file))
         }).collect();
-        let job = crate::file_queue::FileJob::UndoMove { seq: 1, dir: "folder".into(), pairs, subject: String::new() };
+        let job = crate::file_queue::FileJob::UndoMove { tracking: Default::default(), seq: 1, dir: "folder".into(), pairs, subject: String::new() };
         self.fold(crate::file_queue::run_job(job, &EdgeDisk));
         let on = self.on();
         self.land(self.with_back(photos, all), &on);

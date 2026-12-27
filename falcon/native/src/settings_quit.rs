@@ -35,7 +35,7 @@ impl State {
         // first (the tick quits once every busy flag clears); a second close press force-quits.
         let quit_when_idle = Rc::new(Cell::new(false));
         // v0.9.59 (OWNER RULING 08-02 — "⌘Q always kills process; people don't press cmd+q for no
-        // reason"): once past the Library's pending-save gate, macOS ⌘Q exits immediately without
+        // reason"): once past the pending-save gate, macOS ⌘Q exits immediately without
         // a rotation reminder. It still runs the graceful exit (settings save + selection flush +
         // writer barrier). This latch tells the shutdown tail that ⌘Q ended the loop, so it can
         // honour an in-flight file operation's safe boundary (support::await_file_op_boundary).
@@ -47,7 +47,7 @@ impl State {
         // Ratings quiescence-flush state (Phase G): mirror of `sel_gen` + a settle countdown.
         let last_sel_gen = Rc::new(Cell::new(0u64));
         let quiesce_ctr = Rc::new(Cell::new(0u32));
-        // Stage 5, part C (LQ14 A): a close waiting on the Library's saves.
+        // A close waiting on the photo folder's or Library's saves.
         let close_wait_t = RefCell::new(library_notices::CloseWait::default());
         // Set once when a selection (ratings/flags) save fails (read-only/locked card, disk full) so the
         // warning banner + log aren't re-spammed every retry; cleared on the next successful save.
@@ -121,6 +121,17 @@ impl Shared {
     }
 }
 
+fn close_saves(app: &MainWindow, shared: &window_state::WindowState) -> library_persistence::SaveState {
+    let library = app.get_library_mounted() || library_open::library_installed();
+    let unflushed = shared.review_selection.sel_gen.get() != shared.settings_quit.local.last_flush_gen.get();
+    library_persistence::state(library).with_photo(&shared.photos.folders.row(), &shared.photos.review, unflushed)
+}
+
+fn defer_close(app: &MainWindow, shared: &window_state::WindowState) -> bool {
+    let latch = &shared.settings_quit.quit_when_idle;
+    !latch.get() && close_saves(app, shared).defer_close(latch)
+}
+
 pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
     {
         // "Close anyway" from the unapplied-rotations reminder → acknowledge + quit.
@@ -131,6 +142,8 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
             rot.acknowledge_close_reminder(); // subsequent closes stay quiet
             if let Some(a) = awz.upgrade() {
                 a.set_rot_reminder_open(false);
+                // Acknowledging unapplied turns does not discard unsaved review data.
+                if defer_close(&a, &shared) { return; }
             }
             let _ = slint::quit_event_loop();
         });
@@ -223,6 +236,7 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
                     if reminder_open {
                         // X pressed again while the reminder is up → treat as acknowledge + quit.
                         rot_cl.acknowledge_close_reminder();
+                        a.set_rot_reminder_open(false);
                     }
                     // (the staged-edit revert runs in the shared save sequence — see M1 above)
                 } else {
@@ -287,10 +301,7 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
                     a.set_rot_reminder_open(true); // show the reminder — do NOT quit yet
                     return;
                 }
-            }
-            let in_library = awz.upgrade().is_some_and(|a| a.get_library_mounted()) || library_open::library_installed();
-            if library_persistence::defer_close(quit_cl, in_library) {
-                return;
+                if defer_close(&a, &shared) { return; }
             }
             let _ = slint::quit_event_loop();
         });
@@ -400,6 +411,7 @@ fn persist(frame: &Frame<'_>, shots_now: &[Shot], roll_sizes_tick: &inspection::
         dmig_t,        // v0.8.108: the one-time legacy-migration marker
         roll_sizes_tick,
         checking_return,
+        state.quit_is_pending(),
         Some(review_t),
         support::enqueue_review_data,
         now,
@@ -416,18 +428,19 @@ fn quit_when_idle(frame: &Frame<'_>, now: Instant) {
     let sel_busy_qt = &shared.transfers.busy; // N24 (quit gate)
     let file_queue_t = &shared.transfers.queue;
     let export_progress_qt = &shared.transfers.progress; // N24 (quit gate)
-    // Stage 5, part C (LQ14 A, P8): a close waiting on the Library's saves says so past one second, in the
+    // A close waiting on saves says so past one second, in the
     // notification style, with the button "Close anyway" (the notice kind with a button, `show_button_toast`); nothing
     // while no close is pending (the first term is a `Cell` read). While the bell's list covers the card nothing is
     // written, and the words are said again at the next tick. The same words and button stand as one entry in the bell's
     // list while the wait lasts.
+    let saves = quit_when_idle_t.get().then(|| close_saves(app, shared));
+    let waiting = saves.as_ref().is_some_and(|s| s.outstanding() != 0);
     {
-        let library = app.get_library_mounted() || library_open::library_installed();
-        let waiting = quit_when_idle_t.get() && library_persistence::close_owes_saves(library);
         let live_dir = shared.folder_opening.memory.scanned_dir.borrow();
         let list = library_notices::BellList { log: &shared.notices.log, model: &shared.notices.model, live_dir: &live_dir };
         library_notices::step_close_notice(app, close_wait_t, waiting, now, || {
-            library_notices::close_words(library_persistence::state(library).outstanding, &library_notices::failed_folders())
+            let saves = saves.as_ref().expect("only asked for a waiting close");
+            library_notices::close_words(saves.outstanding(), &saves.failed)
         }, toast_counts_unread_t, toast_left_t, &list);
     }
     // N24: a close was requested while a file op ran — quit as soon as every op is done
@@ -435,7 +448,7 @@ fn quit_when_idle(frame: &Frame<'_>, now: Instant) {
     if quit_when_idle_t.get()
         && !sel_busy_qt.load(Ordering::Relaxed)
         && file_queue_t.quiet()
-        && !library_persistence::close_owes_saves(app.get_library_mounted() || library_open::library_installed())
+        && !waiting
         && !export_progress_qt.running.load(Ordering::Relaxed)
     {
         let _ = slint::quit_event_loop();
@@ -471,27 +484,24 @@ fn rescue_review(frame: &Frame<'_>) {
     });
 }
 
-/// Returns false while the native menu must keep waiting for the Library's saves.
+/// Menu and Dock Quit commit to stopping the batch even if saving marks delays exit.
+/// The window close button instead lets the whole batch finish.
+#[cfg(any(target_os = "macos", test))]
+fn defer_mac_quit(op_cancel: &AtomicBool, export_cancel: &AtomicBool, wait_for_saves: impl FnOnce() -> bool) -> bool {
+    export_cancel.store(true, Ordering::Relaxed);
+    op_cancel.store(true, Ordering::Relaxed);
+    wait_for_saves()
+}
+
+/// Returns false while the native menu must keep waiting for saves.
 #[cfg(target_os = "macos")]
 pub(crate) fn quit_from_menu(frame: &Frame<'_>) -> bool {
     let app = frame.app;
     let shared = frame.shared;
-    let quit_when_idle_t = shared.settings_quit.quit_when_idle.as_ref();
-    let export_progress_qt = &shared.transfers.progress;
-    let op_cancel_qt = &shared.transfers.cancel; // v0.9.61 (A1.3): the ⌘Q copy/move file-boundary latch
-    let immediate_quit_t = &shared.settings_quit.immediate_quit; // v0.9.59 (OWNER RULING 08-02): the ⌘Q latch
-    // An ordinary photo-view quit exits immediately. With Library saves
-    // outstanding, keep the loop alive until acknowledgement or another quit.
-    if library_persistence::defer_close(quit_when_idle_t,
-        app.get_library_mounted() || library_open::library_installed()) { return false; }
-    export_progress_qt.cancel.store(true, Ordering::Relaxed);
-    // v0.9.61 (A1.3): …and the copy/move batch's own boundary latch. Until this
-    // wave the web export was the ONLY worker that could be told to stop, so a
-    // ⌘Q during "Copy picks" was held together purely by the tail's 10 s
-    // stopwatch — which expires wherever the worker happens to be. With the flag
-    // the wait converges after the file in flight, by construction.
-    op_cancel_qt.store(true, Ordering::Relaxed);
-    immediate_quit_t.set(true);
+    if defer_mac_quit(&shared.transfers.cancel, &shared.transfers.progress.cancel, || defer_close(app, shared)) {
+        return false;
+    }
+    shared.settings_quit.immediate_quit.set(true);
     log_event(
         "menubar: quit — IMMEDIATE graceful quit (⌘Q, owner ruling 08-02): no deferral, no reminder; queued export remainder cancelled, flush tail runs",
     );
@@ -556,6 +566,7 @@ pub(crate) fn step_persistence(
     display_migrated: &Cell<bool>,
     roll_sizes: &crate::inspection::RollSize,
     checking_return: bool,
+    closing: bool,
     // The review store, in the app: the tick's save is then the live one (`support::save_row_live`). `None` (a unit
     // that keeps its stars and marks in plain lists) saves through `enqueue_review` off the list.
     live: Option<&crate::review_store::ReviewStore>,
@@ -629,7 +640,10 @@ pub(crate) fn step_persistence(
 
     // Keep the outstanding save on its clock while the worker checks the disk baseline.
     // Once it lands, the first due save includes both this window's and the outside edits.
-    if !checking_return { photo_marks::frame(&clock, photo_marks::PersistenceStep::Quiet, &flush_sel); }
+    if !checking_return {
+        let step = if closing { photo_marks::PersistenceStep::Closing } else { photo_marks::PersistenceStep::Quiet };
+        photo_marks::frame(&clock, step, &flush_sel);
+    }
 
     save_ctr.set(save_ctr.get() + 1);
     if save_ctr.get() >= 60 {
@@ -1196,17 +1210,18 @@ pub(crate) fn save_sequence(
 pub(crate) fn install_mac_quit_hooks(app: &MainWindow, shared: &Shared, save_sequence: support::SaveSequence) {
     let op_cancel = &shared.transfers.cancel;
     let export_progress = &shared.transfers.progress;
-    let quit_when_idle = &shared.settings_quit.quit_when_idle;
     let oc = op_cancel.clone();
     macos_open::register_quit_cancel(Box::new(move || oc.store(true, Ordering::Relaxed)));
     let ep = export_progress.clone();
     macos_open::register_quit_cancel(Box::new(move || ep.cancel.store(true, Ordering::Relaxed)));
     // 1.0.16: the save sequence goes in BEFORE the hook, so no request can find it missing.
     let close_window = app.as_weak();
-    let close_latch = quit_when_idle.clone();
+    let close_shared = shared.downgrade();
     macos_open::register_library_close_wait(move || {
-        library_persistence::defer_close(&close_latch,
-            close_window.upgrade().is_some_and(|a| a.get_library_mounted()) || library_open::library_installed())
+        let Some(shared) = close_shared.upgrade() else { return false };
+        defer_mac_quit(&shared.transfers.cancel, &shared.transfers.progress.cancel, || {
+            close_window.upgrade().is_some_and(|a| defer_close(&a, &shared))
+        })
     });
     macos_open::register_save_sequence(save_sequence);
     macos_open::install_terminate_handler();

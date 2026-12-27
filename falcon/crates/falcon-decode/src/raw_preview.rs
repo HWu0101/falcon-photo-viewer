@@ -199,9 +199,16 @@ pub(super) fn read(path: &Path, cloud: bool, indexed: bool) -> Result<Vec<u8>> {
     };
     let mut src = Source { file: &mut file, stop: admission::stop() };
     let slot = entry(path, version);
-    let result = locate(&mut src, path, version, &slot, local, choice)?;
+    let (result, dims) = locate(&mut src, path, version, &slot, local, choice)?;
     version.check(&file)?;
+    admission::camera_read(path, dims);
     Ok(result)
+}
+
+type Picture = (Vec<u8>, (u32, u32));
+
+fn located(src: &mut Source<'_>, place: Place) -> Result<Picture> {
+    Ok((load(src, place, Vec::new())?, place.dims))
 }
 
 fn locate(
@@ -211,10 +218,10 @@ fn locate(
     slot: &Entry,
     local: bool,
     choice: Option<(Place, Vec<u8>)>,
-) -> Result<Vec<u8>> {
+) -> Result<Picture> {
     let missing = "no embedded JPEG preview in raw";
     if let Some(hit) = slot.place.get() {
-        return load(src, hit.context(missing)?, Vec::new());
+        return located(src, hit.context(missing)?);
     }
     if local {
         let indexed = match choice {
@@ -228,7 +235,7 @@ fn locate(
                 if p.dims == (0, 0) || p.dims == dims {
                     if let Some(end) = crate::embedded_jpeg_end(&picture, 0) {
                         picture.truncate(end);
-                        return Ok(picture);
+                        return Ok((picture, dims));
                     }
                 }
             }
@@ -237,7 +244,7 @@ fn locate(
     let guard = slot.searching.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(hit) = slot.place.get() {
         drop(guard);
-        return load(src, hit.context(missing)?, Vec::new());
+        return located(src, hit.context(missing)?);
     }
     crate::check_zoom_stop(src.stop.as_deref())?;
     if local && cr3_view::local_stamp(path, false, version.len) == Some((version.len, version.modified)) {
@@ -247,7 +254,7 @@ fn locate(
         {
             let place = Place::new(start, picture.len() as u64, info(&picture).context(missing)?);
             let _ = slot.place.set(Some(place));
-            return Ok(picture);
+            return Ok((picture, place.dims));
         }
     }
     #[cfg(test)]
@@ -258,7 +265,7 @@ fn locate(
     version.check(src.file)?;
     let _ = slot.place.set(found);
     drop(guard);
-    load(src, found.context(missing)?, Vec::new())
+    located(src, found.context(missing)?)
 }
 
 /// Leave the reader just past the literal marker. Carry partial matches over

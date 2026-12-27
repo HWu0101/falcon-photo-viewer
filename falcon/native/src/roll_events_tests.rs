@@ -244,7 +244,7 @@ fn roll_events_the_tick_takes_the_events_in_one_place() {
     assert_eq!((app.get_toast_text().as_str(), counts_unread.get(), left.get()), ("kept", true, 0), "the notification is untouched");
 }
 
-/// Exercise the window's actual notification card, including its folder button, with both language choices.
+/// Exercise the window's actual notification card, with both language choices.
 #[test]
 fn roll_events_translate_the_card_and_keep_the_folder_names() {
     let mut rig = Rig::new();
@@ -261,9 +261,7 @@ fn roll_events_translate_the_card_and_keep_the_folder_names() {
     assert_eq!(show(entered()).as_str(), "Now in Trip › B");
     crate::i18n::use_test_pack("zh-CN", "none", include_str!("../translations/zh-CN.json"));
     assert_eq!(show(entered()).as_str(), "已进入 Trip › B");
-    assert_eq!(show(WindowEvent::EndOfList).as_str(), "已到此文件夹末尾。在文件夹面板中显示同级文件夹即可继续浏览。");
-    assert!(rig.app.get_toast_folders());
+    assert_eq!(show(WindowEvent::EndOfList).as_str(), "已进入 Trip › B", "no advice to extend the list");
     assert_eq!(show(WindowEvent::WriteHeld { action: WriteAction::Files }).as_str(), "暂时无法移动从图库打开的照片");
-    assert!(!rig.app.get_toast_folders());
     crate::i18n::use_english();
 }

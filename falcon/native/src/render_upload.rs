@@ -780,9 +780,12 @@ pub(crate) fn step_upload_drain(
                 let bytes = r.w as u64 * r.h as u64 * 4;
                 let Some(shot) = crate::identity::live_id(at) else { continue };
                 let mut tiles = roi_tiles.borrow_mut();
+                // At deep zoom even the next tile can be less than 0.004 of the photo
+                // away. Do not let its upload replace the tile under the viewport.
+                let eps = if compare.get() { ROI_EPS } else { f32::EPSILON };
                 let same_rect = |t: &RoiTile| t.id == shot && t.turns == r.turns
-                    && (t.u0 - r.u0).abs() < 0.004 && (t.v0 - r.v0).abs() < 0.004
-                    && (t.u1 - r.u1).abs() < 0.004 && (t.v1 - r.v1).abs() < 0.004;
+                    && (t.u0 - r.u0).abs() < eps && (t.v0 - r.v0).abs() < eps
+                    && (t.u1 - r.u1).abs() < eps && (t.v1 - r.v1).abs() < eps;
                 let format = crate::roi::TileFormat { raw: r.crop.key.raw, sampling: r.sampling, source_dims: r.source_dims,
                     colour: support::cm_bake_key_of(r.gamut.to_i32(), r.prof_gen) };
                 if tiles.iter().any(|t| same_rect(t) && t.format.raw == format.raw

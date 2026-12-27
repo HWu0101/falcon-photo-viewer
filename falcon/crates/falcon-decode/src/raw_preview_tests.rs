@@ -96,7 +96,13 @@ fn tiff(at: u32, sizes: &[(u32, u32)], winner: usize) {
     }
     reads();
     let input = admission::Input::open(&raw.0).unwrap();
-    let bytes = admission::run(raw.path(), input, Arc::default(), || raw.picture());
+    // Reporting only a cached search winner would miss an indexed JPEG.
+    let bytes = admission::run(raw.path(), input, Arc::default(), || {
+        let picture = raw.picture();
+        assert_eq!(admission::camera_dimensions(), Some(sizes[winner]));
+        picture
+    });
+    assert!(admission::camera_dimensions().is_none());
     assert_eq!(bytes, *expected);
     only(end, start, expected.len());
 }

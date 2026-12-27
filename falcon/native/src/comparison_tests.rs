@@ -19,15 +19,14 @@ fn camera_consumer_compare_each_half_waits_for_its_own_browsing_frame() {
         &app, &camera, r.shots.len(), 9, &r.shots, &r.compare, &r.a_idx, &r.b_idx, &r.detail, &r.fast, &r.det_failed,
         &r.fast_failed, &r.ratings, &r.marks, &r.half_a, &r.half_b, |_, _| Some(1.5),
     );
-    let src = Default::default();
+    let roi = crate::RoiZoom::new();
     let requested = Default::default();
-    let raw_src = Default::default();
     let (tx, _rx) = std::sync::mpsc::channel();
     let rot = crate::RotState::new(false);
     let badge = || {
         crate::comparison::step_compare_zoom(
             &app, r.shots.len(), 9, &r.shots, &r.compare, &r.a_idx, &r.b_idx, &r.half_a,
-            &r.half_b, &src, &requested, &tx, &rot, 8192, &r.detail, &r.det_failed, &raw_src,
+            &r.half_b, &roi, &requested, &tx, &rot, 8192, &r.detail, &r.det_failed,
         );
         (app.get_cmp_detail_live(), app.get_cmp_detail_pending(), app.get_cmp_detail_failed())
     };
@@ -475,8 +474,7 @@ fn the_compare_zoom_readout_claims_nothing_while_a_half_is_loading() {
     app.set_zoom(1.0);
     hover(&app, 600.0, 300.0); // run the layout so `stage-w`/`stage-h` (out properties) are real
     assert!(app.get_stage_w() > 100.0 && app.get_stage_h() > 100.0, "the stage has a size");
-    let roi_src: std::cell::RefCell<crate::roi::SourceDims> =
-        std::cell::RefCell::new(crate::roi::SourceDims::new());
+    let roi = crate::RoiZoom::new();
     let dims_req: std::cell::RefCell<std::collections::HashSet<usize>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
     let (tx, _rx) = std::sync::mpsc::channel::<(usize, u64)>();
@@ -486,7 +484,7 @@ fn the_compare_zoom_readout_claims_nothing_while_a_half_is_loading() {
     let zoom = |gen: u64| {
         crate::comparison::step_compare_zoom(
             &app, r.shots.len(), gen, &r.shots, &r.compare, &r.a_idx, &r.b_idx, &r.half_a,
-            &r.half_b, &roi_src, &dims_req, &tx, &rot, 8192, &r.detail, &dfail, &Default::default(),
+            &r.half_b, &roi, &dims_req, &tx, &rot, 8192, &r.detail, &dfail,
         );
     };
 
@@ -497,7 +495,7 @@ fn the_compare_zoom_readout_claims_nothing_while_a_half_is_loading() {
         &app, &crate::camera_view::CameraViews::default(), r.shots.len(), 1, &r.shots, &r.compare, &r.a_idx, &r.b_idx, &r.detail, &r.fast, &r.det_failed, &r.fast_failed,
         &r.ratings, &r.marks, &r.half_a, &r.half_b, |_, _| None,
     );
-    roi_src.borrow_mut().insert(10, (3000, 2000));
+    roi.src.borrow_mut().insert(10, (3000, 2000));
     zoom(1);
     assert!(app.get_cmp_zoom_pct_valid(), "its own frame + a landed probe = a real percentage");
     assert!(app.get_cmp_zoom_pct() > 0 && app.get_cmp_zoom_pct() < 100, "fit is below 1:1 here");
@@ -511,7 +509,7 @@ fn the_compare_zoom_readout_claims_nothing_while_a_half_is_loading() {
         &app, &crate::camera_view::CameraViews::default(), r.shots.len(), 1, &r.shots, &r.compare, &r.a_idx, &r.b_idx, &r.detail, &r.fast, &r.det_failed, &r.fast_failed,
         &r.ratings, &r.marks, &r.half_a, &r.half_b, |_, _| None,
     );
-    roi_src.borrow_mut().insert(11, (2000, 3000));
+    roi.src.borrow_mut().insert(11, (2000, 3000));
     zoom(1);
     assert!(app.get_cmp_loading_a(), "the half really is in the loading window");
     assert!(
@@ -526,7 +524,7 @@ fn the_compare_zoom_readout_claims_nothing_while_a_half_is_loading() {
         &app, &crate::camera_view::CameraViews::default(), r.shots.len(), 1, &r.shots, &r.compare, &r.a_idx, &r.b_idx, &r.detail, &r.fast, &r.det_failed, &r.fast_failed,
         &r.ratings, &r.marks, &r.half_a, &r.half_b, |_, _| None,
     );
-    roi_src.borrow_mut().insert(11, (24, 36));
+    roi.src.borrow_mut().insert(11, (24, 36));
     app.set_zoom(12.0);
     zoom(1);
     assert!(app.get_cmp_zoom_pct_valid());
@@ -547,7 +545,7 @@ fn the_compare_zoom_readout_claims_nothing_while_a_half_is_loading() {
     // (4) v0.8.126 (audit N5): a shot with a finished file is KNOWABLE even before the probe
     //     lands, because the 1:1 handler reads its header synchronously. Dimming there said "this
     //     cannot act here" about a control that can.
-    roi_src.borrow_mut().clear();
+    roi.src.borrow_mut().clear();
     zoom(1);
     assert!(app.get_cmp_one_to_one_known(), "an ordinary JPEG pair is never dimmed");
 
@@ -559,18 +557,8 @@ fn the_compare_zoom_readout_claims_nothing_while_a_half_is_loading() {
     assert!(app.get_cmp_detail_failed(), "a decode that has given up is publishable here now");
 }
 
-/// ── Lane Z (glass trial, 13 November 2026) — **A RAW-ONLY A/B HALF SHOWS ITS TRUE ZOOM RATIO.** ──
-///
-/// The single view's fix (`a_raw_only_shot_shows_its_true_zoom_ratio_and_claims_1_1_only_over_a_full_size_frame`)
-/// on the Compare bar. A half whose picture is its RAW has no header dims, so the bar showed "—"
-/// whenever its frame was capped or loading, and otherwise measured the frame itself — in Preview
-/// mode the RAW's ~1600 px embedded preview, so a wrong number with "Focus 1:1" available over an
-/// upscaled preview. Now the RAW's developed size is the divisor and the 1:1 claim needs a frame that
-/// carries it. The 1:1 CONTROL's availability (`known`) is untouched: the action still reads the
-/// header only.
-///
-/// L28 — REDDENED BY: dropping `.or(raw_dev…)` from `step_compare_zoom` (row 1 reads the preview's
-/// percentage), or `full_res = true` there (row 1 claims full resolution over the preview).
+/// A RAW preview can be zoomed to 100% of the photograph once its developed
+/// dimensions arrive. Only a full-size picture earns the full-resolution claim.
 #[test]
 fn a_raw_only_compare_half_shows_its_true_zoom_ratio() {
     let app = boot();
@@ -585,8 +573,7 @@ fn a_raw_only_compare_half_shows_its_true_zoom_ratio() {
     app.set_compare(true);
     app.set_cmp_focus(0);
     hover(&app, 600.0, 300.0); // run the layout so `stage-w`/`stage-h` (out properties) are real
-    let roi_src: std::cell::RefCell<crate::roi::SourceDims> = Default::default();
-    let raw_src: std::cell::RefCell<std::collections::HashMap<usize, (u32, u32)>> = Default::default();
+    let roi = crate::RoiZoom::new();
     let dims_req: std::cell::RefCell<std::collections::HashSet<usize>> = Default::default();
     let (tx, _rx) = std::sync::mpsc::channel::<(usize, u64)>();
     let rot = crate::support::RotState::new(false);
@@ -600,7 +587,7 @@ fn a_raw_only_compare_half_shows_its_true_zoom_ratio() {
     let zoom = |r: &CmpRig| {
         crate::comparison::step_compare_zoom(
             &app, r.shots.len(), 1, &r.shots, &r.compare, &r.a_idx, &r.b_idx, &r.half_a,
-            &r.half_b, &roi_src, &dims_req, &tx, &rot, 8192, &r.detail, &dfail, &raw_src,
+            &r.half_b, &roi, &dims_req, &tx, &rot, 8192, &r.detail, &dfail,
         );
     };
     // The focused half's fit box, the arithmetic the step runs.
@@ -617,13 +604,13 @@ fn a_raw_only_compare_half_shows_its_true_zoom_ratio() {
     r.detail.borrow_mut().insert(12, frame(1600, 1067));
     feed(&r);
     app.set_zoom(4.0);
-    raw_src.borrow_mut().insert(12, (6024, 4016));
+    roi.raw_src.borrow_mut().insert(12, (6024, 4016));
     zoom(&r);
     assert!(app.get_cmp_zoom_pct_valid());
     assert_ne!(pct(6024.0), pct(1600.0), "the two divisors must be distinguishable at this zoom");
     assert_eq!(app.get_cmp_zoom_pct(), pct(6024.0), "measured against the photograph, not its preview");
     assert!(!app.get_cmp_zoom_full_res(), "an upscaled preview does not carry the photograph");
-    assert!(!app.get_cmp_one_to_one_known(), "the 1:1 action still reads the header only: unchanged");
+    assert!(app.get_cmp_one_to_one_known(), "the developed size is enough to target 1:1");
 
     // (2) …a full-size frame of the same RAW carries it.
     r.detail.borrow_mut().insert(12, frame(6024, 4016));
@@ -634,14 +621,14 @@ fn a_raw_only_compare_half_shows_its_true_zoom_ratio() {
 
     // (2b) R1: a RAW whose developed long side IS the decode limit (8192), in this half's own detail
     //      frame of that size, carries it (it read "Zoomed 100%")...
-    raw_src.borrow_mut().insert(12, (8192, 5461));
+    roi.raw_src.borrow_mut().insert(12, (8192, 5461));
     r.detail.borrow_mut().insert(12, frame(8192, 5461));
     feed(&r);
     zoom(&r);
     assert_eq!(app.get_cmp_zoom_pct(), pct(8192.0));
     assert!(app.get_cmp_zoom_full_res(), "a frame carrying the RAW's own size at the limit is 1:1");
     // ...while the same capped frame from a LARGER RAW does not.
-    raw_src.borrow_mut().insert(12, (9504, 6336));
+    roi.raw_src.borrow_mut().insert(12, (9504, 6336));
     zoom(&r);
     assert_eq!(app.get_cmp_zoom_pct(), pct(9504.0), "the developed size, not the capped frame's");
     assert!(!app.get_cmp_zoom_full_res(), "a capped frame is not 1:1 with a larger photograph");
@@ -650,11 +637,76 @@ fn a_raw_only_compare_half_shows_its_true_zoom_ratio() {
     r.a_idx.set(10);
     r.detail.borrow_mut().insert(10, frame(3000, 2000));
     feed(&r);
-    roi_src.borrow_mut().insert(10, (3000, 2000));
-    raw_src.borrow_mut().insert(10, (9000, 6000)); // never read for a shot with a finished file
+    roi.src.borrow_mut().insert(10, (3000, 2000));
+    roi.raw_src.borrow_mut().insert(10, (9000, 6000)); // never read for a shot with a finished file
     zoom(&r);
     assert_eq!(app.get_cmp_zoom_pct(), pct(3000.0));
     assert!(app.get_cmp_zoom_full_res());
+}
+
+#[test]
+fn compare_one_to_one_uses_the_rotated_raw_on_the_focused_half() {
+    let app = boot();
+    app.set_compare(true);
+    app.set_cmp_focus(1);
+    app.set_zoom(1.0);
+    hover(&app, 600.0, 300.0);
+    let mut r = cmp_rig(2);
+    r.shots[1].has_raw = true;
+    r.shots[1].has_jpg = false;
+    r.shots[1].raw = Some("B.CR3".into());
+    r.shots[1].jpg = None;
+    let state = super::State::new();
+    state.compare.set(true);
+    state.cmp_b_idx.set(1);
+    let roi = crate::RoiZoom::new();
+    let rot = crate::RotState::new(true);
+    rot.note_base_from(1, 1, true);
+    let requested = Default::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let readout = |generation| super::step_compare_zoom(
+        &app, 2, generation, &r.shots, &state.compare, &state.cmp_a_idx, &state.cmp_b_idx,
+        &state.cmp_half_a, &state.cmp_half_b, &roi, &requested, &tx, &rot, 8192,
+        &r.detail, &r.det_failed,
+    );
+    let click = |generation| super::apply_one_to_one(
+        &app, &state, &r.shots, generation, &roi, &rot, std::time::Instant::now(),
+    );
+    r.detail.borrow_mut().insert(0, frame(900, 600));
+    r.detail.borrow_mut().insert(1, frame(400, 600));
+    super::step_compare_feed(
+        &app, &crate::camera_view::CameraViews::default(), 2, 7, &r.shots, &state.compare,
+        &state.cmp_a_idx, &state.cmp_b_idx, &r.detail, &r.fast, &r.det_failed, &r.fast_failed,
+        &r.ratings, &r.marks, &state.cmp_half_a, &state.cmp_half_b, |_, _| None,
+    );
+
+    // The other half's header, a mismatched finished-file size and an embedded
+    // preview below the cap cannot establish B's developed size.
+    roi.src.borrow_mut().insert(0, (900, 600));
+    roi.src.borrow_mut().insert(1, (600, 400));
+    readout(7);
+    assert_eq!(rx.try_recv().unwrap(), (1, 7));
+    assert!(!app.get_cmp_one_to_one_known() && !app.get_cmp_zoom_pct_valid());
+    assert!(!click(7));
+    assert_eq!(app.get_zoom(), 1.0);
+
+    roi.raw_src.borrow_mut().insert(1, (3000, 2000));
+    readout(7);
+    assert!(app.get_cmp_one_to_one_known() && app.get_cmp_zoom_pct_valid());
+    app.set_cmp_pan_fx(0.4);
+    app.set_cmp_pan_fy(-0.3);
+    assert!(click(7));
+    let fit = ((app.get_stage_w() - 2.0) / 2.0).min(app.get_stage_h() * 2.0 / 3.0);
+    assert!((app.get_zoom() * fit * app.window().scale_factor() - 2000.0).abs() < 0.01);
+    assert_eq!((app.get_cmp_pan_fx(), app.get_cmp_pan_fy()), (0.0, 0.0));
+    readout(7);
+    assert_eq!(app.get_cmp_zoom_pct(), 100);
+    assert!(!app.get_cmp_zoom_full_res(), "100% cannot add resolution to the embedded preview");
+
+    // A retained box from a different folder must not size the next shot.
+    readout(8);
+    assert!(!app.get_cmp_one_to_one_known() && !app.get_cmp_zoom_pct_valid());
+    assert!(!click(8));
 }
 
 /// v0.8.160 (Y2, completing B1c/Q24) - **THE SAME-SHOT WARNING IS PUBLISHED BY THE SHIPPED FEED,

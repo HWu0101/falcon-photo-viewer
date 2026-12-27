@@ -48,7 +48,7 @@ pub(crate) enum FileJob {
     /// person is waiting for the photo until it lands (R17).
     Recover { seq: u64, dir: String, name: String, plural: bool, outcome: Arc<OnceLock<DeleteOutcome>>, not_in_bin: Vec<PathBuf>, nav_at_press: u64, seats: Vec<CompareSeat>, waited: Waited },
     /// `subject` is what it says it brought back (`support::moved_subject`).
-    UndoMove { seq: u64, dir: String, pairs: Vec<(PathBuf, PathBuf)>, subject: String },
+    UndoMove { seq: u64, dir: String, pairs: Vec<(PathBuf, PathBuf)>, subject: String, tracking: support::MoveTracking },
 }
 
 /// R22, R24: the photos of a press that skip the bin, and where the dialog said they go.
@@ -76,8 +76,9 @@ pub(crate) enum FileDone {
     /// `failed` is how many of its files didn't come back.
     Recover { seq: u64, dir: String, files: Vec<PathBuf>, recovered: usize, failed: usize, msg: Option<String>, nav_at_press: u64, seats: Vec<CompareSeat>, waited: Waited },
     /// `severity`: a failed photo is an error, and one with nothing skipped or left behind is clean (R48).
-    /// `back`: the photo files it was asked to bring back, for the blue edge (R46).
-    UndoMove { seq: u64, dir: String, msg: String, severity: support::OpSeverity, back: Vec<PathBuf> },
+    /// `back`: the photo files actually restored, for the blue edge (R46).
+    /// `lost`: shot names whose parked steps must never reach a replacement.
+    UndoMove { seq: u64, dir: String, msg: String, severity: support::OpSeverity, back: Vec<PathBuf>, lost: HashSet<String>, retry: Option<Box<support::MoveRecord>> },
     /// R15: a job panicked. Its photos are still on disk or in the bin, so the reread tells the truth.
     Crashed { seq: u64, dir: String },
 }
@@ -398,8 +399,8 @@ pub(crate) trait FileIo {
         (recovered, msg)
     }
 
-    fn undo_moves(&self, pairs: &[(PathBuf, PathBuf)]) -> (usize, usize, usize, usize) {
-        support::undo_moves(pairs)
+    fn undo_moves(&self, pairs: &[(PathBuf, PathBuf)], tracking: &mut support::MoveTracking, lost: &mut HashMap<PathBuf, String>) -> (usize, usize, usize, usize) {
+        support::restore_moves(pairs, tracking, lost)
     }
 
     /// R14: one listing of the bin, for all it's asked about: which of those files aren't in it. If it
@@ -436,7 +437,7 @@ pub(crate) fn run_job(job: FileJob, io: &impl FileIo) -> FileDone {
     match job {
         FileJob::Delete { seq, dir, targets, for_good, outcome } => run_delete(io, seq, dir, &targets, &for_good, &outcome),
         FileJob::Recover { seq, dir, name, plural, outcome, not_in_bin, nav_at_press, seats, waited } => run_recover(io, seq, dir, &name, plural, &outcome, &not_in_bin, nav_at_press, seats, waited),
-        FileJob::UndoMove { seq, dir, pairs, subject } => run_undo_move(io, seq, dir, &pairs, &subject),
+        FileJob::UndoMove { seq, dir, pairs, subject, tracking } => run_undo_move(io, seq, dir, pairs, subject, tracking),
     }
 }
 
@@ -669,28 +670,45 @@ fn run_recover(io: &impl FileIo, seq: u64, dir: String, name: &str, plural: bool
     FileDone::Recover { seq, dir, files: sent.files.clone(), recovered, failed, msg: Some(msg), nav_at_press, seats, waited }
 }
 
-fn run_undo_move(io: &impl FileIo, seq: u64, dir: String, pairs: &[(PathBuf, PathBuf)], subject: &str) -> FileDone {
+fn run_undo_move(io: &impl FileIo, seq: u64, dir: String, mut pairs: Vec<(PathBuf, PathBuf)>, subject: String, mut tracking: support::MoveTracking) -> FileDone {
     // Fix round 1 (1 November, CS-26): photos first, then their XMP sidecars; the counts
     // are photo files, `side_not` the sidecars that could not come back.
-    let (ok, sk, fail, side_not) = io.undo_moves(pairs);
+    let mut lost = HashMap::new();
+    let (ok, sk, fail, side_not) = io.undo_moves(&pairs, &mut tracking, &mut lost);
+    // A sidecar-only retry has no photos to count. Report the files that actually
+    // came back instead of saying zero on success.
+    let restored = if ok + sk + fail == 0 { pairs.len().saturating_sub(side_not) } else { ok };
     // Every file back says it in photos, the owner's approved words. Anything that didn't come back is in
     // files, because that's what was counted.
     let msg = if (sk, fail, side_not) == (0, 0, 0) && !subject.is_empty() {
-        platform::brought_back_text(subject)
+        platform::brought_back_text(&subject)
     } else {
         format!(
             "{}{}{}{}",
             // Language packs (round 2): whole counted messages ("file(s)" for every count).
-            tr_plural!(ok, "Undid — restored {n} file(s) to the folder", "Undid — restored {n} file(s) to the folder"),
+            tr_plural!(restored, "Undid — restored {n} file(s) to the folder", "Undid — restored {n} file(s) to the folder"),
             support::clause_skipped(sk),
             support::clause_side_files(side_not, support::SideVerb::Restored),
             support::clause_failed(fail)
         )
     };
-    // R46: its photos, for the blue edge. A side file isn't a photo, and one that didn't come back isn't in
-    // the list the landing reads them against.
-    let back = pairs.iter().filter(|(from, _)| !support::is_side_file(from)).map(|(from, _)| from.clone()).collect();
-    FileDone::UndoMove { seq, dir, msg, severity: support::OpSeverity::of_result(fail, sk + side_not), back }
+    // Never point at a new occupant of the old name. Only the files left behind go on the
+    // original move's next attempt. A smaller retry uses the existing counted result.
+    let mut back = Vec::with_capacity(ok);
+    let total = pairs.len();
+    pairs.retain(|(from, _)| {
+        let pending = tracking.pending(from);
+        if !pending && !support::is_side_file(from) && !lost.contains_key(from) {
+            back.push(from.clone());
+        }
+        pending
+    });
+    let retry = (!pairs.is_empty()).then(|| Box::new(support::MoveRecord {
+        folder: dir.clone(), seq, steps: Vec::new(),
+        subject: if pairs.len() == total { subject } else { String::new() },
+        pairs, tracking,
+    }));
+    FileDone::UndoMove { seq, dir, msg, severity: support::OpSeverity::of_result(fail, sk + side_not), back, lost: lost.into_values().collect(), retry }
 }
 
 /// What a delete's handler stashes, after its gates and identity checks, for the tick's drain. One tick
@@ -774,7 +792,7 @@ pub(crate) fn press_undo_move(history: &RefCell<FileHistory>, queue: &FileQueue,
     let Some(rec) = hist.take_move(seq) else { return false };
     hist.start_return(seq, rec.steps);
     queue.push(
-        FileJob::UndoMove { seq, dir: rec.folder, pairs: rec.pairs, subject: rec.subject },
+        FileJob::UndoMove { seq, dir: rec.folder, pairs: rec.pairs, subject: rec.subject, tracking: rec.tracking },
         Some(Waited { seq, pressed: now, text: i18n::tr("Undoing move…").to_string() }),
     );
     true
@@ -876,8 +894,9 @@ pub(crate) fn fold_file_done(done: FileDone, to: &FoldTo, now: Instant) {
                 }
             }
         }
-        FileDone::UndoMove { seq, dir, msg, severity, back } => {
-            to.history.borrow_mut().send_back(seq);
+        FileDone::UndoMove { seq, dir, msg, severity, back, lost, retry } => {
+            let can_retry = retry.is_some();
+            to.history.borrow_mut().finish_return(seq, retry, &lost);
             // R46: the person brought these back, so the blue edge may point at them if they land off what
             // the strip or the grid shows. Read at the landing that lists them.
             to.history.borrow_mut().brought_back.extend(back);
@@ -888,10 +907,10 @@ pub(crate) fn fold_file_done(done: FileDone, to: &FoldTo, now: Instant) {
             // undo's toast read "Undid — restored 12 file(s) to the folder" beside a "Show" that opened
             // ./Rejected — where none of the restored files are — and the same wrong target was baked
             // permanently into the events-panel row. Kind 3 reveals the shoot folder
-            // (operation_notices::result_reveal_path). It also stops the row offering "Undo": `undoable` requires kind
-            // 1, and an undo has no move of its own to take back.
+            // (operation_notices::result_reveal_path). A partial result offers the original
+            // move again, gated by its own folder like the first offer.
             let result = (msg, severity, 3, Some(dir.clone()));
-            to.pending.borrow_mut().push(operation_notices::op_result_notification(result, &dir, false, None, now));
+            to.pending.borrow_mut().push(operation_notices::op_result_notification(result, &dir, can_retry, can_retry.then_some(seq), now));
         }
         FileDone::Crashed { seq, dir } => {
             // R15: a delete's record goes, as nothing is known about it. A Recover's or an Undo move's
@@ -1556,6 +1575,186 @@ mod tests {
         }
     }
 
+    fn moved_pair(dir: &GeneratedFolder) -> support::MoveRecord {
+        let shots = [dir.pair("ANT")];
+        let pairs = support::export_marked(&dir.0, &shots, &[support::MARK_REJECT], support::MARK_REJECT,
+            "Rejected", true, support::CopyContent::Both, &AtomicBool::new(false), false).8;
+        assert_eq!(pairs.len(), 4);
+        support::MoveRecord {
+            folder: dir.0.display().to_string(), seq: 7, steps: Vec::new(),
+            tracking: support::MoveTracking::capture(&shots, &pairs), subject: support::moved_subject(&shots, &pairs), pairs,
+        }
+    }
+
+    #[test]
+    fn undo_move_keeps_each_sidecar_with_its_own_file_when_a_name_is_taken() {
+        for (taken, held, returned, side) in [
+            ("ANT.CR3", "ANT.xmp", "ANT.JPG", "ANT.JPG.xmp"),
+            ("ANT.JPG", "ANT.JPG.xmp", "ANT.CR3", "ANT.xmp"),
+        ] {
+            let dir = GeneratedFolder::new("undo_collision");
+            let mut moved = moved_pair(&dir);
+            std::fs::write(dir.0.join(taken), b"different photo").unwrap();
+            let counts = support::restore_moves(&moved.pairs, &mut moved.tracking, &mut HashMap::new());
+            assert_eq!(std::fs::read(dir.0.join(taken)).unwrap(), b"different photo");
+            assert!(!dir.0.join(held).exists(), "don't give the new occupant the old photo's XMP");
+            assert_eq!(std::fs::read(dir.0.join("Rejected").join(held)).unwrap(), b"<x/>");
+            assert_eq!(std::fs::read(dir.0.join(returned)).unwrap(), b"generated");
+            assert_eq!(std::fs::read(dir.0.join(side)).unwrap(), b"<x/>");
+            assert_eq!(counts, (1, 1, 0, 1));
+        }
+    }
+
+    #[test]
+    fn undo_move_can_retry_only_the_files_left_behind_in_the_original_folder() {
+        for blocker in ["ANT.CR3", "ANT.CR3.part"] {
+            let dir = GeneratedFolder::new("undo_retry");
+            let mut moved = moved_pair(&dir);
+            let folder = moved.folder.clone();
+            moved.steps.push(support::ParkedStep {
+                key: crate::identity::ReviewKey::new(crate::identity::FolderIx::of(&folder), "ANT"),
+                seq: 6, entry: support::ParkedEntry::Cull { rating: 2, mark: 0 },
+            });
+            let blocked = dir.file(blocker);
+            let history = RefCell::new(FileHistory::default());
+            history.borrow_mut().push_move(moved);
+            let queue = FileQueue::new();
+            let to = FoldTo {
+                history: &history, pending: &RefCell::default(),
+                landing_name: &RefCell::default(), reread: &RefCell::default(),
+            };
+            let undo = || {
+                assert!(press_undo_move(&history, &queue, 7, Instant::now()));
+                assert!(!history.borrow().move_live(7, &folder));
+                until_quiet(&queue);
+                let mut done = queue.take_results();
+                assert_eq!(done.len(), 1);
+                fold_file_done(done.pop().unwrap(), &to, Instant::now());
+            };
+            undo();
+            assert_eq!(history.borrow().move_arm(&folder), Some((folder.as_str(), 2, 7)));
+            assert!(!history.borrow().move_live(7, "other folder"));
+            assert!(history.borrow().returning.is_empty());
+            assert_eq!(history.borrow().brought_back, [dir.0.join("ANT.JPG")]);
+            assert!(to.pending.borrow()[0].undoable);
+            assert_eq!(to.pending.borrow()[0].seq, Some(7));
+            assert_eq!(to.pending.borrow()[0].dir, folder);
+            assert!(!dir.0.join("ANT.xmp").exists());
+            std::fs::remove_file(blocked).unwrap();
+            undo();
+            assert!(history.borrow().move_arm(&folder).is_none());
+            assert_eq!(history.borrow().returning[0].seq, 6);
+            assert!(!to.pending.borrow()[1].undoable);
+            assert_eq!(std::fs::read(dir.0.join("ANT.CR3")).unwrap(), b"generated");
+            assert_eq!(std::fs::read(dir.0.join("ANT.xmp")).unwrap(), b"<x/>");
+        }
+    }
+
+    #[test]
+    fn undo_move_retires_missing_or_changed_members_and_reaches_the_previous_action() {
+        for member in ["ANT.CR3", "ANT.xmp"] {
+            for changed in [false, true] {
+                let dir = GeneratedFolder::new("undo_retired");
+                let mut moved = moved_pair(&dir);
+                let folder = moved.folder.clone();
+                moved.steps.push(support::ParkedStep {
+                    key: crate::identity::ReviewKey::new(crate::identity::FolderIx::of(&folder), "ANT"),
+                    seq: 6, entry: support::ParkedEntry::Cull { rating: 2, mark: 0 },
+                });
+                let source = dir.0.join("Rejected").join(member);
+                if changed {
+                    std::fs::write(&source, b"replacement").unwrap();
+                } else {
+                    std::fs::remove_file(&source).unwrap();
+                }
+                let photo_lost = member == "ANT.CR3";
+                if photo_lost {
+                    std::fs::write(dir.0.join(member), b"unrelated").unwrap();
+                }
+                let history = RefCell::new(FileHistory::default());
+                history.borrow_mut().push_move(moved);
+                let menu = || support::live_undo_arm(Some(5), None, &folder, history.borrow().move_arm(&folder));
+                assert_eq!(menu(), Some(support::UndoArm::Move(7)));
+                let to = FoldTo {
+                    history: &history, pending: &RefCell::default(),
+                    landing_name: &RefCell::default(), reread: &RefCell::default(),
+                };
+                let queue = FileQueue::new();
+                assert!(press_undo_move(&history, &queue, 7, Instant::now()));
+                until_quiet(&queue);
+                fold_file_done(queue.take_results().pop().unwrap(), &to, Instant::now());
+                assert_eq!(menu(), Some(support::UndoArm::Stack(5)));
+                assert!(!history.borrow().move_live(7, &folder));
+                assert!(!to.pending.borrow()[0].undoable);
+                assert_eq!(to.pending.borrow()[0].seq, None);
+                assert_eq!(history.borrow().returning.len(), usize::from(!photo_lost));
+                assert_eq!(history.borrow().brought_back.contains(&dir.0.join("ANT.CR3")), !photo_lost);
+                assert!(history.borrow().brought_back.contains(&dir.0.join("ANT.JPG")));
+                assert!(!dir.0.join("ANT.xmp").exists());
+                assert_eq!(dir.0.join("Rejected/ANT.xmp").exists(), photo_lost || changed);
+                assert_eq!(source.exists(), changed);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn undo_move_renames_offline_photo_and_sidecar_after_a_lock_clears() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::{core::HSTRING, Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_OFFLINE, FILE_SHARE_READ}};
+        let dir = GeneratedFolder::new("undo_offline");
+        let mut moved = moved_pair(&dir);
+        let raw = dir.0.join("Rejected/ANT.CR3");
+        let side = dir.0.join("Rejected/ANT.xmp");
+        for path in [&raw, &side] {
+            unsafe { SetFileAttributesW(&HSTRING::from(path.as_os_str()), FILE_ATTRIBUTE_OFFLINE) }.unwrap();
+            assert!(falcon_decode::file_is_cloud_placeholder(path));
+        }
+        // Capture while offline, as the Move worker does. Deny rename but allow
+        // reading: a failed rename must not turn into a copy of the placeholder.
+        moved.tracking = support::MoveTracking::capture(&[], &moved.pairs);
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(&raw).unwrap();
+        let probe = dir.0.join("probe");
+        let claim = std::fs::File::create_new(&probe).unwrap();
+        assert!(support::transfer_claimed(&raw, &probe, claim, true).is_err());
+        assert_eq!(std::fs::metadata(&probe).unwrap().len(), 0, "failed rename never copied the offline file");
+        let FileDone::UndoMove { retry: Some(rec), back, .. } =
+            run_undo_move(&TheDisk, moved.seq, moved.folder, moved.pairs, moved.subject, moved.tracking)
+            else { panic!("locked photo must stay retryable") };
+        assert_eq!(back, [dir.0.join("ANT.JPG")]);
+        assert_eq!(rec.pairs.len(), 2);
+        assert!(!dir.0.join("ANT.CR3").exists());
+        assert!(!dir.0.join("ANT.xmp").exists());
+        drop(lock);
+        let FileDone::UndoMove { retry: None, back, .. } =
+            run_undo_move(&TheDisk, rec.seq, rec.folder, rec.pairs, rec.subject, rec.tracking)
+            else { panic!("rename must work with offline attributes") };
+        assert_eq!(back, [dir.0.join("ANT.CR3")]);
+        assert!(dir.0.join("ANT.xmp").exists());
+        assert!(!raw.exists() && !side.exists());
+    }
+
+    #[test]
+    fn undo_move_retries_a_sidecar_only_beside_the_photo_it_restored() {
+        for replaced in [false, true] {
+            let dir = GeneratedFolder::new("undo_side_retry");
+            let mut moved = moved_pair(&dir);
+            let occupied = dir.file("ANT.xmp");
+            assert_eq!(support::restore_moves(&moved.pairs, &mut moved.tracking, &mut HashMap::new()), (2, 0, 0, 1));
+            moved.pairs.retain(|(from, _)| moved.tracking.pending(from));
+            assert_eq!(moved.pairs.len(), 1);
+            std::fs::remove_file(&occupied).unwrap();
+            if replaced {
+                std::fs::write(dir.0.join("ANT.CR3"), b"a different photo").unwrap();
+            }
+            let counts = support::restore_moves(&moved.pairs, &mut moved.tracking, &mut HashMap::new());
+            assert!(!moved.tracking.pending(&occupied));
+            assert_eq!(counts, (0, 0, 0, usize::from(replaced)));
+            assert_eq!(occupied.exists(), !replaced);
+            assert_eq!(dir.0.join("Rejected/ANT.xmp").exists(), replaced);
+        }
+    }
+
     /// Only the photos named, by Falcon itself: what a press on a drive with no bin hands the job.
     fn for_good_job(dir: &Path, photos: Vec<Shot>) -> (FileDone, Arc<OnceLock<DeleteOutcome>>) {
         let outcome: Arc<OnceLock<DeleteOutcome>> = Default::default();
@@ -1774,12 +1973,12 @@ mod tests {
         struct Back(usize, usize, usize, usize);
         impl FileIo for Back {
             fn barrier(&self, _: &std::path::Path) {}
-            fn undo_moves(&self, _pairs: &[(PathBuf, PathBuf)]) -> (usize, usize, usize, usize) {
+            fn undo_moves(&self, _pairs: &[(PathBuf, PathBuf)], _tracking: &mut crate::support::MoveTracking, _lost: &mut HashMap<PathBuf, String>) -> (usize, usize, usize, usize) {
                 (self.0, self.1, self.2, self.3)
             }
         }
         let say = |subject: &str, back: Back| {
-            let job = FileJob::UndoMove { seq: 1, dir: "folder".into(), pairs: Vec::new(), subject: subject.into() };
+            let job = FileJob::UndoMove { tracking: Default::default(), seq: 1, dir: "folder".into(), pairs: Vec::new(), subject: subject.into() };
             let FileDone::UndoMove { msg, severity, .. } = run_job(job, &back) else { panic!("an undo move") };
             (msg, severity)
         };
@@ -1814,7 +2013,7 @@ mod tests {
         assert_eq!(recover(2, 0).ends_wait(), None, "clean: the person is still waiting for the photo");
         assert_eq!(recover(1, 1).ends_wait(), Some(1), "part of it: an amber row speaks");
         assert_eq!(recover(0, 2).ends_wait(), Some(1), "none of it: a red row speaks");
-        assert_eq!(FileDone::UndoMove { seq: 3, dir: String::new(), msg: String::new(), severity: support::OpSeverity::Clean, back: Vec::new() }.ends_wait(), Some(3), "Undo move has its card");
+        assert_eq!(FileDone::UndoMove { seq: 3, dir: String::new(), msg: String::new(), severity: support::OpSeverity::Clean, back: Vec::new(), lost: HashSet::new(), retry: None }.ends_wait(), Some(3), "Undo move has its card");
 
         // The job took no time, and the listing takes its time.
         let queue = FileQueue::with_runner(Box::new(|_| panic!("no job in this row")));
@@ -2074,7 +2273,7 @@ mod tests {
 
         // A selection's Recover and an Undo move, in the words the person hears.
         history.borrow_mut().push_delete(DeleteRecord::for_test("folder", "3 photos", 3, Vec::new(), 7, Vec::new()));
-        let moved = |seq| support::MoveRecord { folder: "folder".into(), pairs: Vec::new(), seq, steps: Vec::new(), subject: String::new() };
+        let moved = |seq| support::MoveRecord { tracking: Default::default(), folder: "folder".into(), pairs: Vec::new(), seq, steps: Vec::new(), subject: String::new() };
         history.borrow_mut().push_move(moved(8));
         let hold = GATES[0].1.lock().unwrap();
         queue.push(deleting(1, "HOLD"), None);

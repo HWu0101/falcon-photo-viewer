@@ -790,7 +790,7 @@ fn drain_source_dims(frame: &Frame<'_>, gen_now: u64, pumps: &'_ Pumps) {
         let roi_t = &frame.shared.render.cells.roi;
         let dims_res_rx = &pumps.dims_res_rx;
 
-        drain_dims(dims_res_rx, gen_now, &roi_t.src, &roi_t.raw_src);
+        drain_dims(dims_res_rx, gen_now, roi_t);
 }
 
 // Keep the original frame calls and their borrowed arguments together.
@@ -1116,7 +1116,7 @@ pub(crate) fn prepare_zoom(frame: &Frame<'_>, view: window_state::View<'_>, now:
         cells.use_nvjpeg.load(Ordering::Relaxed) && sources.accelerated.load(Ordering::Relaxed));
     let other = if compare && view.len > 0 {
         let other_idx = (if focus_b { cmp.cmp_a_idx.get() } else { cmp.cmp_b_idx.get() }).min(view.len - 1);
-        let dims = cells.roi.src.borrow().get(&other_idx).copied();
+        let dims = cells.roi.tile_dimensions(other_idx, view.shots.get(other_idx), raw);
         dims.filter(|&(w,h)| other_idx != idx && w.max(h) > cells.detail_cap.get()).map(|size| {
             let other_key = sources.key(other_idx, view.generation, raw && view.shots[other_idx].has_raw,
                 dst, falcon_color::custom_profile_gen());
@@ -3158,6 +3158,7 @@ pub(crate) fn detail_gamut_skip(oom: bool) -> DecodeError {
 
 pub(crate) fn start_detail(
     det_tx: &Sender<Detail>,
+    dims_res_tx: &Sender<tick::DimsAnswer>,
     shots: &Arc<Mutex<identity::LiveList>>,
     generation: &Arc<AtomicU64>,
     use_nvjpeg: &Arc<AtomicBool>,
@@ -3187,6 +3188,7 @@ pub(crate) fn start_detail(
     // uses the fast JPG tier (RAW develop is far too slow per frame).
     {
         let det_tx = det_tx.clone();
+        let dims_res_tx = dims_res_tx.clone();
         let shots = shots.clone();
         let generation = generation.clone();
         let use_nvjpeg = use_nvjpeg.clone();
@@ -3621,6 +3623,7 @@ pub(crate) fn start_detail(
                     let mut superseded = managed_superseded;
                     let mut skipped = None;
                     let mut yuv_frame: Option<falcon_nvjpeg::YuvFrame> = None;
+                    let mut source_size = None;
                     let decoded = if managed_superseded {
                         // NO chain, NO second route walk, NO checkout, NO WIC. The skip marker goes
                         // out below, past a ledger call that `support::detail_feeds_ledger` refuses.
@@ -3649,15 +3652,20 @@ pub(crate) fn start_detail(
                                 if let Some(d) = &gpu_dev {
                                     if let Ok((rgb, w, h)) = d.develop(&cfa, ddim) {
                                         used_gpu = true;
-                                        out = Some(try_downscale_rgb_to_rgba(rgb, w, h, ddim));
+                                        // GpuDeveloper scales the recommended crop, not the padded sensor.
+                                        let size = (cfa.crop_w.max(1), cfa.crop_h.max(1));
+                                        out = Some(try_downscale_rgb_to_rgba(rgb, w, h, ddim).map(|frame| (frame, size)));
                                     }
                                 }
                             }
                         } else if let Err(error) = sensor {
                             if falcon_decode::is_oom(&error) { out = Some(Err(error)); }
                         }
-                        match out.unwrap_or_else(|| prep.on_low_pool(|| falcon_decode::develop_raw_rgba(shot, ddim))) {
-                            Ok(picture) => Some(picture),
+                        match out.unwrap_or_else(|| prep.on_low_pool(|| falcon_decode::develop_raw_rgba_with_size(shot, ddim))) {
+                            Ok((picture, size)) => {
+                                source_size = Some(tick::PictureSize::Developed(size));
+                                Some(picture)
+                            }
                             Err(error) => {
                                 if falcon_decode::is_oom(&error) {
                                     log_event(&format!("full-res #{idx} memory refusal — {error:#}"));
@@ -3697,10 +3705,14 @@ pub(crate) fn start_detail(
                         let px: Option<DecodedPixels> = if want_accel {
                             match det_nv.as_mut() {
                                 Some(dec) => {
-                                    let result = job.run(|| dec.request(&mut source, shot, std::mem::take(&mut input),
-                                        CardRequest::Detail { target: ddim, yuv: yuv_ok },
-                                        || cancelled.load(Ordering::Acquire) || det_epoch.load(Ordering::Relaxed) != det_ep || jumped_away("pre-decode"),
-                                        || {}));
+                                    let result = job.run(|| {
+                                        let result = dec.request(&mut source, shot, std::mem::take(&mut input),
+                                            CardRequest::Detail { target: ddim, yuv: yuv_ok },
+                                            || cancelled.load(Ordering::Acquire) || det_epoch.load(Ordering::Relaxed) != det_ep || jumped_away("pre-decode"),
+                                            || {});
+                                        source_size = falcon_decode::admission::camera_dimensions().map(tick::PictureSize::Camera);
+                                        result
+                                    });
                                     match result {
                                         Ok(Some(pixels)) => {
                                             if shot.has_jpg {
@@ -3771,9 +3783,13 @@ pub(crate) fn start_detail(
                             // HEIC stays here with the supersession watch. Open-time check (2 November): a
                             // HEIC named `.jpg` can reach the hardware lane from the low pool until its
                             // label corrects, off this watch, so it can't abort mid-grid. Harmless.
-                            let cpu = || job.run(|| match source {
-                                Some(input) => input.cpu_detail(ddim),
-                                None => browse_frame_or_superseded(shot, ddim, true, Lane::Native),
+                            let cpu = || job.run(|| {
+                                // A card miss can hand its open JPEG to the CPU. In that case
+                                // the selected camera size came from the first read above.
+                                if let Some(input) = source { return input.cpu_detail(ddim); }
+                                let result = browse_frame_or_superseded(shot, ddim, true, Lane::Native);
+                                source_size = falcon_decode::admission::camera_dimensions().map(tick::PictureSize::Camera);
+                                result
                             });
                             let cpu = if shot.kind == SrcKind::Heic { cpu() } else { prep.on_low_pool(cpu) };
                             got = match cpu {
@@ -4026,6 +4042,13 @@ pub(crate) fn start_detail(
                                 ms.saturating_sub(xform_ms) // the un-split arms: everything but the transform
                             }
                         ));
+                        // The native crop or embedded JPEG header belongs to this exact decode,
+                        // before the graphics cap. Follow the same photo across a kept re-sort.
+                        if let Some(size) = source_size.filter(|_| det_epoch.load(Ordering::Acquire) == det_ep) {
+                            if let Some((gen, place)) = ticket.destination(g, idx) {
+                                let _ = dims_res_tx.send((place, gen, Some(size)));
+                            }
+                        }
                         let detail = Detail {
                             ticket: ticket.clone(), id: idx, gen: g, epoch: det_ep, rgba, w, h, ms, gpu: used_gpu,
                             skipped: None, yuv: yuv_frame.take().map(|f| (f, src)), base,
@@ -4349,8 +4372,8 @@ pub(crate) fn start_roi(
                                 let stop = grant.stop();
                                 let t = Instant::now();
                                 // RAW mode → develop to full-res RGB (correct colour/sharpening at 100%).
-                                // On a develop failure (corrupt RAW), fall back to the JPG so zoom still
-                                // works; keyed under `want_raw` so it won't retry-storm the broken develop.
+                                // A pair retains its finished-file fallback on a broken develop.
+                                // A RAW-only camera preview belongs exclusively to Preview mode.
                                 // G7: JPEG sources try nvJPEG FIRST (long_side=0 → native res on the
                                 // hardware unit, ~tens of ms, zero CPU-pool contention) — the all-CPU
                                 // `decode_full_rgb` (~0.5–1.5 s under fast-pool contention; the measured
@@ -4372,7 +4395,7 @@ pub(crate) fn start_roi(
                                 };
                                 let decoded = if want_raw {
                                     develop_raw_rgb_full(shot).or_else(|e| {
-                                        if falcon_decode::is_oom(&e) { return Err(e); }
+                                        if !shot.has_jpg || falcon_decode::is_oom(&e) { return Err(e); }
                                         log_event(&format!(
                                             "roi RAW develop #{id} failed ({e:?}) — falling back to JPG"
                                         ));
@@ -4582,7 +4605,8 @@ pub(crate) fn start_dims(
                         .unwrap_or(None)
                     })
                 };
-                let _ = dims_res_tx.send((id, g, dims, raw_dims));
+                let size = dims.map(tick::PictureSize::Finished).or_else(|| raw_dims.map(tick::PictureSize::Developed));
+                let _ = dims_res_tx.send((id, g, size));
             }
         });
     }

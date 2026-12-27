@@ -18,7 +18,7 @@ use crate::test_source::{block, block_from, code_lines, name_at, slint_sources};
 use crate::ui;
 
 /// Each id's glass picture (its element id), the host's own or its shell's.
-const PICTURES: [(GlassId, &str); 44] = [
+const PICTURES: [(GlassId, &str); 47] = [
     (GlassId::CompareA, "MainWindow::glassca"),
     (GlassId::CompareB, "MainWindow::glasscb"),
     (GlassId::CompareBar, "MainWindow::glasscbar"),
@@ -27,6 +27,8 @@ const PICTURES: [(GlassId, &str); 44] = [
     (GlassId::Info, "MainWindow::glassdinfo"),
     (GlassId::RightPill, "MainWindow::glassdrpill"),
     (GlassId::NoteFs, "MainWindow::glassfsnote"),
+    (GlassId::ZoomControls, "MainWindow::glasszoom"),
+    (GlassId::ZoomNavigator, "MainWindow::glassnavigator"),
     (GlassId::LibraryHeading, "RollStage::glasshead"),
     (GlassId::LibraryLine, "RollStage::glassline"),
     (GlassId::LibraryNote, "RollStage::glassdates"),
@@ -37,6 +39,7 @@ const PICTURES: [(GlassId, &str); 44] = [
     (GlassId::Speed, "MainWindow::glassspd"),
     (GlassId::Review, "MainWindow::selwrap / ReviewPanel::glasssel"),
     (GlassId::Jump, "MainWindow::selwrap / ReviewPanel::glassjump"),
+    (GlassId::RollJump, "RollJumpLayer::glassrolljump"),
     (GlassId::FoldersPanel, "MainWindow::fpwrap / FoldersPanel::glassfp"),
     (GlassId::Toast, "MainWindow::glasstoast"),
     (GlassId::Events, "MainWindow::glassev"),
@@ -67,7 +70,7 @@ const PICTURES: [(GlassId, &str); 44] = [
 ];
 
 /// Each id's surface as drawn (its element id), the rectangle its spot reports.
-const DRAWN: [(GlassId, &str); 44] = [
+const DRAWN: [(GlassId, &str); 47] = [
     (GlassId::CompareA, "MainWindow::pinlabel-a"),
     (GlassId::CompareB, "MainWindow::pinlabel-b"),
     (GlassId::CompareBar, "MainWindow::ctlbar"),
@@ -76,6 +79,8 @@ const DRAWN: [(GlassId, &str); 44] = [
     (GlassId::Info, "MainWindow::exifpanel"),
     (GlassId::RightPill, "MainWindow::grpill"),
     (GlassId::NoteFs, "MainWindow::fsnotebox"),
+    (GlassId::ZoomControls, "MainWindow::zpopup"),
+    (GlassId::ZoomNavigator, "MainWindow::znavpanel"),
     (GlassId::LibraryHeading, "RollStage::floathead"),
     (GlassId::LibraryLine, "RollStage::dateline"),
     (GlassId::LibraryNote, "RollStage::datenote"),
@@ -86,6 +91,7 @@ const DRAWN: [(GlassId, &str); 44] = [
     (GlassId::Speed, "MainWindow::spdpanel"),
     (GlassId::Review, "MainWindow::selwrap / ReviewPanel::selpanel"),
     (GlassId::Jump, "MainWindow::selwrap / PhotoJump::card"),
+    (GlassId::RollJump, "PhotoJump::card"),
     (GlassId::FoldersPanel, "MainWindow::fpwrap / FoldersPanel::fppanel"),
     (GlassId::Toast, "MainWindow::toastcard"),
     (GlassId::Events, "MainWindow::evpanel"),
@@ -125,6 +131,8 @@ fn constant(app: &ui::MainWindow, id: GlassId) -> i32 {
         GlassId::Info => g.get_info(),
         GlassId::RightPill => g.get_right_pill(),
         GlassId::NoteFs => g.get_note_fs(),
+        GlassId::ZoomControls => g.get_zoom_controls(),
+        GlassId::ZoomNavigator => g.get_zoom_navigator(),
         GlassId::LibraryHeading => g.get_library_heading(),
         GlassId::LibraryLine => g.get_library_line(),
         GlassId::LibraryNote => g.get_library_note(),
@@ -135,6 +143,7 @@ fn constant(app: &ui::MainWindow, id: GlassId) -> i32 {
         GlassId::Speed => g.get_speed(),
         GlassId::Review => g.get_review(),
         GlassId::Jump => g.get_jump(),
+        GlassId::RollJump => g.get_roll_jump(),
         GlassId::FoldersPanel => g.get_folders_panel(),
         GlassId::Toast => g.get_toast(),
         GlassId::Events => g.get_events(),
@@ -242,6 +251,16 @@ fn open(app: &ui::MainWindow, id: GlassId, at: f32) {
             flush();
             wait(400);
         }
+        GlassId::ZoomControls | GlassId::ZoomNavigator => {
+            app.set_raw_open(true);
+            app.set_photo_ready(true);
+            app.set_glass_pills(true);
+            flush();
+            if id == GlassId::ZoomControls { app.set_zoom_panel_open(true); }
+            if id == GlassId::ZoomNavigator { app.set_navigator_pinned(true); }
+            flush();
+            wait(350);
+        }
         GlassId::NoteFs => {
             // Fullscreen first: its edge clears a note's hover (`changed immersive`).
             app.set_immersive(true);
@@ -291,6 +310,14 @@ fn open(app: &ui::MainWindow, id: GlassId, at: f32) {
             app.set_roll_timeline_level(1);
             flush();
             frame(app);
+        }
+        GlassId::RollJump => {
+            app.set_library_view(true);
+            app.set_roll_bar_vis(0.1);
+            app.set_roll_jump_tiles(slint::ModelRc::new(slint::VecModel::from(vec![ui::SelTileRow::default(); 12])));
+            app.set_roll_jump_labels(slint::ModelRc::new(slint::VecModel::from(vec![slint::SharedString::from("Folder"); 12])));
+            app.set_dbg_jumplist(true);
+            app.set_dbg_jump_entry(if at > 400.0 { 3 } else { -1 });
         }
         GlassId::Settings => app.set_settings_open(true),
         GlassId::Sections => {
@@ -405,12 +432,15 @@ fn close(app: &ui::MainWindow, id: GlassId) {
     match id {
         GlassId::CompareA | GlassId::CompareB | GlassId::CompareBar | GlassId::RightPill => app.set_compare(false),
         GlassId::NoteStage | GlassId::NoteFs => app.set_cs_hover(false),
+        GlassId::ZoomControls => app.set_zoom_panel_open(false),
+        GlassId::ZoomNavigator => app.set_navigator_pinned(false),
         GlassId::Info => app.set_info_open(false),
         GlassId::LibraryHeading => app.set_roll_float_on(false),
         GlassId::LibraryLine => app.set_roll_date_progress_on(false),
         GlassId::LibraryNote => app.set_roll_putting_dates_in_order(false),
         GlassId::LibraryBar => app.set_library_view(false),
         GlassId::LibraryLevels => app.set_roll_timeline(false),
+        GlassId::RollJump => app.set_roll_bar_vis(1.0),
         GlassId::Settings => app.set_settings_open(false),
         GlassId::Sections => app.set_dbg_jumplist(false),
         GlassId::Speed => app.set_loading_open(false),
@@ -509,13 +539,14 @@ fn tree(app: &ui::MainWindow) -> Vec<ItemRc> {
 /// tooltip; the font picker and the delete-preset confirmation over the export sheet, the forget-display confirmation
 /// over Settings; the floating EXIF panels hide under a dialog; LGLASS: the Library's surfaces show together while
 /// its dates are read (in a narrow window the upper bar with them), under Settings, the toast, the notifications panel and the tooltips).
-const TOGETHER: [&[GlassId]; 17] = [
+const TOGETHER: [&[GlassId]; 18] = [
     &[
         GlassId::CompareA, GlassId::RightPill, GlassId::Settings, GlassId::Sections, GlassId::Speed, GlassId::Toast, GlassId::Events,
         GlassId::PhotoMenu, GlassId::TileMenu, GlassId::LanguageList, GlassId::SortMenu, GlassId::RowMenu, GlassId::RowList,
         GlassId::MeterTip, GlassId::Tip,
     ],
     &[GlassId::CompareA, GlassId::Info, GlassId::Settings, GlassId::Toast, GlassId::Events, GlassId::MeterTip, GlassId::Tip],
+    &[GlassId::ZoomControls, GlassId::ZoomNavigator],
     &[GlassId::NoteStage, GlassId::Info, GlassId::Preview, GlassId::Tip],
     &[GlassId::NoteFs, GlassId::Settings, GlassId::Sections, GlassId::Speed, GlassId::Toast, GlassId::Events, GlassId::MeterTip, GlassId::Tip],
     &[GlassId::Toast, GlassId::Events, GlassId::Confirm, GlassId::MeterTip, GlassId::Tip],
@@ -532,7 +563,7 @@ const TOGETHER: [&[GlassId]; 17] = [
         GlassId::Events, GlassId::MeterTip, GlassId::Tip,
     ],
     // The upper bar of a narrow window, after the bar.
-    &[GlassId::LibraryHeading, GlassId::LibraryLine, GlassId::LibraryNote, GlassId::LibraryBar, GlassId::LibraryLevels],
+    &[GlassId::LibraryHeading, GlassId::LibraryLine, GlassId::LibraryNote, GlassId::LibraryBar, GlassId::LibraryLevels, GlassId::RollJump],
     // Stage 6: the Folders panel, under the toast, the notifications panel and the tooltips.
     &[GlassId::FoldersPanel, GlassId::Toast, GlassId::Events, GlassId::MeterTip, GlassId::Tip],
     // Step 1.3, job C: the "i" stub (in A/B Compare), the Review panel, its jump list, the four floating EXIF panels.
@@ -625,7 +656,7 @@ fn a_host_reports_in_the_frame_it_mounts_and_in_the_frame_it_moves() {
             | GlassId::About => app.set_immersive(true),
             // The "i" stub and the Review panel: the window made smaller (the stub stands in the stage's corner, the panel
             // fills the window's height).
-            GlassId::InfoStub | GlassId::Review | GlassId::FoldersPanel => {
+            GlassId::InfoStub | GlassId::Review | GlassId::FoldersPanel | GlassId::ZoomControls | GlassId::ZoomNavigator => {
                 app.window().set_size(slint::LogicalSize::new(1200.0, 800.0));
                 flush();
             }

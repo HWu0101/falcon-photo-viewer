@@ -180,7 +180,7 @@ const ROI_SS_FACTOR: f32 = 2.0;    // high-VRAM zoom-tile super-sample multiple 
 const VRAM_USABLE_CAPABLE: u64 = 4_500_000_000; // ≥ this usable VRAM → full-decode tier (≈ 6–8 GB card)
 const VRAM_USABLE_HIGH: u64 = 11_000_000_000;   // ≥ this usable VRAM → super-sample tier (≈ 16 GB+ card)
 const ROI_MARGIN: f32 = 1.40; // decode a little beyond the viewport so small pans don't re-decode
-const ROI_EPS: f32 = 0.004; // tile-coverage tolerance (a tile counts as covering a rect within this)
+const ROI_EPS: f32 = 0.004; // Compare tile tolerance and upper bound on single-view crop rounding
 const ROI_TILE_BYTES: u64 = 420_000_000; // VRAM borrowed for the neighbour-tile cache
 const ROI_SETTLE_MS: u64 = 70; // re-crop this soon after a pan/zoom stops (crops are cheap)
 const RES_LIMIT_MIN: u32 = 4096; // manual full-image resolution-limit field bounds (ROI off)
@@ -1731,6 +1731,8 @@ mod progress_bars_tests; // the reading line's and the export card's bars, pictu
 #[cfg(test)]
 mod whole_pixel_slides_tests; // the Review panel, the toast and the export sheet slide in on whole screen pixels
 #[cfg(test)]
+mod zoom_navigation_tests;
+#[cfg(test)]
 mod tipgeom_tests; // v0.8.45 (Fix 2): headless tooltip centre-x geometry rig (testing backend, no GPU/event loop)
 // The interface (the `.slint` files in `native/ui/`) is its own crate, compiled once and linked here;
 // under this name `use ui::*` and `crate::ui::X` read as they did when it was `src/ui.rs`.
@@ -2689,9 +2691,8 @@ fn reset_transient_ui(
     app.set_sel_ctx_idx(-1);
     // Zoom persistence (v0.3.50) is per-burst, NOT cross-folder: a swap starts at fit. (step_bookkeeping no
     // longer resets unconditionally, so the swap must — else a zoomed view would carry into an unrelated folder.)
-    app.set_zoom(1.0);
-    app.set_pan_x(0.0);
-    app.set_pan_y(0.0);
+    inspection::reset(app);
+    app.set_zoom_fit_pct(0.0);
 }
 
 /// v0.8.15 (F1): the reasons a captured delete identity may FAIL to match the live folder at confirm time.
@@ -6310,6 +6311,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     window_render::start_detail(
         &det_tx,
+        &dims_res_tx,
         &shots,
         &generation,
         &use_nvjpeg,

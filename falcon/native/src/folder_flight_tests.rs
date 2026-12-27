@@ -116,6 +116,7 @@ impl Drop for Samples {
 struct SharpWorker {
     requests: Sender<crate::photo_flight::SharpRequest>,
     decoded: Receiver<Detail>,
+    dimensions: Receiver<tick::DimsAnswer>,
     busy: Arc<AtomicBool>,
 }
 
@@ -127,10 +128,11 @@ impl SharpWorker {
     fn with_card(rig: &Rig, card: Option<falcon_nvjpeg::NvjpegContext>) -> Self {
         let (requests, req_rx) = channel();
         let (det_tx, decoded) = channel();
+        let (dims_tx, dimensions) = channel();
         let (derive_tx, _) = sync_channel(1);
         let busy = Arc::new(AtomicBool::new(false));
         window_render::start_detail(
-            &det_tx, &rig.shots, rig.memory.generation(),
+            &det_tx, &dims_tx, &rig.shots, rig.memory.generation(),
             &Arc::new(AtomicBool::new(card.is_some())), &rig.raw,
             &meta::PerShotMeta::new(rig.list().len()), &rig.detail_epoch,
             &busy, &Arc::new(AtomicBool::new(false)), &rig.detail_dim, &rig.output,
@@ -139,7 +141,7 @@ impl SharpWorker {
             &derive_tx, &rig.scrub_dim, &Arc::new(AtomicBool::new(false)),
             &rig.film, card, 1, req_rx,
         );
-        Self { requests, decoded, busy }
+        Self { requests, decoded, dimensions, busy }
     }
 
     fn request(&self, rig: &Rig) {

@@ -100,6 +100,12 @@ impl State {
         in_flight(app, &self.scans.resolving, &self.scans.scan_id)
     }
 
+    // An explicit reopen reads the current folder with its photo still on
+    // screen. It deliberately has no scanning overlay or ordinary input hold.
+    pub(crate) fn reopening_for_crumb(&self) -> bool {
+        self.scans.reopen_pending.borrow().holds_crumb(self.scans.scan_id.load(Ordering::Relaxed), Instant::now())
+    }
+
     pub(crate) fn take_out_action(&self) -> &dyn Fn(file_queue::TakeOut) {
         &*self.actions.take_out
     }
@@ -133,6 +139,8 @@ impl Shared {
 
 #[path = "front_nav.rs"]
 pub(crate) mod front_nav;
+#[path = "folder_edges.rs"]
+pub(crate) mod folder_edges;
 
 pub(crate) fn publish_landing(app: &MainWindow, dir: &Path, front_page: bool) {
     let (path, name) = if front_page {
@@ -262,6 +270,9 @@ impl FolderMemory {
 
 pub(crate) struct Scans {
     resolving: Rc<Cell<Option<u64>>>,
+    // Only the failed request can hand its retained partial folder to the reread.
+    // Every explicit open, including a Library open, changes scan_id immediately.
+    recovering: Rc<Cell<Option<u64>>>,
     final_taken: Cell<Option<u64>>,
     pub(crate) scan_done: Arc<Mutex<Option<ScanDone>>>,
     pub(crate) early_scan: Arc<Mutex<Option<ScanDone>>>,
@@ -280,6 +291,33 @@ fn in_flight(app: &MainWindow, resolving: &Cell<Option<u64>>, scan_id: &AtomicU6
 }
 
 impl Scans {
+    fn accept_listing(
+        &self, app: &MainWindow, reread: &mut file_queue::Reread, generation: u64, pushes: u64,
+        stamps: Option<&support::ListingStamps>, holds: impl FnOnce() -> support::LandingHolds,
+    ) -> file_queue::Acceptance {
+        let recovering = self.recovering.get() == Some(self.scan_id.load(Ordering::Relaxed)) && app.get_opening_photo();
+        let mut accepted = reread.accept(generation, pushes, stamps, !app.get_front_page_folder().is_empty(), || {
+            let mut holds = holds();
+            if recovering {
+                // This listing replaces the retired scan. A step past a loading tile
+                // waits for this very list too. Keep dialogs and the welcome guide.
+                holds.opening_photo = false;
+                if app.get_opening_boundary_wait() { holds.modal_open = app.get_inspection_blocked(); }
+            }
+            holds.any()
+        });
+        if let file_queue::Acceptance::Land(done, _) = &mut accepted {
+            if recovering {
+                // After all freshness checks, promote this new listing as the final
+                // stage of the photo on screen. Its source checks, Undo, view and
+                // pending navigation belong to that photo, never the failed target.
+                done.id = self.photo_open_id.load(Ordering::Relaxed);
+                self.recovering.set(None);
+            }
+        }
+        accepted
+    }
+
     /// `State::open_in_flight` as a check that owns its cells (the work done ahead of a first use waits for the photo
     /// Falcon was started with: `window_render`, `first_use::first_photo_settled`). At a launch with a target it is true
     /// from the start, before the open itself runs.
@@ -304,7 +342,7 @@ impl Scans {
         let scan_hud = Rc::new(RefCell::new(support::ScanHudMemory::default()));
         // R3 (1 November safety round): the explicit reopen of the folder on screen scanning off-thread.
         let reopen_pending = Rc::new(RefCell::new(support::PendingReopen::default()));
-        Self { resolving: Rc::new(Cell::new(launch_target.then_some(0))), final_taken: Cell::new(None), scan_done, early_scan, photo_open_id, photo_presented, scan_id, resolved_open, scan_hud, reopen_pending, sort_reload_req }
+        Self { resolving: Rc::new(Cell::new(launch_target.then_some(0))), recovering: Rc::default(), final_taken: Cell::new(None), scan_done, early_scan, photo_open_id, photo_presented, scan_id, resolved_open, scan_hud, reopen_pending, sort_reload_req }
     }
 }
 
@@ -481,6 +519,17 @@ pub(crate) struct Startup<'a> {
 }
 
 type BeginOpen = Rc<dyn Fn(PathBuf, Option<front_nav::Trip>)>;
+
+/// Same-folder scans, including the full list after opening one photo,
+/// keep the live review. A combined list has a different save owner.
+fn replaces_blocked_review(done: &ScanDone, row: &folder_table::FolderRow, review: &review_store::ReviewStore) -> bool {
+    let leaving = match &done.library {
+        Some(ready) => ready.prepared.folders.values().any(|folder| folder.owner != row.folder),
+        None => done.dir != Path::new(&row.spelling),
+    };
+    leaving && matches!(library_persistence::photo_save(row, review), Some(library_persistence::PhotoSave::BlockedEdits(_)))
+}
+
 /// The Library shown on a folder opened the ordinary way (`wire_front`'s `onto`, as a card's "Show all in library").
 type Onto = Rc<dyn Fn(&MainWindow, PathBuf)>;
 
@@ -738,6 +787,28 @@ impl Actions {
                         &sel_gen,
                     );
                 }
+                let scan_same_folder = if is_library { library_move } else {
+                    !last_scanned_dir.borrow().opens_new_folder(&done.dir.display().to_string())
+                };
+                // A return can bring both a new list and new marks. Merge while the live photos
+                // still have their old positions, before even the outgoing save can write over
+                // the other window's changes. A file job's own reread has no returned change.
+                let mut done = done;
+                let returned_review = if let crate::review_return::Origin::Returned(change) = done.review_origin {
+                    done.review_origin = Default::default();
+                    // An explicit retry can replace the one-folder view parked
+                    // behind the Library. Never merge a combined list by name.
+                    let retry = done.id != 0 && support::review_data_unresolved(&done.dir)
+                        && library_open::recording_allowed();
+                    let ordinary = scan_same_folder && !is_library && !library_member
+                        && !library_persistence::owns(&done.dir) && (retry || aw.upgrade().is_some_and(|a|
+                            !a.get_library_mounted() && !a.get_library_list() && !a.get_empty_state()));
+                    if ordinary {
+                        let old = shots.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        change.before_swap(&folders.row(), &old, &review);
+                    }
+                    ordinary
+                } else { false };
                 // Flush the OUTGOING folder's cull state to ITS OWN folder RIGHT BEFORE the swap (N1). Doing it
                 // here — not at begin_reload — captures any edits the user made to the old folder WHILE the new
                 // one scanned off-thread (the old folder stays live during an async scan). `shots`/`cur_dir` still
@@ -751,11 +822,13 @@ impl Actions {
                 // The same-folder disk read can lag the queued flush. Carry the live journal only
                 // AFTER this final drain (an Apply result may have arrived while scanning), so neither
                 // a new rating nor a cleared/already-applied rotation can be reset by stale disk data.
-                // Ask the existing scan-domain gate once, before its tail records the incoming folder.
-                let scan_same_folder = if is_library { library_move } else {
-                    !last_scanned_dir.borrow().opens_new_folder(&done.dir.display().to_string())
-                };
-                let mut done = done;
+                if returned_review {
+                    // The row already holds the merged attributes, or a newer local save
+                    // superseded this read. Don't fill a cleared field from the older listing.
+                    done.attrs = Default::default();
+                    done.had_file = folders.row().had_file.get();
+                    done.review_load = folders.row().review_load.get();
+                }
                 if departed.is_empty() { done.reread_moves = None; }
                 // lag8: a folder open's worker made the number badges' plan from the same names.
                 let tile_plan = done.ahead.tile_plan.take();
@@ -793,11 +866,16 @@ impl Actions {
                     let reopen = reopen_pending.borrow_mut().take_landing(done.id);
                     reopen
                 };
-                // R6 (1 November safety round): reopening a folder whose review data couldn't be read
-                // tries again. If it reads now, the visit starts afresh from the file: the live state,
-                // which was never saved, is not carried. If it still can't, the live state stays.
+                // A successful retry merged before the outgoing flush above. A failed
+                // one keeps this visit's marks, turns and protection against writes.
                 let review_dir = PathBuf::from(done.dir.display().to_string());
-                let retry = reopen.is_some() && support::review_data_unresolved(&review_dir);
+                let unresolved = !is_library && support::review_data_unresolved(&review_dir);
+                if scan_same_folder && unresolved && library_open::recording_allowed() {
+                    // A passive listing can see a file without reconciling its marks.
+                    // Only the checked merge above can lift this visit's protection.
+                    done.review_load = folders.row().review_load.get();
+                }
+                let retry = reopen.is_some() && unresolved;
                 let scan_same_folder =
                     scan_same_folder && (!retry || matches!(done.review_load, support::ReviewLoad::Unresolved(_)));
                 if let Some(reorder) = reorder.as_ref().filter(|_| scan_same_folder) {
@@ -824,7 +902,7 @@ impl Actions {
                 if (scan_same_folder && !done.scan_err) || retry {
                     // R3: its order was sorted by what it read; sort again by the carried ratings, land
                     // on the requested photo, and accept it as the synchronous rescan it replaces (id 0).
-                    // R6: a retry that starts afresh lands the same way.
+                    // A retry also lands on the requested photo.
                     if let Some(requested) = &reopen {
                         photo_open::settle_reopen(&mut done, requested);
                     }
@@ -844,6 +922,9 @@ impl Actions {
                 // photo sorts a Rating order again by the carried values.
                 let named = photo_open::settle_order(&mut done);
                 lap("settle_order");
+                // Leave without saving also discards the old values if the new
+                // combined list includes that folder among its other folders.
+                let discard = done.library.is_some() && replaces_blocked_review(&done, &folders.row(), &review);
                 let mut library = done.library.take();
                 // THE FOLDER'S ROW, IN TWO PHASES. Here the landing gets the row it will fill: a
                 // same-folder landing the open row, with all that is live in it (each field then takes the
@@ -858,7 +939,8 @@ impl Actions {
                 let (before, before_ids) = shots.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
                 let library_previous = is_library.then(|| library_open::previous_stamps(&folders, &before_ids));
                 let row = if let Some(ready) = library.as_mut() {
-                    library_open::stage_rows(ready, &mut done, &folders, &before, &before_ids, &review.ratings(), &review.marks())
+                    let carry = if discard { &[][..] } else { before.as_slice() };
+                    library_open::stage_rows(ready, &mut done, &folders, carry, &before_ids, &review.ratings(), &review.marks())
                 } else {
                     let row = folders.land(&done.dir.display().to_string(), scan_same_folder, done.identity);
                     row
@@ -1124,6 +1206,11 @@ impl Actions {
                     library_persistence::arm_photo(row.clone(), new_arc.clone(), landing.index.clone(), &review,
                         attrs.clone(), rotations.clone());
                 }
+                // Back to the current photo's own folder ends the combined list. Its edit
+                // history can follow only after the ordinary writer has the folder back.
+                let returning_to_folder = !is_library && !library_member && library_open::library_installed()
+                    && reopen.is_some() && scan_same_folder && !applying && !partial && !scan_err
+                    && !library_persistence::owns(&dir);
                 library_open::install_context(is_library || library_member, new_arc.clone(), landing.index.clone());
                 if let Some(ready) = &library {
                     let accepted = library_opening.borrow_mut().accepted(ready, &landing.index);
@@ -1438,9 +1525,13 @@ impl Actions {
                 if reorder.is_none() {
                     probe_heic_once(&new_arc);
                 }
-                // Undo + redo history is per-folder. A carrying same-folder rescan took its stack out above
-                // and puts it back, remapped by file, at the end of this call (keeping prepared work).
-                *undo_stack.borrow_mut() = UndoRedo::default();
+                // A carrying rescan took its stack out above and restores it below. An explicit
+                // return from a combined list carries no pictures but keeps the same photos' edits.
+                if returning_to_folder {
+                    library_marks::return_to_folder(&mut undo_stack.borrow_mut(), &new_arc, &landing.verdict);
+                } else {
+                    *undo_stack.borrow_mut() = UndoRedo::default();
+                }
                 // (move-undo pairs are folder-TAGGED, so a folder switch invalidates them by identity in the
                 //  tick's step #11 — no explicit clear here, which previously also wiped a same-folder re-scan)
                 // v0.9.4 (§66/P4a): the view/nav transients' swap reset, BY CONSTRUCTION (see
@@ -1475,9 +1566,11 @@ impl Actions {
                 // newer than the file, so the baseline starts dirty (empty never matches a snapshot) and
                 // the backstop and the final flush write it again, whatever became of that save.
                 lap("stats+undo+view");
-                let adopted = support::adopted_baseline_stays_dirty(
-                    from_ledger, new_len > 0, scan_same_folder, &row.baseline.borrow());
-                *row.baseline.borrow_mut() = {
+                // A returned review already has the file's baseline, advanced by the outgoing
+                // save if needed. Rebuilding from the live marks could hide an unsaved edit.
+                if !returned_review {
+                    let adopted = support::adopted_baseline_stays_dirty(
+                        from_ledger, new_len > 0, scan_same_folder, &row.baseline.borrow());
                     // The list's one pass for its marked photos, which the store keeps for the saves
                     // (`review_store::ReviewStore::marked_of`: the values were installed above).
                     let mut m = review.marked_of(row.folder, &new_arc);
@@ -1492,8 +1585,8 @@ impl Actions {
                             from_ledger,
                         );
                     }
-                    if adopted { support::Baseline::default() } else { loaded.into() }
-                };
+                    *row.baseline.borrow_mut() = if adopted { support::Baseline::default() } else { loaded.into() };
+                }
                 lap("baseline");
                 selection_sc.refresh_scan_filters(&aw, scan_same_folder);
                 lap("filters");
@@ -1538,7 +1631,19 @@ impl Actions {
                     // region/compare, confirm dialog + captured delete identity, both context menus, zoom/pan)
                     // folded into one `reset_transient_ui` helper — was ~12 scattered `a.set_*` lines here.
                     if is_library && !library_move { a.set_scanning(false); }
+                    // A promotion or a kept rescan restores zoom and pan later in this same
+                    // landing. Keep the intent as well, even if the old scale happened to be 1.
+                    let request = (a.get_zoom_mode(), a.get_zoom_request_pct());
                     reset_transient_ui(&a, &del_pending, id != 0);
+                    // F31.1: an Export sheet still open was opened over the folder that just left; its Export
+                    // would read this one. A same-folder rescan (or a move inside a Library list) keeps it.
+                    if !scan_same_folder {
+                        crate::export_editor::invalidate_sheet(&a);
+                    }
+                    if promoted || kept_view.is_some() {
+                        a.set_zoom_mode(request.0);
+                        a.set_zoom_request_pct(request.1);
+                    }
                     a.set_opening_wait_dir(0);
                     a.set_opening_before(partial && pending_edges.0);
                     a.set_opening_after(partial && pending_edges.1);
@@ -1640,8 +1745,7 @@ impl Actions {
                 if let (Some(promotion), Some(a)) = (promotion, aw.upgrade()) {
                     promotion.restore(&a, &fast, &detail, &film, &rot, &undo_stack, &roi, (&meta,generation.load(Ordering::Relaxed)), Some(&l2));
                 }
-                // Keeping prepared work (2 November): after every reset above, the unconditional Undo wipe
-                // included, so a refused carry is exactly today's wipe.
+                // Restore the carried history before returning any turns to the Library.
                 if let Some(carry) = rescan_carry {
                     carry.restore((&fast, &detail, &film, &roi), &l2, &rot, &undo_stack, (&meta, generation.load(Ordering::Relaxed)));
                 }
@@ -1656,6 +1760,7 @@ impl Actions {
                         hist.nudged = false;
                     }
                 }
+                library_marks::finish_landing(&mut undo_stack.borrow_mut(), &new_arc, &landing.verdict);
                 // After every reset above, like the carry itself. The next tick's `step_bookkeeping` then
                 // captures the kept zoom as a normal pan carry, and the tick moves the kept tiles in right
                 // after its clear.
@@ -1828,17 +1933,91 @@ impl Actions {
             let aw = app.as_weak();
             let reread = reread.clone();
             let cur_dir = cur_dir.clone();
+            let recovering = scans.recovering.clone();
+            let scan_id = scan_id.clone();
+            let reopen_pending = reopen_pending.clone();
             Rc::new(move || {
                 if aw.upgrade().is_some_and(|a| a.get_opening_photo()) {
-                    // The retained folder's list is partial, so it is listed again, on the reread's
-                    // thread, and lands as a changed listing.
+                    // The latest open failed. Neither it nor an older reopen can
+                    // still land, so they must not hold the replacement listing.
+                    let id = scan_id.load(Ordering::Relaxed);
+                    reopen_pending.borrow_mut().superseded_by_rescan(id);
+                    recovering.set(Some(id));
                     let dir = PathBuf::from(&*cur_dir.borrow());
                     reread.borrow_mut().want(dir, true);
                 }
             })
         };
+        // Only a replacement can lose the ordinary folder's in-memory edits.
+        // Let its worker finish before asking. The early photo and nearby stages
+        // cannot prove the folder will open, and must never replace the old list
+        // while the question is up. Hold the completed result, not permission
+        // to discard edits on some later request.
+        let guarded_scan: Rc<dyn Fn(ScanDone)> = {
+            let pending = Rc::new(RefCell::new(None::<(u64, ScanDone)>));
+            let request = scan_id.clone();
+            let recover = recover_partial.clone();
+            let front = memory.front.clone();
+            let opening = library_opening.clone();
+            let stay = {
+                let opening = opening.clone();
+                move |done: &ScanDone| {
+                    front.borrow_mut().cancel_open();
+                    if done.library.is_some() {
+                        opening.borrow_mut().close();
+                        roll_open::cancel_open();
+                    }
+                    recover();
+                }
+            };
+            app.on_leave_folder_answer({
+                let pending = pending.clone();
+                let request = request.clone();
+                let land = apply_scan.clone();
+                let stay = stay.clone();
+                move |leave| {
+                    let Some((id, done)) = pending.take() else { return };
+                    if request.load(Ordering::Relaxed) != id
+                        || done.library.as_ref().is_some_and(|r| !opening.borrow().valid(r.ticket)) { return; }
+                    if leave { land(done); } else { stay(&done); }
+                }
+            });
+            let (folders, review, shots, current) = (folders.clone(), review.clone(), shots.clone(), current.clone());
+            let (aw, hud, notices) = (app.as_weak(), scan_hud.clone(), notices.clone());
+            Rc::new(move |done| {
+                if !replaces_blocked_review(&done, &folders.row(), &review) {
+                    apply_scan(done);
+                    return;
+                }
+                if done.partial { return; }
+                let Some(a) = aw.upgrade() else { return };
+                // Another completed open never inherits an earlier answer.
+                // The handler checks the request and Library ticket before cleanup.
+                if pending.borrow().is_some() {
+                    if a.get_confirm_kind() == confirm_dialog::ConfirmKind::LeaveFolder as i32 {
+                        a.invoke_confirm_answer(0);
+                    } else {
+                        a.invoke_leave_folder_answer(false);
+                    }
+                }
+                let live = shots.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                hud.borrow_mut().restore(&a, live.get(*current.borrow()));
+                if done.scan_err {
+                    let msg = support::folder_denied_notice(done.scan_denied, cfg!(target_os = "macos"))
+                        .unwrap_or(tr_noop!("Couldn't read this folder"));
+                    notices.push_pending(|| NotifEntry::warn(i18n::tr(msg), Instant::now()));
+                    stay(&done);
+                    return;
+                }
+                if let Some(dialog) = confirm_dialog::wired() {
+                    pending.replace(Some((request.load(Ordering::Relaxed), done)));
+                    confirm_dialog::ask(&a, &dialog, confirm_dialog::ConfirmKind::LeaveFolder);
+                }
+            })
+        };
         let begin_resolved: Rc<dyn Fn(support::ResolvedOpen)> = {
             let resolving = scans.resolving.clone();
+            let resolved_open = resolved_open.clone();
             let front = memory.front.clone();
             let root_choice = reread.clone();
             let recover_partial = recover_partial.clone();
@@ -1874,7 +2053,11 @@ impl Actions {
                     }
                 };
                 let platform = open_platform();
-                front.borrow_mut().resolved(id, trip.unwrap_or_default());
+                let trip = trip.unwrap_or_default();
+                if trip.missing_photo {
+                    if let Some(a) = aw.upgrade() { missing_history_photo(&a); }
+                }
+                front.borrow_mut().resolved(id, trip);
                 // A file or a folder dropped, or a file opened from Finder, while the Library is shown (`roll_stand`): a file
                 // shows the photo view (a dropped one in the full view only when it is a photo; else the Library stays), a
                 // dropped folder's roll has the top.
@@ -1907,6 +2090,11 @@ impl Actions {
                     // An explicit reopen superseded pending scans (begin_reload); internal reloads retire
                     // only this reopen of their own folder.
                     reopen_pending.borrow_mut().start(id, sel.clone());
+                    // A failed read left a live, editable visit. Use the checked
+                    // return path to reconcile its marks against the actual save
+                    // target, including edits made while this worker runs.
+                    let retry = (library_open::recording_allowed() && support::review_data_unresolved(&dir))
+                        .then(|| crate::review_return::ReturnCheck::for_row(&folders.row(), &dir));
                     let (scan_done, scan_id, sel_status_slot) = (scan_done.clone(), scan_id.clone(), sel_status_slot.clone());
                     let start_date_read = folders.row().taken_pass.borrow().is_none();
                     let sort_lru_snap = sort_lru.borrow().clone();
@@ -1916,29 +2104,36 @@ impl Actions {
                         .unwrap_or(0);
                     let live_sort = folders.row().attrs.borrow().sort.clone();
                     let session_sort = root_choice.borrow().live_sort(&dir).filter(|_| sort_cap == 0);
+                    let pending = resolved_open.clone();
                     let worker = std::thread::Builder::new().name("falcon-scan".into()).spawn(move || {
-                        let _foreground = foreground;
                         if scan_id.load(Ordering::Relaxed) != id { return; }
+                        // Send a failed reopen through the same id-checked failure
+                        // path as a missing target. Only the latest open can recover.
+                        let failed = |e| {
+                            support::publish_latest(&scan_id, &pending, id, support::ResolvedOpen {
+                                id, path, requested_at, target: Err(e), identity, shown_alias, foreground, trip: None,
+                            });
+                        };
                         let local_warn: Mutex<Option<support::OpResult>> = Mutex::new(None); // landed scans only
                         let cancelled = || scan_id.load(Ordering::Relaxed) != id;
                         let request = scan_id.clone();
                         let first = match cloud_listing(platform, &dir, cancelled).transpose() {
                             Ok(first) => first,
-                            Err(e) => {
-                                if !cancelled() {
-                                    log_event(&format!("scan: couldn't read {} ({e}) — keeping the current folder", dir.display()));
-                                }
-                                return;
-                            }
+                            Err(e) => return failed(e),
                         };
                         let read = |dir: &Path| finish_open(match first {
                             Some(catalogue) => catalogue,
                             None => falcon_decode::FolderCatalogue::read(dir, cancelled)?,
                         }, move || request.load(Ordering::Relaxed) != id);
                         let date_read = start_date_read.then_some(&cancelled as &dyn Fn() -> bool);
-                        match support::reopen_scan_order(id,dir.clone(),sel,support::ReopenSort {
+                        let order = support::ReopenSort {
                             live_sort,sort_lru:&sort_lru_snap,sort_cap,session_sort,date_read,inline_dates:false,finish_dates:false
-                        }, &local_warn, read) {
+                        };
+                        let result = match retry {
+                            Some(check) => support::reopen_with_review(id, dir.clone(), sel, order, check.retry_open(&dir), read),
+                            None => support::reopen_scan_order(id, dir.clone(), sel, order, &local_warn, read),
+                        };
+                        match result {
                             Ok(done) => {
                                 if support::publish_latest(&scan_id, &scan_done, id, done) {
                                     if let Some(w) = local_warn.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -1947,13 +2142,12 @@ impl Actions {
                                     support::reap_stale_temps(&dir);
                                 }
                             }
-                            // M2: a rescan that can't read the folder keeps the current list.
-                            Err(e) if !cancelled() => log_event(&format!("scan: couldn't read {} ({e}) — keeping the current folder", dir.display())),
-                            Err(_) => {}
+                            Err(e) => failed(e),
                         }
                     });
                     if let Err(e) = worker {
                         log_event(&format!("scan: couldn't start scan worker ({e}) — keeping the current folder"));
+                        recover_partial();
                     }
                     return;
                 }
@@ -2098,8 +2292,8 @@ impl Actions {
                     // M2: a genuine async OPEN of an unreadable folder must not read as "No photos". Capture
                     // the IO error, log it WITH the folder path, and publish an empty, scan_err-flagged
                     // ScanDone so the "Scanning…" overlay clears to the honest "Couldn't read this folder"
-                    // empty-state. (This path only replaces a DIFFERENT folder — a same-folder reopen takes
-                    // `reopen_scan` (R3), which keeps its list on error — so the swap-to-error-state is correct.)
+                    // empty-state. With unsaved marks in an unreadable folder, the guard
+                    // instead shows the warning and keeps the edited list.
                     let request = scan_id.clone();
                     let scan_res = catalogue.and_then(|c| finish_open(c, move || request.load(Ordering::Relaxed) != id));
                     if scan_id.load(Ordering::Relaxed) != id { return; }
@@ -2108,7 +2302,7 @@ impl Actions {
                     // 1.1.0-rc.1 (issue #11 batch, M5): a refused listing gets the Mac permission hint.
                     let scan_denied = matches!(scan_res, Err(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied);
                     if let Err(ref e) = scan_res {
-                        log_event(&format!("scan: couldn't read {} ({e}) — showing the unreadable-folder empty state", dir.display()));
+                        log_event(&format!("scan: couldn't read {} ({e})", dir.display()));
                     }
                     let (mut new_vec, metadata, changed_sources, front_page) = match scan_res {
                         Ok((scan, front_page)) => {
@@ -2190,12 +2384,15 @@ impl Actions {
             let photo_presented = photo_presented.clone();
             let shown_folder = shown_folder.clone();
             let aw = app.as_weak();
-            Rc::new(move |path: PathBuf, trip: Option<front_nav::Trip>| {
+            Rc::new(move |path: PathBuf, mut trip: Option<front_nav::Trip>| {
                 if !mac_experiment::allows_open(&path) {
                     log_event("mac-experiment: external open ignored; this diagnostic uses its private fixture");
                     return;
                 }
                 preview_priority.resume_bar_pace("folder");
+                if let Some(a) = aw.upgrade().filter(|a| a.get_confirm_kind() == confirm_dialog::ConfirmKind::LeaveFolder as i32) {
+                    a.invoke_confirm_answer(0);
+                }
                 front.borrow_mut().supersede();
                 library_open::close();
                 if let Some(a) = aw.upgrade() { crate::roll_open::end_above(&a); } // the Library follows what opens now
@@ -2215,7 +2412,7 @@ impl Actions {
                 let worker = std::thread::Builder::new().name("falcon-open".into()).spawn(move || {
                     if request.load(Ordering::Relaxed) != id { return; }
                     // A Back or Forward to a place whose folder is gone opens that folder anyway (`front_nav::open_target`).
-                    let target = front_nav::open_target(&path, trip.as_ref());
+                    let target = front_nav::open_target(&path, trip.as_mut());
                     // R1 alias (1 November safety round): the target folder's identity, and whether it
                     // is the folder on screen under another spelling. Read here, never on the interface
                     // thread; the on-screen folder is probed only when the identities already match.
@@ -2237,33 +2434,38 @@ impl Actions {
 
         let ordinary = begin_open.clone();
         let begin_reload = Rc::new(move |path| ordinary(path, None));
-        Self { apply_scan, start_listing, take_out, begin_resolved, begin_reload, begin_open }
+        Self { apply_scan: guarded_scan, start_listing, take_out, begin_resolved, begin_reload, begin_open }
     }
 }
 
 #[cfg(test)]
 pub(crate) fn wire_front(app: &MainWindow, memory: &FolderMemory, begin_open: BeginOpen) {
-    wire_front_with_photo(app, memory, begin_open, || None);
+    wire_front_with_photo(app, memory, begin_open, &Scans::new(false), || None);
 }
 
 fn photo_at_press(shots: &Arc<Mutex<identity::LiveList>>, current: &Rc<RefCell<usize>>, nav: &navigation::State)
     -> impl Fn() -> Option<roll_open::Stay> + use<> {
     let (shots, current) = (shots.clone(), current.clone());
-    let (count, wheel) = (nav.nav_count.clone(), nav.wheel_at.clone());
+    let count = nav.nav_count.clone();
     move || {
         let list = shots.lock().unwrap_or_else(|e| e.into_inner());
         let at = *current.borrow();
         let id = list.index().id_at(at)?;
-        let stamp = (count.get(), *wheel.borrow());
-        let (photos, place, moves, scroll) = (shots.clone(), current.clone(), count.clone(), wheel.clone());
+        // A wheel notch is only a request. The frame counts it when it actually moves.
+        let stamp = count.get();
+        let (photos, place, moves) = (shots.clone(), current.clone(), count.clone());
         roll_open::Stay::new(list.get(at)?, move || {
-            stamp == (moves.get(), *scroll.borrow())
+            stamp == moves.get()
                 && photos.lock().unwrap_or_else(|e| e.into_inner()).index().id_at(*place.borrow()) == Some(id)
         })
     }
 }
 
-pub(crate) fn wire_front_with_photo(app: &MainWindow, memory: &FolderMemory, begin_open: BeginOpen,
+fn missing_history_photo(app: &MainWindow) {
+    crate::roll_view::choice::say(app, i18n::tr("The previous photo is no longer available."));
+}
+
+pub(crate) fn wire_front_with_photo(app: &MainWindow, memory: &FolderMemory, begin_open: BeginOpen, scans: &Scans,
     photo_at_press: impl Fn() -> Option<crate::roll_open::Stay> + 'static) {
     let weak = app.as_weak();
     let folder = memory.open_folder.clone();
@@ -2279,7 +2481,7 @@ pub(crate) fn wire_front_with_photo(app: &MainWindow, memory: &FolderMemory, beg
         enter(target, None);
     });
     // A card's "Show all in library": the card's folder opens the ordinary way (as a click on a folder in the title
-    // bar's row), and the Library shows; it starts no roll on the page's own folder while that open is on its way.
+    // bar's arrow menu), and the Library shows; it starts no roll on the page's own folder while that open is on its way.
     // Its "Show all in photo view" opens nothing the ordinary way and never shows the Library: the card's folder's
     // whole list is made with the Library unshown and the page stays until the photo view opens at the list's first
     // photo (`roll_open::ask_unshown`; the owner, 1 December 2026: "the new show all in photo view button still had
@@ -2301,14 +2503,47 @@ pub(crate) fn wire_front_with_photo(app: &MainWindow, memory: &FolderMemory, beg
             a.invoke_toolbar_action("library".into(), 0., 0.);
         }
     });
-    wire_nav(app, memory, begin_open, onto.clone(), nav_library);
     // A different roll root would open through the ordinary folder worker for the Library button.
     // Read its own sort with the same preference order before making its unshown roll.
     let target_photo = Rc::new({
         let remembered = memory.sort_lru.clone();
-        move |a: &MainWindow, target: PathBuf, origin: Option<PathBuf>, stay| {
+        let busy = scans.in_flight_probe();
+        let scan_id = scans.scan_id.clone();
+        move |a: &MainWindow, target: PathBuf, origin: Option<PathBuf>, stay: Option<roll_open::Stay>| {
             let cap = eff_resume_cap(a.get_sort_cap_custom(), a.get_sort_cap_tier()) as usize;
+            // The first picture clears scanning. Its photo id survives promotion even when
+            // its position changes. A fresh open of the very same file has a new scan id.
+            let stay = match stay {
+                Some(stay) if stay.exact_visit() => {
+                    let (scan, here) = (scan_id.clone(), scan_id.load(Ordering::Relaxed));
+                    let stay = stay.during_visit(move || scan.load(Ordering::Relaxed) == here);
+                    if busy(a) || a.get_opening_photo() {
+                        roll_open::after_discovery(target, origin, stay, remembered.borrow().clone(), cap, a.get_library_mounted());
+                        return;
+                    }
+                    Some(stay)
+                }
+                other => other,
+            };
             crate::roll_open::ask_target(target, origin, stay, remembered.borrow().clone(), cap, a.get_library_mounted());
+        }
+    });
+    let photo_at_press = Rc::new(photo_at_press);
+    let open_folder = begin_open.clone();
+    wire_nav(app, memory, begin_open, onto.clone(), nav_library, {
+        let (target_photo, photo_at_press) = (target_photo.clone(), photo_at_press.clone());
+        let (folder, front) = (memory.open_folder.clone(), memory.front.clone());
+        move |a, root, photo| {
+            let (landed, trip) = front_nav::State::defer_combined(&front, &root, a.get_library_mounted());
+            let current = if a.get_library_mounted() || a.get_front_page_open() { None } else { photo_at_press() };
+            let (open, folder_if_missing, weak) = (open_folder.clone(), root.clone(), a.as_weak());
+            let stay = roll_open::Stay::history(photo, current, a.get_front_page_open(), landed, move || {
+                let Some(a) = weak.upgrade() else { return };
+                open(folder_if_missing, Some(trip));
+                missing_history_photo(&a);
+            });
+            if !a.get_library_mounted() { roll_open::end_above(a); }
+            target_photo(a, root, folder.borrow().clone(), Some(stay));
         }
     });
     let card = std::rc::Rc::new({
@@ -2368,13 +2603,13 @@ pub(crate) fn wire_front_with_photo(app: &MainWindow, memory: &FolderMemory, beg
     });
     app.on_show_all_in_photo_view({ let pair = pair.clone(); move || pair(true, None) });
     app.on_show_all_in_library({ let pair = pair.clone(); move || pair(false, None) });
-    // The active name and every menu use the same request. Only a press in the photo view
-    // can carry a photo. The other "Show all" controls always ask for the first one.
+    // A parent name and the menu share the list change. Only the name requires an exact
+    // landing. The menu and the active name's double click can fall back to the first photo.
     let weak = app.as_weak();
     let folder = memory.open_folder.clone();
-    app.on_row_menu_photo({
+    let title_photo = Rc::new({
         let pair = pair.clone();
-        move |path| {
+        move |path: slint::SharedString, by_name: bool| {
             let Some(a) = weak.upgrade() else { return };
             let target = PathBuf::from(path.as_str());
             if !target.is_absolute() { return; }
@@ -2389,7 +2624,15 @@ pub(crate) fn wire_front_with_photo(app: &MainWindow, memory: &FolderMemory, beg
                 }
                 return;
             }
-            let stay = if a.get_front_page_open() { None } else { photo_at_press() };
+            // On a narrow bar the active folder can itself be in "…". Keep its ordinary open.
+            if by_name && crate::title_row::live_folder(&a).as_deref().is_some_and(same) {
+                a.invoke_title_crumb(0, path);
+                return;
+            }
+            let stay = if by_name {
+                let Some(stay) = photo_at_press() else { return };
+                Some(stay.requiring_match())
+            } else if a.get_front_page_open() { None } else { photo_at_press() };
             if stay.is_some() && roll_open::already_connected(&target) { return; }
             if open.as_deref().is_some_and(same) {
                 pair(true, stay);
@@ -2399,6 +2642,8 @@ pub(crate) fn wire_front_with_photo(app: &MainWindow, memory: &FolderMemory, beg
             }
         }
     });
+    app.on_title_ancestor({ let title_photo = title_photo.clone(); move |path| title_photo(path, true) });
+    app.on_row_menu_photo(move |path| title_photo(path, false));
     // "Show in library view" in a title bar folder menu: the Library on THE MENU'S FOLDER (the owner, 2 December 2026:
     // the rows act on "the folder where the menu is opened from"). The open folder's own menu: the Folders panel's open
     // row's "Show all in library" (the Library button's own action, so the Library stands at the photo shown). The
@@ -2450,8 +2695,8 @@ pub(crate) fn wire_front_with_photo(app: &MainWindow, memory: &FolderMemory, beg
 /// another folder below (its own "Show in library view", which ends the Library above). From the Library to the photo side: the switch's Photo
 /// half when what lies under the Library IS that place (`Place::shown_by`; a front page is put back at its scroll
 /// place); else, as from anywhere, the place opened: a front page's folder with the scroll place to put the kept page
-/// back at, a photo the ordinary way (its folder, at that photo), and, asked from the Library, the photo view shown once
-/// it has landed (`Trip::photo_view`). The Library on another folder: while a photo shows and that folder holds it (the
+/// back at, a single-folder photo the ordinary way, or the combined list at its saved file. From the Library the
+/// photo view is shown only when the open lands. The Library on another folder: while a photo shows and that folder holds it (the
 /// open folder is that folder or inside it), as "Show in library view" in that folder's title bar menu
 /// (`row_menu_library`), so the Library stands at the photo shown (the owner's rule of 17 November 2026: a photo on
 /// screen is the person's place); else that folder opened and the Library shown on it from its top, as a card's "Show
@@ -2462,7 +2707,7 @@ pub(crate) fn wire_front_with_photo(app: &MainWindow, memory: &FolderMemory, beg
 /// folder it cannot read (the photo side: the empty view "Couldn't read this folder"; the Library: the outline folder
 /// with an x and the same words, `roll_view::root_unreadable`); the next Back goes on from it.
 fn wire_nav(app: &MainWindow, memory: &FolderMemory, begin_open: BeginOpen, onto: Onto,
-    nav_library: Rc<RefCell<Option<front_nav::Trip>>>) {
+    nav_library: Rc<RefCell<Option<front_nav::Trip>>>, combined: impl Fn(&MainWindow, PathBuf, PathBuf) + 'static) {
     use front_nav::View;
     let weak = app.as_weak();
     let front = memory.front.clone();
@@ -2471,6 +2716,7 @@ fn wire_nav(app: &MainWindow, memory: &FolderMemory, begin_open: BeginOpen, onto
         let Some(a) = weak.upgrade() else { return };
         let here = front.borrow().history.here().map(|p| p.folder.clone());
         let Some(to) = front.borrow_mut().history.go(forward) else { return };
+        roll_open::end_first();
         a.invoke_photo_preview_pace_reset();
         let mounted = a.get_library_mounted();
         // The same folder's Library, and the switch shows that folder's (not the Library on a folder above it).
@@ -2480,7 +2726,7 @@ fn wire_nav(app: &MainWindow, memory: &FolderMemory, begin_open: BeginOpen, onto
                 || front.borrow().empty_folder() == Some(&to.folder));
         // The place's folder goes with the open: gone, it is still opened (`front_nav::open_target`).
         let place = to.folder.clone();
-        let trip = |restore: Option<f32>| Some(front_nav::Trip { restore, photo_view: mounted, folder: Some(place.clone()) });
+        let trip = |restore: Option<f32>| Some(front_nav::Trip { restore, photo_view: mounted, folder: Some(place.clone()), ..Default::default() });
         match to.view {
             View::Library { timeline, level } if same => {
                 if !mounted { a.invoke_toolbar_action("library".into(), 0., 0.); }
@@ -2491,7 +2737,7 @@ fn wire_nav(app: &MainWindow, memory: &FolderMemory, begin_open: BeginOpen, onto
                 let holds_photo = !mounted && !a.get_front_page_open() && open_folder.borrow().as_deref()
                     .is_some_and(|open| open.ancestors().any(|p| crate::row_menu::same_folder(p, &to.folder)));
                 // The place's trip, for an open of its folder on either way (`onto`); never the photo view after it.
-                *nav_library.borrow_mut() = Some(front_nav::Trip { restore: None, photo_view: false, folder: Some(place.clone()) });
+                *nav_library.borrow_mut() = Some(front_nav::Trip { folder: Some(place.clone()), ..Default::default() });
                 if holds_photo {
                     a.invoke_row_menu_library(to.folder.to_string_lossy().as_ref().into());
                 } else {
@@ -2500,11 +2746,14 @@ fn wire_nav(app: &MainWindow, memory: &FolderMemory, begin_open: BeginOpen, onto
                 nav_library.borrow_mut().take(); // a way that opened nothing leaves no trip for a later open
                 crate::roll_view::ask_cut_for(to.folder, timeline, level);
             }
-            View::Front | View::Photo if mounted && front.borrow().shows_under(&to) => {
+            View::Front | View::Photo | View::Combined if mounted && front.borrow().shows_under(&to) => {
                 if to.view == View::Front { front.borrow_mut().restore_shown(to.scroll); }
                 a.invoke_toolbar_action("photo-view".into(), 0., 0.);
             }
             View::Front => begin_open(to.folder, trip(Some(to.scroll))),
+            View::Combined => {
+                if let Some(photo) = to.photo { combined(&a, to.folder, photo); }
+            }
             View::Photo => begin_open(to.photo.unwrap_or(to.folder), trip(None)),
         }
     });
@@ -2513,9 +2762,10 @@ fn wire_nav(app: &MainWindow, memory: &FolderMemory, begin_open: BeginOpen, onto
 }
 
 pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
+    folder_edges::wire(app, shared);
     pinned_folders::screen::wire(app, &shared.pinned, shared.folder_opening.actions.begin_reload.clone());
     wire_front_with_photo(app, &shared.folder_opening.memory, shared.folder_opening.actions.begin_open.clone(),
-        photo_at_press(&shared.photos.shots, &shared.photos.current, &shared.navigation));
+        &shared.folder_opening.scans, photo_at_press(&shared.photos.shots, &shared.photos.current, &shared.navigation));
     let state = &shared.folder_opening;
     let cur_dir = &state.memory.cur_dir;
     let shots = &shared.photos.shots;
@@ -3018,10 +3268,10 @@ fn accept_reread(frame: &Frame<'_>, now: Instant, gen_t: &AtomicU64, working_sai
     let accepted = {
         let row = folders_t.row();
         let stamps = row.listing_stamps.borrow();
-        reread_t.borrow_mut().accept(gen_t.load(Ordering::Relaxed), file_queue_t.pushes(), stamps.as_ref(), !app.get_front_page_folder().is_empty(), || {
+        frame.shared.folder_opening.scans.accept_listing(app, &mut reread_t.borrow_mut(), gen_t.load(Ordering::Relaxed), file_queue_t.pushes(), stamps.as_ref(), || {
             let mut holds = landing_holds(false);
             if stage_return { holds.sort_open = false; }
-            holds.any()
+            holds
         })
     };
     let land_review = |change: crate::review_return::Change| {
@@ -3077,7 +3327,7 @@ fn accept_reread(frame: &Frame<'_>, now: Instant, gen_t: &AtomicU64, working_sai
                     Ok(ordinary) => Box::new(ordinary),
                 };
             }
-            // A changed photo listing keeps the existing full rescan and its live carry.
+            // The full landing merges any returned review before it saves and carries live edits.
             // R3 (1 November safety round), as `order_again`: a reopen still scanning is an older listing.
             if reopen_pending_t.borrow_mut().superseded_by_rescan(scan_id_t.load(Ordering::Relaxed)) {
                 support::begin_explicit_scan(scan_id_t, scan_done_t);
@@ -3085,7 +3335,8 @@ fn accept_reread(frame: &Frame<'_>, now: Instant, gen_t: &AtomicU64, working_sai
             // R2: lands by photo, on a Recover's named photo if it has one, read now, so the newest
             // press's name wins and a step the person has taken counts.
             let named = landing_name_t.borrow_mut().take();
-            done.land_by_photo = Some(named.clone().unwrap_or_default());
+            // A recovery already follows the opening photo through promotion.
+            if done.id == 0 { done.land_by_photo = Some(named.clone().unwrap_or_default()); }
             if let Some(w) = warn {
                 *sel_status_slot_t.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
             }

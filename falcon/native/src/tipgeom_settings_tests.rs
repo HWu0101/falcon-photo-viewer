@@ -3306,6 +3306,130 @@ fn generated_benchmark_offers_labelled_starting_settings() {
     }
 }
 
+/// RC3 (owner, 27 December 2026): at Settings → Fast View and at the Welcome, typing 61 over 45 in the benchmark's
+/// target-size field and pressing Run benchmark WITHOUT Enter runs at 61. Run first commits what the mounted field
+/// shows through the field's own production commit (`browse_limits::wire_custom_fields`: parse, clamp, echo), then
+/// runs; Enter still commits on its own; an emptied field gets the committed size back; a draft typed into a field
+/// that then unmounted is dropped, and a run with no field on screen keeps its mode and size. The size is read at
+/// the run callback, where `on_run_benchmark` reads `bench-target-mp`.
+/// FALSIFIER: drop `root.commit-bench-mp-draft()` from either Run button and that surface's block runs at 45.
+#[test]
+fn rc3_typed_bench_mp_is_committed_by_run_benchmark() {
+    use i_slint_backend_testing::ElementHandle as E;
+    use i_slint_core::items::PointerEventButton::Left;
+    use slint::platform::Key;
+    use std::{cell::RefCell, rc::Rc};
+    let app = boot();
+    app.set_motion_ui(false);
+    app.window().set_size(slint::LogicalSize::new(1200.0, 9000.0));
+    crate::browse_limits::wire_custom_fields(&app);
+    let runs: Rc<RefCell<Vec<(bool, i32)>>> = Rc::default();
+    {
+        let (runs, weak) = (runs.clone(), app.as_weak());
+        app.on_run_benchmark(move |force_synthetic| {
+            let a = weak.upgrade().expect("the window");
+            runs.borrow_mut().push((force_synthetic, a.get_bench_target_mp()));
+        });
+    }
+    // What startup restores from a saved 45 (main.rs).
+    app.set_bench_target_mp(45);
+    app.set_bench_target_mp_text("45".into());
+    let settle = |app: &ui::MainWindow| hover(app, 0.0, 0.0);
+    // The size field's text input at Settings (`benchmpfield`) or at the Welcome (`welbenchmpfield`), if mounted.
+    let fields = |app: &ui::MainWindow, id: &str| -> Vec<E> {
+        crate::test_rig::find(app, &format!("MainWindow::{id} / TextField::ti")).into_iter().filter(|t| t.size().width > 1.0).collect()
+    };
+    let value = |app: &ui::MainWindow, id: &str| -> Option<String> {
+        let found = fields(app, id);
+        assert!(found.len() <= 1, "{id}: one field at most");
+        found.first().and_then(|f| f.accessible_value().map(|v| v.to_string()))
+    };
+    let retype = |app: &ui::MainWindow, id: &str, from: &str, to: &str| -> E {
+        let mut found = fields(app, id);
+        assert_eq!(found.len(), 1, "{id} is on screen");
+        let f = found.remove(0);
+        assert_eq!(f.accessible_value().as_deref(), Some(from), "{id} shows {from:?} before the typing");
+        let (p, s) = (f.absolute_position(), f.size());
+        click(app, p.x + s.width - 2.0, p.y + s.height / 2.0, Left); // past the digits: the caret at the end
+        for _ in 0..from.chars().count() {
+            key(app, Key::Backspace);
+        }
+        for c in to.chars() {
+            key(app, c.to_string());
+        }
+        assert_eq!(f.accessible_value().unwrap_or_default().as_str(), to, "the field shows what was typed");
+        f
+    };
+    let run = |app: &ui::MainWindow| {
+        let b: Vec<E> = E::find_by_accessible_label(app, "Run benchmark").filter(|e| e.size().width > 1.0).collect();
+        assert_eq!(b.len(), 1, "one Run benchmark button on screen");
+        let (p, s) = (b[0].absolute_position(), b[0].size());
+        click(app, p.x + s.width / 2.0, p.y + s.height / 2.0, Left);
+    };
+    let last = |runs: &Rc<RefCell<Vec<(bool, i32)>>>| runs.borrow().last().copied();
+
+    // ── Settings → Fast View, "Benchmark with" on Target size.
+    app.set_welcome_open(false);
+    app.set_settings_open(true);
+    app.set_bench_use_synthetic(true);
+    settle(&app);
+    const SET: &str = "benchmpfield";
+    const WEL: &str = "welbenchmpfield";
+    retype(&app, SET, "45", "61");
+    assert_eq!(app.get_bench_target_mp(), 45, "premise: no Enter, nothing committed yet");
+    run(&app);
+    assert_eq!(last(&runs), Some((false, 61)), "Settings: Run runs at the typed 61, on the seg's own mode");
+    assert_eq!(app.get_bench_target_mp_text().as_str(), "61");
+    assert_eq!(value(&app, SET).as_deref(), Some("61"));
+    // Out of range: the existing clamp, and the field shows the size that ran.
+    let max = crate::BENCH_MP_MAX.to_string();
+    retype(&app, SET, "61", "999");
+    run(&app);
+    assert_eq!(last(&runs), Some((false, crate::BENCH_MP_MAX)), "the clamp applies before the run");
+    assert_eq!(value(&app, SET), Some(max.clone()), "the canonical echo");
+    // Emptied: the committed size stays, and the field says it again before the run.
+    retype(&app, SET, &max, "");
+    run(&app);
+    assert_eq!(last(&runs), Some((false, crate::BENCH_MP_MAX)), "an empty field runs the committed size");
+    assert_eq!(value(&app, SET), Some(max.clone()), "…and shows it, not an empty field");
+    // Enter still commits on its own, with no run.
+    let n = runs.borrow().len();
+    retype(&app, SET, &max, "52");
+    key(&app, Key::Return);
+    assert_eq!((app.get_bench_target_mp(), runs.borrow().len()), (52, n), "Enter commits 52 and runs nothing");
+    assert_eq!(value(&app, SET).as_deref(), Some("52"));
+    // A draft in a field that unmounts is dropped: the folder run keeps its mode and size, and the field comes back
+    // showing the committed size.
+    retype(&app, SET, "52", "33");
+    app.set_bench_use_synthetic(false);
+    settle(&app);
+    assert_eq!(value(&app, SET), None, "premise: Current folder shows no size field");
+    run(&app);
+    assert_eq!(last(&runs), Some((false, 52)), "Current folder: the hidden 33 is not committed");
+    assert!(!app.get_bench_use_synthetic(), "the seg is untouched");
+    app.set_bench_use_synthetic(true);
+    settle(&app);
+    assert_eq!(value(&app, SET).as_deref(), Some("52"), "the field returns without the old draft");
+
+    // ── The Welcome with no folder open: its inline field and its forced generated run.
+    app.set_settings_open(false);
+    app.set_welcome_open(true);
+    app.set_empty_state(true);
+    settle(&app);
+    retype(&app, WEL, "52", "61");
+    assert_eq!(app.get_bench_target_mp(), 52, "premise: no Enter");
+    run(&app);
+    assert_eq!(last(&runs), Some((true, 61)), "Welcome: Run runs at the typed 61");
+    assert_eq!(value(&app, WEL).as_deref(), Some("61"), "the field shows the size that ran");
+    // A folder opens over a typed draft: the field unmounts, and the folder run neither commits it nor changes mode.
+    retype(&app, WEL, "61", "70");
+    app.set_empty_state(false);
+    settle(&app);
+    assert_eq!(value(&app, WEL), None, "premise: with a folder open the Welcome shows no size field");
+    run(&app);
+    assert_eq!(last(&runs), Some((false, 61)), "Welcome with a folder: the hidden 70 is not committed");
+}
+
 /// 2026-10-29 (owner, testing 1.1.0-rc.1, after mockups: "go with 11 and 11"; "group the 3
 /// background-related items together") — **THE CUSTOM AND IN THE BACKGROUND CARDS: 11 PX BETWEEN THE
 /// GROUPS AND UNDER EACH SMALL HEADING, 7 PX BETWEEN THE ROWS OF A GROUP; THE THREE BACKGROUND SETTINGS

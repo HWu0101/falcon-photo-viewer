@@ -246,8 +246,22 @@ pub(crate) fn ask_unshown(folder: std::path::PathBuf, origin: Option<std::path::
 /// the reply and its eventual menu change on the request that owns them.
 enum TargetOrder {
     Current,
+    /// A parent name or Back/Forward press while the photo's own list is still being discovered.
+    /// No order read or walk until the final list confirms this photo.
+    AfterDiscovery(Vec<(String, String)>, usize),
     Reading(OrderRead),
     Resolved(crate::roll_model::PhotoSort, bool),
+}
+
+pub(crate) fn after_discovery(folder: std::path::PathBuf, origin: Option<std::path::PathBuf>, stay: Stay,
+    remembered: Vec<(String, String)>, cap: usize, over_library: bool) {
+    ask_unshown(folder, origin, Some(stay));
+    FIRST.with(|f| {
+        if let Some(ask) = f.borrow_mut().as_mut() {
+            ask.order = TargetOrder::AfterDiscovery(remembered, cap);
+            if over_library { ask.source = ListSource::BehindLibrary; }
+        }
+    });
 }
 
 pub(crate) fn ask_target(folder: std::path::PathBuf, origin: Option<std::path::PathBuf>, stay: Option<Stay>,
@@ -356,7 +370,7 @@ pub(crate) fn unshown_sort(live: crate::roll_model::PhotoSort) -> Option<crate::
         let mut first = first.borrow_mut();
         let Some(ask) = first.as_mut() else { return Some(live) };
         match &ask.order {
-            TargetOrder::Current => Some(live),
+            TargetOrder::Current | TargetOrder::AfterDiscovery(..) => Some(live),
             TargetOrder::Resolved(sort, _) => Some(*sort),
             TargetOrder::Reading(read) => {
                 let (sort, journal) = read.poll()?;
@@ -370,17 +384,65 @@ pub(crate) fn unshown_sort(live: crate::roll_model::PhotoSort) -> Option<crate::
 /// The title bar's landing. Capture the file proof before changing the roll, including when the
 /// current photo belongs to a different connected list (its PhotoKey is local to that walk).
 pub(crate) struct Stay {
-    shown: crate::roll_stand::Shown,
+    target: StayTarget,
     unchanged: Box<dyn Fn() -> bool>,
     preparing: Option<Box<crate::library_open::OpenSession>>,
 }
 
+enum StayTarget {
+    Sibling { previous: bool, empty: Box<dyn Fn()> },
+    Shown { photo: crate::roll_stand::Shown, require_match: bool },
+    History {
+        file: std::path::PathBuf,
+        front_page: bool,
+        landed: Box<dyn FnOnce()>,
+        open_folder: Box<dyn FnOnce()>,
+        missing: bool,
+    },
+}
+
 impl Stay {
+    pub(crate) fn at_sibling(mut self, previous: bool, empty: impl Fn() + 'static) -> Self {
+        self.target = StayTarget::Sibling { previous, empty: Box::new(empty) };
+        self
+    }
+
     pub(crate) fn new(shot: &crate::Shot, unchanged: impl Fn() -> bool + 'static) -> Option<Self> {
         let folder = crate::identity::primary_path(shot)?.parent()?.to_owned();
         let shown = crate::roll_stand::Shown::Within(folder, shot.name.clone(), crate::roll_stand::Sources::of(shot));
-        Some(Self { shown, unchanged: Box::new(unchanged), preparing: None })
+        Some(Self { target: StayTarget::Shown { photo: shown, require_match: false }, unchanged: Box::new(unchanged), preparing: None })
     }
+
+    pub(crate) fn exact_visit(&self) -> bool {
+        matches!(self.target, StayTarget::Shown { require_match: true, .. } | StayTarget::History { .. })
+    }
+
+    pub(crate) fn during_visit(mut self, same_scan: impl Fn() -> bool + 'static) -> Self {
+        let unchanged = self.unchanged;
+        self.unchanged = Box::new(move || same_scan() && unchanged());
+        self
+    }
+
+    pub(crate) fn requiring_match(mut self) -> Self {
+        if let StayTarget::Shown { require_match, .. } = &mut self.target { *require_match = true; }
+        self
+    }
+
+    pub(crate) fn history(file: std::path::PathBuf, current: Option<Self>, front_page: bool,
+        landed: impl FnOnce() + 'static, open_folder: impl FnOnce() + 'static) -> Self {
+        let target = StayTarget::History { file, front_page, landed: Box::new(landed), open_folder: Box::new(open_folder), missing: false };
+        let unchanged = current.map_or_else(|| Box::new(|| true) as Box<dyn Fn() -> bool>, |s| s.unchanged);
+        Self { target, unchanged, preparing: None }
+    }
+}
+
+/// The file a visit kept is the primary file of the pair. Resolve it against the final walk,
+/// without assuming the stem is the row name or a key from the old walk still names this photo.
+fn history_rank(list: &RollSnapshot, file: &std::path::Path) -> Option<usize> {
+    let (folder, leaf) = (file.parent()?, file.file_name()?);
+    let node = list.folders.values().find(|node| node.path.as_path() == folder)?;
+    let row = (0..node.record.len()).find(|&row| node.record.primary_leaf(row) == Some(leaf))?;
+    list.order.ranks.get(&PhotoKey { folder: node.ix, row: row as u32 }).copied()
 }
 
 /// While another roll is being made, its root and the root of the list on screen can differ.
@@ -393,7 +455,13 @@ pub(crate) fn installed_root() -> Option<Arc<std::path::PathBuf>> {
 
 /// A second press for the list on screen still supersedes any unfinished request.
 pub(crate) fn already_connected(target: &std::path::Path) -> bool {
-    if crate::library_open::library_installed() && installed_root().is_some_and(|p| crate::row_menu::same_folder(&p, target)) {
+    // A reveal can add neighbouring branches without listing loose photos at their parent.
+    // Neither the original walk alone nor its new heading then describes a full folder open.
+    if crate::library_open::library_installed() && crate::library_open::session().is_some_and(|session| {
+        session.try_borrow().is_ok_and(|opening| opening.installed_session().is_some()
+            && opening.scope_root().is_some_and(|p| crate::row_menu::same_folder(p, target))
+            && opening.root().is_some_and(|p| crate::row_menu::same_folder(&p, target)))
+    }) {
         end_first();
         return true;
     }
@@ -415,9 +483,18 @@ pub(crate) fn poll_stay(app: &MainWindow, opening: &RefCell<crate::library_open:
     -> Option<crate::library_open::ReadyWindow> {
     let (next, ready) = FIRST.with(|f| {
         let mut first = f.borrow_mut();
-        let stay = first.as_mut()?.stay.as_mut()?;
-        if in_flight || app.get_library_mounted() || app.get_front_page_open() || !(stay.unchanged)() {
+        let ask = first.as_mut()?;
+        let stay = ask.stay.as_mut()?;
+        let front_page = matches!(stay.target, StayTarget::History { front_page: true, .. });
+        if in_flight && !matches!(ask.order, TargetOrder::AfterDiscovery(..))
+            || app.get_library_mounted() != (ask.source == ListSource::BehindLibrary)
+            || app.get_front_page_open() != front_page || !(stay.unchanged)() {
             *first = None;
+            return None;
+        }
+        if let TargetOrder::AfterDiscovery(remembered, cap) = &mut ask.order {
+            if in_flight || app.get_opening_photo() { return None; }
+            ask.order = TargetOrder::Reading(read_order(ask.folder.clone()?, std::mem::take(remembered), *cap));
             return None;
         }
         let ready = stay.preparing.as_mut()?.poll_with_holds(None, Default::default())?;
@@ -432,22 +509,47 @@ pub(crate) fn poll_stay(app: &MainWindow, opening: &RefCell<crate::library_open:
 
 /// Wait for the order to settle before looking up the photo. A missing or ambiguous match can
 /// only be decided once every folder is known. Do the path search once, never every frame.
-fn prepare_stay(list: Arc<RollSnapshot>) {
+fn prepare_stay(app: &MainWindow, list: Arc<RollSnapshot>) {
     if !list.list_final() { return; }
     let preparing = FIRST.with(|f| {
         let mut first = f.borrow_mut();
         let ask = first.as_mut()?;
         let stay = ask.stay.as_mut()?;
-        let rank = stay.shown.parked_key(&list).and_then(|key| list.order.ranks.get(&key).copied());
-        // The open folder's ordinary list is already the connected one when no photo lies in a folder inside it
-        // (it has no folders, or none of them holds a photo): nothing is swapped, so zoom and Compare stay.
-        let own = ask.origin.as_deref().zip(ask.folder.as_deref()).is_some_and(|(open, target)| crate::row_menu::same_folder(open, target));
-        if rank.is_some() && !crate::library_open::library_installed() && own
-            && list.order.photos.iter().all(|key| key.folder == 0) {
-            return None;
-        }
+        let rank = match &mut stay.target {
+            // A late child can change the last photo, so both directions use the settled list.
+            StayTarget::Sibling { previous, empty } => {
+                let Some(last) = list.order.photos.len().checked_sub(1) else {
+                    empty();
+                    return None;
+                };
+                if *previous { last } else { 0 }
+            }
+            StayTarget::History { file, missing, .. } => {
+                let Some(rank) = history_rank(&list, file) else {
+                    // first_open will release the request and the borrowed roll before reopening.
+                    *missing = true;
+                    return Some(());
+                };
+                rank
+            }
+            StayTarget::Shown { photo: shown, require_match } => {
+                let rank = shown.parked_key(&list).and_then(|key| list.order.ranks.get(&key).copied());
+                if *require_match && rank.is_none() {
+                    crate::roll_view::choice::say(app, crate::i18n::tr("This photo isn’t in the parent folder’s list."));
+                    return None;
+                }
+                // The open folder's ordinary list is already the connected one when no photo lies in a folder inside it
+                // (it has no folders, or none of them holds a photo): nothing is swapped, so zoom and Compare stay.
+                let own = ask.origin.as_deref().zip(ask.folder.as_deref()).is_some_and(|(open, target)| crate::row_menu::same_folder(open, target));
+                if rank.is_some() && !crate::library_open::library_installed() && own
+                    && list.order.photos.iter().all(|key| key.folder == 0) {
+                    return None;
+                }
+                rank.unwrap_or(0)
+            }
+        };
         let mut next = Box::new(crate::library_open::session()?.borrow().replacement());
-        match next.open_with_partner(list, rank.unwrap_or(0), None) {
+        match next.open_with_partner(list, rank, None) {
             Ok(true) => {
                 stay.preparing = Some(next);
                 ask.opened = true;
@@ -471,7 +573,8 @@ enum ListSource {
 }
 
 pub(crate) fn behind_library() -> Option<std::path::PathBuf> {
-    FIRST.with(|f| f.borrow().as_ref().filter(|ask| ask.source == ListSource::BehindLibrary)?.folder.clone())
+    FIRST.with(|f| f.borrow().as_ref().filter(|ask| ask.source == ListSource::BehindLibrary
+        && !matches!(ask.order, TargetOrder::AfterDiscovery(..)))?.folder.clone())
 }
 
 /// A "Show all in photo view".
@@ -496,8 +599,20 @@ struct FirstAsk {
 /// shown ends (the open's landing and the Library's move to its folder are not one step).
 const ASTRAY: u8 = 3;
 
-fn end_first() {
+pub(crate) fn cancel_visit() {
+    FIRST.with(|f| { f.borrow_mut().take_if(|ask| ask.stay.as_ref().is_some_and(Stay::exact_visit)); });
+}
+
+pub(crate) fn end_first() {
     FIRST.with(|f| *f.borrow_mut() = None);
+}
+
+/// Stay declined an already prepared Library list. No landing will consume
+/// its click, Compare or zoom request.
+pub(crate) fn cancel_open() {
+    end_first();
+    ASKED.with(|asked| asked.set(false));
+    PENDING.with(|pending| pending.set(None));
 }
 
 /// Whether an ask is live, waiting or with its list still joining (for the rows).
@@ -526,7 +641,8 @@ pub(crate) fn library_at() -> Option<Rc<std::path::Path>> {
 /// is shown (`mounted`): the shown roll makes its own list.
 pub(crate) fn unshown_folder(mounted: bool) -> Option<std::path::PathBuf> {
     if mounted { return None; }
-    FIRST.with(|f| f.borrow().as_ref().filter(|a| a.source == ListSource::Photo || a.opened).and_then(|a| a.folder.clone()))
+    FIRST.with(|f| f.borrow().as_ref().filter(|a| !matches!(a.order, TargetOrder::AfterDiscovery(..))
+        && (a.source == ListSource::Photo || a.opened)).and_then(|a| a.folder.clone()))
         .or_else(|| joining_root().map(|root| (*root).clone()))
 }
 
@@ -647,7 +763,7 @@ pub(crate) fn end_above(app: &MainWindow) {
 /// for its first photo once that photo is decided (`RollSnapshot::first_photo_decided`): before that, an unread folder,
 /// date or star could still put another photo first. [`first_open`] opens it, after the tick has let go of the roll.
 /// A title bar press with a photo instead waits for the settled order and stages the matching
-/// file (or the first photo if unproved). Only `poll_stay` can accept that replacement.
+/// file (only the menu and active double click allow a first-photo fallback). Only `poll_stay` can accept that replacement.
 /// While the engine is subscribed, also offer this frame's list. `in_flight` describes an explicit
 /// folder open. `open` is the folder currently open in the photo view.
 ///
@@ -671,13 +787,19 @@ fn first_step(app: &MainWindow, roll: &RollView, in_flight: bool, open: Option<&
         let mut engine = session.borrow_mut();
         if engine.joining() { engine.observe_join(at.as_deref(), roll.list()); }
     }
-    let Some(opened) = FIRST.with(|f| f.borrow().as_ref().map(|a| a.opened)) else { return };
+    let Some((opened, deferred)) = FIRST.with(|f| f.borrow().as_ref().map(|a|
+        (a.opened, matches!(a.order, TargetOrder::AfterDiscovery(..))))) else { return };
     let mounted = app.get_library_mounted();
     if opened {
         let left = FIRST.with(|f| f.borrow().as_ref().is_some_and(|ask| {
             !ask.folder.as_deref().zip(at.as_deref()).is_some_and(|(a,b)| crate::row_menu::same_folder(a,b))
         }));
         if left || in_flight { end_first(); }
+        return;
+    }
+    // Discovery has no target walk yet, so there is no roll to match or time out.
+    if deferred {
+        if FIRST.with(|f| f.borrow().as_ref().is_some_and(|a| a.origin.as_deref() != open)) { end_first(); }
         return;
     }
     // Before its photo opens: an unshown ask ends when the person shows the Library, or when the photo view opens
@@ -729,7 +851,7 @@ fn first_step(app: &MainWindow, roll: &RollView, in_flight: bool, open: Option<&
     }
     let Some(list) = roll.list() else { return };
     if staying() {
-        prepare_stay(list);
+        prepare_stay(app, list);
     } else if list.first_photo_decided() {
         FIRST.with(|f| if let Some(ask) = f.borrow_mut().as_mut() { ask.opened = true; });
         FIRST_READY.with(|r| *r.borrow_mut() = Some(list));
@@ -750,8 +872,15 @@ pub(crate) fn open_taken() -> bool {
     ASKED.with(Cell::get)
 }
 
-/// The list [`first_tick`] took: its first photo opens through the click's own way into the engine.
+/// After the roll and folder have been released, open a missing visit's folder or the first photo.
 pub(crate) fn first_open() {
+    let missing = FIRST.with(|f| f.borrow_mut().take_if(|ask| {
+        matches!(ask.stay.as_ref().map(|s| &s.target), Some(StayTarget::History { missing: true, .. }))
+    }));
+    if let Some(Stay { target: StayTarget::History { open_folder, .. }, unchanged, .. }) = missing.and_then(|ask| ask.stay) {
+        if unchanged() { open_folder(); }
+        return;
+    }
     let Some(shown) = FIRST_READY.with(|r| r.borrow_mut().take()) else { return };
     if let Some(open) = PHOTO.with(|p| p.borrow().clone()) {
         FIRST_OPENING.with(|o| o.set(true));
@@ -852,15 +981,18 @@ pub(crate) fn landed(app: &slint::Weak<MainWindow>, ticket: Ticket) {
     }
     let ask = PENDING.with(Cell::take);
     // The explicit open is finished. Its installed engine session owns any remaining arrivals.
-    let target = FIRST.with(|f| f.borrow_mut().take_if(|first| first.opened).map(|first| (first.source, first.order)));
+    let target = FIRST.with(|f| f.borrow_mut().take_if(|first| first.opened));
     let Some(app) = app.upgrade() else { return };
-    if let Some((source, TargetOrder::Resolved((method, desc), journal))) = target {
-        if source == ListSource::BehindLibrary { end_above(&app); }
-        app.set_sort_method(method.as_i32());
-        app.set_sort_desc(desc);
-        app.set_roll_folder_sort_method(method.as_i32());
-        app.set_roll_folder_sort_desc(desc);
-        app.set_roll_root_has_journal(journal);
+    if let Some(first) = target {
+        if let Some(StayTarget::History { landed, .. }) = first.stay.map(|s| s.target) { landed(); }
+        if let TargetOrder::Resolved((method, desc), journal) = first.order {
+            if first.source == ListSource::BehindLibrary { end_above(&app); }
+            app.set_sort_method(method.as_i32());
+            app.set_sort_desc(desc);
+            app.set_roll_folder_sort_method(method.as_i32());
+            app.set_roll_folder_sort_desc(desc);
+            app.set_roll_root_has_journal(journal);
+        }
     }
     if app.get_library_mounted() {
         app.invoke_show_photo_view();
@@ -911,7 +1043,7 @@ pub(crate) fn at_landing(app: &MainWindow, keys: &[PhotoKey], generation: u64) {
 pub(crate) fn photo_shown(app: &MainWindow, current: usize, generation: u64) {
     let Some((list, place)) = ZOOM_WAIT.with(Cell::get) else { return };
     let gone = app.get_library_mounted() || list != generation || place != current || app.get_compare()
-        || (app.get_zoom() - 1.0).abs() > 0.01 || app.get_cur_failed() || app.get_cur_unsupported();
+        || !app.get_at_fit() || app.get_cur_failed() || app.get_cur_unsupported();
     if gone {
         ZOOM_WAIT.with(|w| w.set(None));
         return;

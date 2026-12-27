@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
 pub(super) struct Rig {
     app: MainWindow,
     pub(super) actions: Actions,
-    #[cfg(windows)]
     scans: Scans,
     pub(super) memory: FolderMemory,
     pub(super) rereads: Reread,
@@ -126,12 +125,9 @@ impl Rig {
             (_wb_req_rx, _wb_res_tx, _exif_req_rx, _exif_res_tx, _dims_req_rx, _upload_job_rx, library),
             (meta, len_atomic, file_history, file_queue, sel_status_slot, act_seq, applying_rotations),
             (fast, l2, cloud_retry, photo_details, delete_recover),
-            #[cfg(not(windows))]
-            scans,
             film,
         ));
         Self { app, actions, memory,
-            #[cfg(windows)]
             scans,
             rereads, shots, folders, current, cur_atomic, review, select: selection,
             l2: l2_kept, film: film_kept, fast: fast_kept, detail, detail_epoch, detail_dim, scrub_dim, output, raw,
@@ -289,8 +285,11 @@ fn compare_reread_land(rig: &Rig, dir: &Path) {
     let mut reread = rig.rereads.reread.borrow_mut();
     let gen = rig.memory.generation().load(Ordering::Relaxed);
     let ticket = reread.start(gen, 0).unwrap();
+    let library = library_open::member(dir);
     let input = file_queue::ListingInput {
-        review_on_return: None, library: library_open::member(dir), live: rig.list(),
+        review_on_return: (ticket.returning && library.is_none())
+            .then(|| crate::review_return::ReturnCheck::for_row(&rig.folders.row(), dir)),
+        library, live: rig.list(),
         live_sort: None, sort_lru: Vec::new(), sort_cap: 0, inline_dates: false,
     };
     let listed = file_queue::run_listing(dir, input, falcon_decode::scan_folder_with_metadata);
@@ -301,6 +300,232 @@ fn compare_reread_land(rig: &Rig, dir: &Path) {
     drop(reread);
     done.land_by_photo = Some(support::Named::default());
     (rig.actions.apply_scan)(*done);
+}
+
+#[test]
+fn reread_review_changed_listing_merges_before_saving_the_outgoing_row() {
+    let rig = Rig::new();
+    let dir = std::env::temp_dir().join(format!("falcon-return-merge-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join(support::SELECTION_FILE);
+    std::fs::write(dir.join("a.jpg"), []).unwrap();
+    std::fs::write(&file, br#"{"photos":{"a":{"rating":1}}}"#).unwrap();
+    (rig.actions.apply_scan)(open_scan(&dir, 1));
+    let id = rig.review.id_at(0).unwrap();
+    rig.review.edit(id, &|r| review_store::Review { rating: 5, ..r }).unwrap();
+
+    // A second window marked both the old photo and a new arrival while this one was away.
+    std::fs::write(dir.join("b.jpg"), []).unwrap();
+    std::fs::write(&file, br#"{"photos":{"a":{"flag":true,"rating":3},"b":{"reject":true,"rating":4}},
+        "rotations":{"a":1},"resume_shot":"b"}"#).unwrap();
+    compare_reread_land(&rig, &dir);
+
+    let saved = support::parse_selection(&std::fs::read(&file).unwrap()).unwrap();
+    assert!(saved.photos["a"].flag, "the outgoing save must include the outside pick");
+    assert_eq!(saved.photos["a"].rating, 5, "our unsaved rating wins just its own field");
+    assert!(saved.photos["b"].reject);
+    assert_eq!(saved.photos["b"].rating, 4);
+    assert_eq!(saved.rotations["a"], 1);
+    assert_eq!(rig.on(), "a");
+    let at = |name| rig.list().iter().position(|s| s.name == name).unwrap();
+    assert_eq!(rig.review.id_at(at("a")), Some(id));
+    assert_eq!(rig.review.rating_at(at("a")), 5);
+    assert_eq!(rig.review.marks_at(at("a")), crate::MARK_FLAG);
+    assert_eq!(rig.rot.delta_of(at("a")), 1);
+    assert_eq!(rig.review.rating_at(at("b")), 4);
+    assert_eq!(rig.review.marks_at(at("b")), crate::MARK_REJECT);
+
+    // This time all changes are outside. Neither the landing nor leaving the folder
+    // should rewrite the file or send the other window's stars to a sidecar.
+    rig.app.set_xmp_sync(true);
+    let outside = br#"{"photos":{"a":{"rating":2},"b":{"flag":true}},"resume_shot":"a"}"#;
+    std::fs::write(&file, outside).unwrap();
+    std::fs::remove_file(dir.join("b.jpg")).unwrap();
+    compare_reread_land(&rig, &dir);
+    assert_eq!(rig.review.rating_at(0), 2);
+    assert_eq!(rig.review.marks_at(0), 0);
+    assert_eq!(rig.rot.delta_of(0), 0);
+    assert!(rig.folders.row().leftovers.borrow()["b"].flag);
+    outgoing_flush(&rig.app, &rig.shots, &rig.review, &rig.folders, &rig.rot, &rig.undo, rig.memory.generation())();
+    assert_eq!(std::fs::read(&file).unwrap(), outside);
+    assert!(!falcon_decode::sidecar_path_for(&dir.join("a.jpg"), false).exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn unreadable_review(tag: &str) -> (Rig, PathBuf) {
+    let dir = generated_folder_for(tag, 2);
+    std::fs::File::create(dir.join(support::SELECTION_FILE)).unwrap()
+        .set_len(support::SELECTION_MAX_BYTES + 1).unwrap();
+    let rig = Rig::new();
+    let id = support::begin_explicit_scan(&rig.scans.scan_id, &rig.scans.scan_done);
+    (rig.actions.apply_scan)(open_scan(&dir, id));
+    assert!(support::review_data_unresolved(&dir));
+    (rig, dir)
+}
+
+/// Run the resolver and the ordinary opening worker, including the current-request check.
+fn open_after_edit(rig: &Rig, path: PathBuf) {
+    let wait = |ready: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(Instant::now() < deadline, "opening worker did not finish");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    (rig.actions.begin_reload)(path);
+    wait(&|| rig.scans.resolved_open.lock().unwrap().is_some());
+    let resolved = rig.scans.resolved_open.lock().unwrap().take().unwrap();
+    let listed = resolved.target.is_ok();
+    (rig.actions.begin_resolved)(resolved);
+    if listed {
+        wait(&|| rig.scans.scan_done.lock().unwrap().is_some());
+        land_open_scan_slots(&rig.scans, false, &*rig.actions.apply_scan);
+    }
+}
+
+/// Falsifier: skip unresolved rows or trust the flush clock, which also counts panel and resume changes.
+#[test]
+fn unreadable_review_close_waits_only_for_real_edits() {
+    let (rig, dir) = unreadable_review("unread-close");
+    let row = rig.folders.row();
+    let poll = |dirty| library_persistence::SaveState::default().with_photo(&row, &rig.review, dirty);
+    row.attrs.borrow_mut().resume_shot = Some(rig.on());
+    assert_eq!(poll(true).outstanding(), 0);
+    let id = rig.review.id_at(0).unwrap();
+    rig.review.edit(id, &|r| review_store::Review { rating: 5, ..r }).unwrap();
+    let latch = Cell::new(false);
+    assert!(poll(true).defer_close(&latch), "the first close must wait even before a flush");
+    outgoing_flush(&rig.app, &rig.shots, &rig.review, &rig.folders, &rig.rot, &rig.undo, rig.memory.generation())();
+    let saves = poll(false);
+    assert_eq!(saves.failed.as_slice(), std::slice::from_ref(&dir));
+    assert_eq!(saves.outstanding(), 1);
+    assert!(!saves.defer_close(&latch), "a repeat still closes");
+    rig.review.edit(id, &|_| Default::default()).unwrap();
+    assert_eq!(poll(true).outstanding(), 0, "the rating was removed");
+    rig.rot.load_rotations(&BTreeMap::from([(rig.on(), 1)]), &rig.list());
+    assert_eq!(poll(false).outstanding(), 1, "a turn alone is an edit");
+    support::note_review_load(&dir, support::ReviewLoad::Absent);
+}
+
+/// Falsifier: swap on the first scan result, accept an older answer, or clear the live mark on Stay.
+#[test]
+fn unreadable_review_switch_waits_for_leave_and_keeps_the_original_file() {
+    let (rig, dir) = unreadable_review("unread-switch");
+    let other = generated_folder_for("unread-destination", 1);
+    let file = dir.join(support::SELECTION_FILE);
+    let id = rig.review.id_at(0).unwrap();
+    rig.review.edit(id, &|r| review_store::Review { mark: MARK_REJECT, ..r }).unwrap();
+    open_after_edit(&rig, other.join("missing.jpg"));
+    assert_eq!(rig.app.get_confirm_kind(), 0);
+    let mut failed = open_scan(&other, support::begin_explicit_scan(&rig.scans.scan_id, &rig.scans.scan_done));
+    failed.scan_err = true;
+    (rig.actions.apply_scan)(failed);
+    assert_eq!(rig.app.get_confirm_kind(), 0);
+    assert_eq!(rig.review.id_at(0), Some(id));
+    open_after_edit(&rig, other.join("IMG_00000.jpg"));
+    assert_ne!(rig.app.get_confirm_kind(), 0, "ask before replacing the edited folder");
+    rig.app.invoke_confirm_answer(0);
+    assert!(!rig.app.get_scanning());
+    assert_eq!(rig.review.id_at(0), Some(id));
+    assert_eq!(rig.review.marks_at(0), MARK_REJECT);
+    open_after_edit(&rig, other.clone());
+    support::begin_explicit_scan(&rig.scans.scan_id, &rig.scans.scan_done);
+    rig.app.invoke_confirm_answer(1);
+    assert_eq!(rig.review.id_at(0), Some(id), "the previous answer cannot authorize a new request");
+    // A prepared combined list can also replace the photo folder.
+    prepare_combined_leave(&rig);
+    rig.app.invoke_confirm_answer(0);
+    assert!(!roll_open::open_taken());
+    assert_eq!(rig.review.marks_at(0), MARK_REJECT);
+    open_after_edit(&rig, other.clone());
+    rig.app.invoke_confirm_answer(1);
+    assert_eq!(rig.memory.open_folder.borrow().as_ref(), Some(&other));
+    assert_eq!(std::fs::metadata(file).unwrap().len(), support::SELECTION_MAX_BYTES + 1);
+    support::note_review_load(&dir, support::ReviewLoad::Absent);
+}
+
+fn prepare_combined_leave(rig: &Rig) {
+    *rig.library_opening.borrow_mut() = library_open::OpenSession::for_counter_test();
+    library_open::bind(&rig.library_opening);
+    let open = roll_open::wire(&rig.app, &rig.roll, Box::new(library_open::open_at_rank));
+    open(library_open::tests::snapshot(vec![1, 1]), 0);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let ready = loop {
+        if let Some(ready) = rig.library_opening.borrow_mut().poll(None) { break ready; }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    };
+    (rig.actions.apply_scan)(ready.into_scan());
+    assert_eq!(rig.app.get_confirm_kind(), confirm_dialog::ConfirmKind::LeaveFolder as i32);
+    assert!(roll_open::open_taken());
+}
+
+#[test]
+fn unreadable_review_replaced_question_stays_and_releases_the_combined_list() {
+    use confirm_dialog::ConfirmKind;
+    let (rig, dir) = unreadable_review("unread-replaced");
+    let id = rig.review.id_at(0).unwrap();
+    rig.review.edit(id, &|r| review_store::Review { mark: MARK_REJECT, ..r }).unwrap();
+    prepare_combined_leave(&rig);
+    // Library export finishes counting after the Leave question opened.
+    let dialog = crate::test_rig::confirm_state();
+    dialog.tell_library_collide(1, "1 of 2 already exists");
+    confirm_dialog::ask(&rig.app, &dialog, ConfirmKind::ExportCollide);
+    crate::test_rig::confirm_step(&rig.app);
+    assert_eq!(rig.app.get_confirm_kind(), ConfirmKind::ExportCollide as i32);
+    assert!(!roll_open::open_taken(), "the old click cannot carry over to the next list");
+    assert!(!rig.library_opening.borrow().active());
+    rig.app.invoke_leave_folder_answer(true);
+    assert_eq!(rig.review.id_at(0), Some(id));
+    assert_eq!(rig.review.marks_at(0), MARK_REJECT);
+    support::note_review_load(&dir, support::ReviewLoad::Absent);
+}
+
+#[test]
+fn unreadable_review_failed_back_cannot_claim_a_later_open() {
+    let (rig, dir) = unreadable_review("unread-back");
+    let other = generated_folder_for("unread-back-target", 1);
+    let id = rig.review.id_at(0).unwrap();
+    rig.review.edit(id, &|r| review_store::Review { rating: 4, ..r }).unwrap();
+    let target = front_nav::Place::front(&other, 12.0);
+    let request = support::begin_explicit_scan(&rig.scans.scan_id, &rig.scans.scan_done);
+    {
+        let mut front = rig.memory.front.borrow_mut();
+        front.history.see(target.clone());
+        front.history.see(front_nav::Place::photo(&dir, None));
+        front.history.go(false).unwrap();
+        front.resolved(request, front_nav::Trip { restore: Some(target.scroll), folder: Some(other.clone()), ..Default::default() });
+    }
+    let mut failed = open_scan(&other, request);
+    failed.scan_err = true;
+    (rig.actions.apply_scan)(failed);
+    let mut front = rig.memory.front.borrow_mut();
+    front.history.see(target);
+    assert!(!front.history.can_forward(), "the next visit is a fresh open, not the failed Back");
+    support::note_review_load(&dir, support::ReviewLoad::Absent);
+}
+
+/// Falsifier: a successful reopen starts fresh or the outgoing save overwrites the recovered flags.
+#[test]
+fn unreadable_review_reopen_merges_our_rating_with_recovered_marks() {
+    let (rig, dir) = unreadable_review("unread-retry");
+    let file = dir.join(support::SELECTION_FILE);
+    let id = rig.review.id_at(0).unwrap();
+    rig.review.edit(id, &|r| review_store::Review { rating: 5, ..r }).unwrap();
+    open_after_edit(&rig, dir.join("IMG_00001.jpg"));
+    assert_eq!(rig.on(), "IMG_00001");
+    assert_eq!(rig.review.rating_at(0), 5);
+    assert!(support::review_data_unresolved(&dir));
+    std::fs::write(&file, br#"{"photos":{"IMG_00000":{"rating":2,"flag":true},"gone":{"reject":true}}}"#).unwrap();
+    open_after_edit(&rig, dir.clone());
+    assert_eq!(rig.app.get_confirm_kind(), 0);
+    assert!(!support::review_data_unresolved(&dir));
+    assert_eq!(rig.review.rating_at(0), 5);
+    assert_eq!(rig.review.marks_at(0), MARK_FLAG);
+    outgoing_flush(&rig.app, &rig.shots, &rig.review, &rig.folders, &rig.rot, &rig.undo, rig.memory.generation())();
+    let saved = support::parse_selection(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(saved.photos["IMG_00000"].rating, 5);
+    assert!(saved.photos["IMG_00000"].flag && saved.photos["gone"].reject);
 }
 
 fn set_compare_pair(rig: &Rig, a: usize, b: usize) {
@@ -371,6 +596,37 @@ fn compare_reread_announces_each_external_removal_once() {
     std::fs::remove_file(dir.join("IMG_00004.jpg")).unwrap();
     compare_reread_land(&rig, &dir);
     assert_eq!(count(), 1, "a later landing does not repeat the notification");
+}
+
+/// F31.1: an Export sheet not yet pressed belongs to the folder it was opened over. Its Export reads the folder on screen
+/// at the press (`transfers::export_web`; over the Library the roll that follows it), so a sheet left open across a drop
+/// or an outside open would export the new folder. A same-folder rescan keeps the sheet; another folder's landing closes
+/// it, through the editor's own Cancel when a preset draft is open.
+/// Falsifier: drop the `export_editor::invalidate_sheet` call after `reset_transient_ui` in `apply_scan` and the sheet
+/// stays open over the new folder.
+#[test]
+fn export_sheet_closes_when_another_folder_lands() {
+    let rig = Rig::new();
+    let app = &rig.app;
+    let (a, b) = (generated_folder_for("export-sheet-a", 3), generated_folder_for("export-sheet-b", 3));
+    let cancels = Rc::new(Cell::new(0));
+    let counted = cancels.clone();
+    app.on_export_editor_cancel(move || counted.set(counted.get() + 1));
+    (rig.actions.apply_scan)(open_scan(&a, 1));
+    app.set_export_open(true);
+    app.set_export_mode(0);
+    (rig.actions.apply_scan)(open_scan(&a, 0));
+    assert!(app.get_export_open(), "a rescan of the same folder keeps the sheet");
+    (rig.actions.apply_scan)(open_scan(&b, 2));
+    assert!(!app.get_export_open(), "another folder's landing closes the sheet opened over the first");
+    assert_eq!(cancels.get(), 0, "the list mode has no draft to revert");
+    // The preset editor with its font picker open: the draft is reverted by the editor's Cancel.
+    app.set_export_open(true);
+    app.set_export_mode(1);
+    app.set_wm_font_open(true);
+    (rig.actions.apply_scan)(open_scan(&a, 3));
+    assert!(!app.get_export_open() && !app.get_wm_font_open());
+    assert_eq!(cancels.get(), 1, "the unsaved preset draft goes through the editor's Cancel");
 }
 
 /// One uncompressed, eight-bit grayscale TIFF strip, written entirely from the test pixels.
@@ -1060,8 +1316,8 @@ fn history_182_an_opened_empty_folder_is_a_back_and_forward_step_in_either_view(
                 photo_side(app, open, open, false, photo))
         };
         let id = Cell::new(0);
-        let land = |target: &Path, trip: Option<Trip>| {
-            let dir = open_target(target, trip.as_ref()).unwrap().0;
+        let land = |target: &Path, mut trip: Option<Trip>| {
+            let dir = open_target(target, trip.as_mut()).unwrap().0;
             id.set(id.get() + 1);
             rig.memory.front.borrow_mut().resolved(id.get(), trip.unwrap_or_default());
             (rig.actions.apply_scan)(open_scan(&dir, id.get()));
@@ -1111,6 +1367,122 @@ fn history_182_an_opened_empty_folder_is_a_back_and_forward_step_in_either_view(
     }
 }
 
+/// A missing photo belongs to its own visit. Even if the next folder contains the same
+/// name, Back and Forward must reach the saved folder and let us continue through it.
+#[test]
+fn ordinary_history_missing_photo_opens_its_folder_and_keeps_both_directions() {
+    use crate::roll_view::choice;
+    let rig = Rig::new();
+    let a = &rig.app;
+    wire_front(a, &rig.memory, rig.actions.begin_open.clone());
+    choice::set_voice(choice::Voice {
+        say: Box::new(|a, text, _| a.set_toast_text(text.into())),
+        ask: Box::new(|_, _| panic!("unexpected question")),
+    });
+    let before = generated_folder_for("history_before", 1);
+    let saved = generated_folder_for("history_saved", 0);
+    let after = generated_folder_for("history_after", 1);
+    let file = saved.join("IMG_00000.jpg");
+    let remaining = saved.join("remaining.jpg");
+    std::fs::write(&remaining, [1; 32]).unwrap();
+    let observe = |dir: &Path, photo: &Path| {
+        let place = front_nav::Place::photo(dir, Some(photo));
+        front_nav::look_at_window(a, &rig.memory.front, false, Some(place.clone()), Some(place));
+    };
+    let wait = |ready: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    for forward in [false, true] {
+        rig.memory.front.borrow_mut().clear();
+        std::fs::write(&file, [1; 32]).unwrap();
+        let (from, beyond) = if forward { (&before, &after) } else { (&after, &before) };
+        (rig.actions.apply_scan)(open_scan(from, 1));
+        observe(&before, &before.join("IMG_00000.jpg"));
+        observe(&saved, &file);
+        observe(&after, &after.join("IMG_00000.jpg"));
+        if forward {
+            let mut front = rig.memory.front.borrow_mut();
+            for _ in 0..2 {
+                let place = front.history.go(false).unwrap();
+                assert!(front.history.see(place));
+            }
+        }
+        std::fs::remove_file(&file).unwrap();
+        a.set_toast_text("".into());
+        if forward { a.invoke_nav_forward(); } else { a.invoke_nav_back(); }
+        wait(&|| rig.scans.resolved_open.lock().unwrap().is_some());
+        let resolved = rig.scans.resolved_open.lock().unwrap().take().unwrap();
+        assert_eq!(resolved.target.as_ref().ok(), Some(&(saved.clone(), None)));
+        (rig.actions.begin_resolved)(resolved);
+        wait(&|| rig.scans.scan_done.lock().unwrap().is_some());
+        let done = rig.scans.scan_done.lock().unwrap().take().unwrap();
+        assert_eq!(done.dir, saved);
+        (rig.actions.apply_scan)(done);
+        assert_eq!(a.get_toast_text(), "The previous photo is no longer available.");
+        assert_eq!(rig.list()[*rig.current.borrow()].jpg.as_ref(), Some(&remaining));
+        observe(&saved, &remaining);
+        assert!(a.get_nav_back_on() && a.get_nav_forward_on());
+        assert_eq!(&rig.memory.front.borrow_mut().history.go(forward).unwrap().folder, beyond);
+    }
+}
+
+#[test]
+fn pending_folder_survives_a_blocked_arrow_but_not_a_real_step() {
+    pending_folder_at_end(false);
+}
+
+#[test]
+fn pending_folder_survives_a_blocked_wheel_but_not_a_real_step() {
+    pending_folder_at_end(true);
+}
+
+fn pending_folder_at_end(wheel: bool) {
+    let (rig, dir) = opened(if wheel { "pending_wheel" } else { "pending_arrow" }, 2, 1);
+    let a = &rig.app;
+    let nav = &rig.navigation;
+    let photo = photo_at_press(&rig.shots, &rig.current, nav);
+    let step = |dir: i32| {
+        let from = *rig.current.borrow();
+        if wheel {
+            let now = *nav.wheel_advance.borrow() + Duration::from_millis(150);
+            *nav.wheel_at.borrow_mut() = now;
+            nav.wheel_accum.set(dir);
+            navigation::step_wheel_advance(a, now, 2, &nav.wheel_accum, &nav.wheel_at, &nav.wheel_advance,
+                &nav.last_motion, &rig.current, &rig.list(), &rig.detail.cache, &rig.detail.failed, &Cell::new(30.),
+                &RefCell::new(support::DetailPace::default()), 0, &rig.film.thumbs, &rig.fast.cache, &rig.film.failed,
+                &rig.fast.failed, &rig.film.cloud_skipped, &Cell::new(comparison::NavKind::Relative), 0,
+                support::EfficiencyLimits::RELEASED, navigation::WheelToast {
+                    counts_unread: &Cell::new(false), left: &Cell::new(0), at: &Cell::new(None),
+                });
+            if *rig.current.borrow() != from { support::note_navigation(&nav.nav_count); }
+        } else {
+            let next = review_pin::next_photo(2, from, i64::from(dir), None);
+            let moved = rig.comparison.write_step(a, None, from, next.to, &mut rig.current.borrow_mut());
+            nav.note_navigation(moved);
+        }
+    };
+    for (at, outward) in [(1, 1), (0, -1)] {
+        *rig.current.borrow_mut() = at;
+        let stay = photo().unwrap();
+        let stay = if at == 1 { stay.at_sibling(false, || panic!("unexpected empty folder")) } else { stay.requiring_match() };
+        roll_open::ask_unshown(dir.clone(), Some(dir.clone()), Some(stay));
+        step(outward);
+        assert_eq!(*rig.current.borrow(), at);
+        roll_open::poll_stay(a, &rig.library_opening, false);
+        assert!(roll_open::staying(), "a step past the end changed nothing");
+        step(-outward);
+        assert_ne!(*rig.current.borrow(), at);
+        step(outward);
+        assert_eq!(*rig.current.borrow(), at);
+        roll_open::poll_stay(a, &rig.library_opening, false);
+        assert!(!roll_open::staying(), "moving away and back still cancels");
+    }
+}
+
 /// Exercise the actual scan landing, including the stage reset and the new list used by the strip and grid.
 #[test]
 fn connected_menu_lands_on_the_shown_file_without_clearing_the_stage() {
@@ -1127,7 +1499,7 @@ fn connected_menu_lands_on_the_shown_file_without_clearing_the_stage() {
     let moved = slint::Image::from_rgb8(slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(24, 32));
     library_open::bind(&rig.library_opening);
     roll_open::wire(a, &rig.roll, Box::new(library_open::open_at_rank));
-    wire_front_with_photo(a, &rig.memory, Rc::new(|_, _| panic!("ordinary open")),
+    wire_front_with_photo(a, &rig.memory, Rc::new(|_, _| panic!("ordinary open")), &rig.scans,
         photo_at_press(&rig.shots, &rig.current, &rig.navigation));
     let check = || {
         assert!(a.get_photo_view_shown() && !a.get_front_page_open() && !a.get_empty_state());
@@ -1172,4 +1544,314 @@ fn connected_menu_lands_on_the_shown_file_without_clearing_the_stage() {
     check();
     assert_eq!((*rig.current.borrow(), rig.list().len()), (2, 5));
     assert_eq!(rig.list()[4].jpg.as_deref(), Some(child.join("child.jpg").as_path()));
+}
+
+/// The title bar opens the parent without ever drawing a Library. Back runs the real resolver
+/// and lands the ordinary folder, whose writer must now be able to undo the combined edits.
+#[test]
+fn combined_history_back_keeps_marks_and_turns_on_the_same_photo() {
+    combined_history_round_trip(true);
+}
+
+#[test]
+fn combined_history_back_keeps_edits_with_one_photo_folder() {
+    combined_history_round_trip(false);
+}
+
+fn combined_history_round_trip(several: bool) {
+    use crate::{library_marks, library_saving::LibraryMark, transfers};
+    let root = generated_folder_for(if several { "combined_undo" } else { "combined_undo_one" }, 0);
+    let day = root.join("Day");
+    let other = root.join("Earlier");
+    for dir in std::iter::once(&day).chain(several.then_some(&other)) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("same.jpg"), [1u8; 32]).unwrap();
+        let _ = std::fs::remove_file(support::review_write_target(dir));
+    }
+    let rig = Rig::new();
+    let a = &rig.app;
+    let seq = Rc::new(Cell::new(0));
+    let generation = rig.select.sel_gen.clone();
+    let commands = review_store::ReviewCommands::new(rig.review.clone(), rig.undo.clone(), seq.clone(), generation.clone());
+    library_marks::bind(&seq, &rig.undo);
+    library_open::bind(&rig.library_opening);
+    library_persistence::track_photo_turns(&rig.rot);
+    let save = outgoing_flush(a, &rig.shots, &rig.review, &rig.folders, &rig.rot, &rig.undo, rig.memory.generation());
+    let saving = library_persistence::bind(generation, rig.folders.clone(), rig.shots.clone(), rig.review.clone(), save.clone());
+    roll_view::wire_marks(a, &rig.roll, rig.notices.pending.clone());
+    roll_open::wire(a, &rig.roll, Box::new(library_open::open_at_rank));
+    wire_front_with_photo(a, &rig.memory, rig.actions.begin_open.clone(), &rig.scans,
+        photo_at_press(&rig.shots, &rig.current, &rig.navigation));
+
+    let mut first = open_scan(&day, 1);
+    first.ratings.fill(0);
+    first.marks.fill(0);
+    (rig.actions.apply_scan)(first);
+    commands.set_rating(rig.review.id_at(0).unwrap(), 1).unwrap();
+    a.set_photo_ready(true);
+    let observe = || {
+        let combined = library_open::library_installed();
+        let list = rig.list();
+        let photo = list[*rig.current.borrow()].jpg.as_deref();
+        assert_eq!(photo, Some(day.join("same.jpg").as_path()));
+        let place = front_nav::photo_side(a, Some(&day), Some(&root), combined, photo);
+        front_nav::look_at_window(a, &rig.memory.front, false, place.clone(), place);
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let settle = || {
+        while roll_open::pending() {
+            if let Some(ready) = roll_open::poll_stay(a, &rig.library_opening, false) {
+                (rig.actions.apply_scan)(ready.into_scan());
+            }
+            let mut roll = rig.roll.borrow_mut();
+            roll.unshown(roll_open::unshown_folder(false).is_some());
+            let _ = roll.frame(a, Some(&root));
+            roll_open::first_tick(a, &roll, false, Some(&day));
+            drop(roll);
+            roll_open::first_open();
+            crate::test_rig::flush();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        observe();
+        assert!(a.get_nav_back_on() && library_open::library_installed());
+        assert_eq!(library_open::marks_through_library(), several);
+    };
+    observe();
+    a.invoke_title_ancestor(root.to_string_lossy().as_ref().into());
+    settle();
+    let pos = *rig.current.borrow();
+    let notices = &rig.notices.pending;
+    if several {
+        assert!(roll_view::photo_view_rate(a, &rig.shots, &rig.review, pos, 3, true, notices));
+        roll_view::photo_view_mark(a, &rig.shots, &rig.review, &[pos], &[LibraryMark::Flag(true)], "Flag", false, notices).unwrap();
+        roll_view::photo_view_turn(&rig.shots, &rig.review, &[pos], 1, false, notices).unwrap();
+        assert_eq!(library_marks::undo_top(), Some(4));
+    } else {
+        // A widened list with just one owner still uses the ordinary folder writer.
+        let id = rig.review.id_at(pos).unwrap();
+        commands.set_rating(id, 3).unwrap();
+        commands.set_mark(id, &|_| MARK_FLAG).unwrap();
+        let name = rig.on();
+        let key = identity::ReviewKey::new(rig.review.index().folder_at(pos).unwrap(), &name);
+        let (before, _) = rig.rot.rotate(&key, pos, 1);
+        support::push_undo_rot(&rig.undo, crate::next_act_seq(&seq), &name, id, before);
+        assert_eq!(rig.undo.borrow().top_seq(), Some(4));
+    }
+
+    a.invoke_nav_back();
+    while rig.scans.resolved_open.lock().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let resolved = rig.scans.resolved_open.lock().unwrap().take().unwrap();
+    (rig.actions.begin_resolved)(resolved);
+    while rig.scans.scan_done.lock().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let done = rig.scans.scan_done.lock().unwrap().take().unwrap();
+    (rig.actions.apply_scan)(done);
+    observe();
+    assert_eq!(rig.list().len(), 1);
+    assert!(!library_open::library_installed() && !a.get_library_mounted());
+    let state = || (rig.review.rating_at(0), rig.review.marks_at(0), rig.rot.delta_of(0));
+    assert_eq!(state(), (3, MARK_FLAG, 1));
+    let step = |back| {
+        let library = if back {
+            let history = rig.undo.borrow();
+            let library_top = transfers::library_top(library_marks::undo_top(), crate::library_file_ops::undo_top(), false);
+            transfers::undo_step(false, library_top, history.top_seq().map(support::UndoArm::Stack),
+                None, false, history.undo.last().map(|act| &act.entry), false) == transfers::UndoStep::Library
+        } else {
+            library_marks::redo_top().is_some_and(|l| rig.undo.borrow().redo_top_seq().is_none_or(|p| l < p))
+        };
+        if library {
+            transfers::library_undo_shown(a, back, &rig.roll, &rig.shots, notices, &Cell::new(false), &Cell::new(0),
+                "", &|i, _| assert_eq!(i, 0), &rig.review, 0);
+        } else if back {
+            commands.undo(&rig.rot, &|_| {}, 0).unwrap();
+        } else {
+            commands.redo(&rig.rot, &|_| {}, 0).unwrap();
+        }
+    };
+    for (back, expected) in [(true, (3, MARK_FLAG, 0)), (true, (3, 0, 0)), (true, (1, 0, 0)), (true, (0, 0, 0)),
+                             (false, (1, 0, 0)), (false, (3, 0, 0)), (false, (3, MARK_FLAG, 0)), (false, (3, MARK_FLAG, 1))] {
+        step(back);
+        assert_eq!(state(), expected);
+    }
+    step(true);
+    step(true);
+    save();
+    let saved = open_scan(&day, 2);
+    assert_eq!((saved.ratings[0], saved.marks[0]), (3, 0));
+    assert!(saved.rotations.is_empty());
+    assert!(!support::review_write_target(&other).exists());
+    if !several { return; }
+
+    // Forward keeps each stamp on only one stack. The flag goes through the mark writer
+    // and the turn returns to the Library with the value from the ordinary Undo.
+    a.invoke_nav_forward();
+    settle();
+    assert_eq!((library_marks::undo_top(), library_marks::redo_top()), (None, Some(4)));
+    assert_eq!(rig.undo.borrow().redo_top_seq(), Some(3));
+    let pos = *rig.current.borrow();
+    let write = |targets: &[(usize, review_store::Review)]| roll_view::photo_view_write(a, &rig.shots, &rig.review, targets, notices);
+    assert_eq!(commands.step_marks_through(false, pos, &write).unwrap().0, 3);
+    assert_eq!(rig.review.marks_at(pos), MARK_FLAG);
+    assert_eq!(rig.undo.borrow().redo_top_seq(), None);
+    let folder = rig.review.index().folder_at(pos).unwrap();
+    for (back, turn) in [(false, 1), (true, 0)] {
+        if back {
+            let history = rig.undo.borrow();
+            let library_top = transfers::library_top(library_marks::undo_top(), crate::library_file_ops::undo_top(), false);
+            assert_eq!(transfers::undo_step(false, library_top, history.top_seq().map(support::UndoArm::Stack),
+                None, true, history.undo.last().map(|act| &act.entry), false), transfers::UndoStep::Library);
+        }
+        transfers::library_undo_shown(a, back, &rig.roll, &rig.shots, notices, &Cell::new(false), &Cell::new(0),
+            "", &|i, _| assert_eq!(i, pos), &rig.review, pos);
+        assert_eq!(saving.borrow().turn_of(folder, &rig.on()), Some(turn));
+        assert_eq!((rig.review.rating_at(pos), rig.review.marks_at(pos)), (3, MARK_FLAG));
+    }
+    assert_eq!((library_marks::undo_top(), library_marks::redo_top()), (None, Some(4)));
+    assert_eq!(rig.undo.borrow().top_seq(), Some(3));
+    assert!(!support::review_write_target(&other).exists());
+}
+
+/// Falsifier: leave the opening-photo hold on the replacement listing. The real worker
+/// has finished, but removing the last menu hold still leaves the first photo loading.
+#[test]
+fn partial_recovery_after_opening_a_missing_photo() {
+    recover_interrupted_open("missing_open", false, false);
+}
+
+/// Falsifier: log a failed same-folder read without returning the failure to the window.
+/// The folder is available again for the retry, but no listing is ever requested.
+#[test]
+fn partial_recovery_after_a_failed_reopen() {
+    recover_interrupted_open("failed_reopen", true, false);
+}
+
+/// Falsifier: let any partial folder finish once the first attempt at recovery starts.
+/// A newer open must already hold the old result while its target is still resolving.
+#[test]
+fn partial_recovery_yields_to_a_newer_open() {
+    recover_interrupted_open("stale_recovery", false, true);
+}
+
+fn recover_interrupted_open(tag: &str, reopen: bool, supersede: bool) {
+    let dir = generated_folder_for(tag, 3);
+    let rig = Rig::new();
+    let app = &rig.app;
+    let scans = &rig.scans;
+    let id = support::begin_explicit_scan(&scans.scan_id, &scans.scan_done);
+    let mut first = open_scan(&dir, id);
+    first.partial = true;
+    first.pending_edges = (true, true);
+    first.shots = vec![Shot { id: 0, ..first.shots[1].clone() }];
+    first.ratings = vec![0];
+    first.marks = vec![0];
+    first.ahead = provisional_pictures(&first.shots, &mut HashSet::new());
+    first.stamps = None;
+    (rig.actions.apply_scan)(first);
+    *scans.scan_done.lock().unwrap() = Some(open_scan(&dir, id));
+    let holds = || support::LandingHolds {
+        reopen_pending: scans.reopen_pending.borrow().holds_landing(Instant::now()),
+        ..support::LandingHolds::from_window(app)
+    };
+    assert!(app.get_opening_photo());
+    assert_eq!(rig.list()[0].jpg, Some(dir.join("IMG_00001.jpg")));
+    let wait = |ready: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(2)); }
+    };
+    (rig.actions.begin_reload)(dir.join(if reopen { "IMG_00000.jpg" } else { "missing.jpg" }));
+    assert!(scans.scan_done.lock().unwrap().is_none(), "the retained folder's scan was retired");
+    wait(&|| scans.resolved_open.lock().unwrap().is_some());
+    let resolved = scans.resolved_open.lock().unwrap().take().expect("resolved");
+    assert_eq!(resolved.target.is_ok(), reopen);
+    let parked = dir.with_extension(format!("away-{}", std::process::id()));
+    if reopen { std::fs::rename(&dir, &parked).unwrap(); }
+    (rig.actions.begin_resolved)(resolved);
+    if reopen {
+        wait(&|| scans.resolved_open.lock().unwrap().is_some());
+        std::fs::rename(&parked, &dir).unwrap();
+        let failed = scans.resolved_open.lock().unwrap().take().expect("the failed reopen must report back");
+        (rig.actions.begin_resolved)(failed);
+        app.set_opening_wait_dir(1); // A step past the edge must not hold the list it needs.
+    }
+    let gen = rig.memory.generation().load(Ordering::Relaxed);
+    let queue = &rig.rereads.reread;
+    let ticket = queue.borrow_mut().start(gen, 0).expect("retry the retained folder");
+    let arrived = ticket.arrived.clone();
+    (rig.actions.start_listing)(ticket);
+    wait(&|| arrived.lock().unwrap().is_some());
+    assert!(arrived.lock().unwrap().is_some());
+    let accept = || scans.accept_listing(app, &mut queue.borrow_mut(), gen, 0, None, holds);
+    if supersede {
+        let other = generated_folder_for("superseding_open", 1);
+        (rig.actions.begin_reload)(other.clone());
+        assert!(matches!(accept(), file_queue::Acceptance::Nothing), "the next open owns the screen");
+        wait(&|| scans.resolved_open.lock().unwrap().is_some());
+        let resolved = scans.resolved_open.lock().unwrap().take().unwrap();
+        (rig.actions.begin_resolved)(resolved);
+        wait(&|| scans.scan_done.lock().unwrap().is_some());
+        land_open_scan_slots(scans, false, &*rig.actions.apply_scan);
+        assert_eq!(rig.memory.open_folder.borrow().as_ref(), Some(&other));
+        assert!(queue.borrow_mut().forget_unless(|d| rig.memory.last_scanned_dir.borrow().still_on_screen(&d.display().to_string())));
+        assert!(!queue.borrow().wanted_or_running());
+        return;
+    }
+    let commands = review_store::ReviewCommands::new(rig.review.clone(), rig.undo.clone(), Rc::default(), rig.select.sel_gen.clone());
+    commands.set_rating(rig.review.id_at(0).unwrap(), 5).unwrap();
+    app.set_zoom(2.0);
+    app.set_sort_open(true);
+    assert!(matches!(accept(), file_queue::Acceptance::Nothing), "the menu holds the result");
+    app.set_sort_open(false);
+    app.set_settings_open(true);
+    assert!(matches!(accept(), file_queue::Acceptance::Nothing), "a dialog still holds a pending step");
+    app.set_settings_open(false);
+    let file_queue::Acceptance::Land(mut done, _) = accept() else { panic!("recovery waited for a retired scan"); };
+    if done.id == 0 { done.land_by_photo = Some(support::Named::default()); }
+    (rig.actions.apply_scan)(*done);
+    assert!(!app.get_opening_photo() && !app.get_opening_boundary_wait());
+    assert_eq!(rig.list().len(), 3);
+    let expected = if reopen { "IMG_00002.jpg" } else { "IMG_00001.jpg" };
+    assert_eq!(rig.list()[*rig.current.borrow()].jpg, Some(dir.join(expected)));
+    assert_eq!(rig.review.rating_at(1), 5);
+    assert_eq!(rig.undo.borrow().top_seq(), Some(1));
+    if !reopen { assert_eq!(app.get_zoom(), 2.0); }
+}
+
+/// The first photo is at zero. The same scan moves it to two before the parent can start.
+#[test]
+fn menu_photo_waits_across_the_real_partial_to_final_landing() {
+    let root = generated_folder_for("ancestor_discovery", 0);
+    let dir = root.join("day");
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["A", "B", "C"] { std::fs::write(dir.join(format!("{name}.jpg")), [1u8; 32]).unwrap(); }
+    let rig = Rig::new();
+    let a = &rig.app;
+    let id = support::begin_explicit_scan(&rig.scans.scan_id, &rig.scans.scan_done);
+    let mut first = open_scan(&dir, id);
+    first.partial = true;
+    first.shots.drain(..2);
+    first.ratings.drain(..2);
+    first.marks.drain(..2);
+    first.ahead = Default::default();
+    first.stamps = None;
+    (rig.actions.apply_scan)(first);
+    wire_front_with_photo(a, &rig.memory, Rc::new(|_, _| panic!("ordinary open")), &rig.scans,
+        photo_at_press(&rig.shots, &rig.current, &rig.navigation));
+    assert!(a.get_opening_photo());
+    a.invoke_title_ancestor(root.to_string_lossy().as_ref().into());
+    roll_open::poll_stay(a, &rig.library_opening, false);
+    assert!(roll_open::staying() && roll_open::unshown_folder(false).is_none());
+    (rig.actions.apply_scan)(open_scan(&dir, id));
+    assert!(!a.get_opening_photo());
+    assert_eq!(*rig.current.borrow(), 2);
+    assert_eq!(rig.list()[2].jpg, Some(dir.join("C.jpg")));
+    roll_open::poll_stay(a, &rig.library_opening, false);
+    assert_eq!(roll_open::unshown_folder(false), Some(root));
+    roll_open::end_first();
 }

@@ -119,8 +119,8 @@ fn handoff58_a1_recovered_journals_leave_an_ordinary_close_immediate() {
         Err(io::Error::other("sidecar unavailable"))
     });
     assert!(attempted > 0);
-    assert!(!crate::library_persistence::defer_close(&Cell::new(false), false));
-    assert!(!crate::library_persistence::close_owes_saves(true));
+    assert!(!crate::library_persistence::state(false).defer_close(&Cell::new(false)));
+    assert_eq!(crate::library_persistence::state(true).outstanding(), 0);
     assert!(!crate::library_notices::failed_folders().iter().any(|d| d == tree.dir(0)));
     assert!(journals.join("0.pending").exists());
     assert!(!journals.join("1.pending").exists());
@@ -182,7 +182,7 @@ fn handoff58_ratings_failed_folder_waits_then_retries_after_handover() {
             .handover(tree.dir(ix), |d, b| rig.writer.enqueue(d, b))
             .unwrap();
     }
-    assert!(crate::library_persistence::close_owes_saves(false));
+    assert!(crate::library_persistence::state(false).outstanding() > 0);
     let (tx, receiver) = mpsc::channel();
     for message in messages {
         tx.send(message).unwrap()
@@ -213,8 +213,8 @@ fn handoff58_ratings_failed_folder_waits_then_retries_after_handover() {
         assert!(failed.iter().any(|d| d == failed_dir));
         assert!(!failed.iter().any(|d| d == tree.dir(1)));
         let close = Cell::new(false);
-        assert!(crate::library_persistence::defer_close(&close, false));
-        assert!(!crate::library_persistence::defer_close(&close, false));
+        assert!(crate::library_persistence::state(false).defer_close(&close));
+        assert!(!crate::library_persistence::state(false).defer_close(&close));
         allow.store(true, std::sync::atomic::Ordering::Release);
         tx.send(WriteMsg::RetryLibraryRatings(failed_dir.into()))
             .unwrap();

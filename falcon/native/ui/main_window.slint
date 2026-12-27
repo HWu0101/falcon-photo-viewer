@@ -1,3 +1,5 @@
+import { ZoomReadout, ZoomControls } from "zoom_controls.slint";
+import { ZoomNavigator } from "zoom_navigator.slint";
 import { AboutCard } from "about.slint";
 // MainWindow, the whole app window. The interface crate's macro (`lib.rs` beside this file) imports
 // AND re-exports it, so Rust reaches it as `ui::MainWindow`. Its components live in the sibling files.
@@ -22,7 +24,7 @@ import { TileEvent, TileAct } from "review_tile.slint";
 import { ReviewPanel, PanelAct, PanelAsk } from "review_panel.slint";
 import { FoldersPanel } from "folders_panel.slint";
 import { GridThumb } from "grid.slint";
-import { RollStage, RollHead, RollFloat, RollCard } from "roll.slint";
+import { RollStage, RollJumpLayer, RollHead, RollFloat, RollCard } from "roll.slint";
 import { EdgePillBottom, EdgePillLeft, BlueEdge } from "edges.slint";
 import { MainToolbar, ToolbarState } from "toolbar.slint";
 import { MacExperimentPopup, MacExperimentStatus } from "mac_experiment.slint";
@@ -159,6 +161,7 @@ import { CornerStub } from "panels.slint";
 
     // ───────────────────────────── main window ─────────────────────────────
     export { RollCard }
+    enum ZoomHost { none, pill, raw, line, peek }
     export component MainWindow inherits Window {
         // ── v0.9.11 native traffic lights (macOS) ──────────────────────────────────────────
         // no-frame is the INVERSE of native-window-controls: Windows keeps no-frame TRUE
@@ -533,11 +536,12 @@ import { CornerStub } from "panels.slint";
         out property <bool> opening-boundary-wait: root.opening-photo && root.opening-wait-dir != 0;
         in-out property <bool> scanning: false; // U1 (v0.3.19): a folder scan is running off-thread → show the indicator
         in-out property <float> zoom: 1.0;
-        // v0.8.119 (design-sweep O20/O22): the macOS View menu's `at_fit` (menubar_model: "single-
-        // view zoom == 1.0"), as a derived Slint property so the shared ctx row can mirror the Mac
-        // row's enablement without new Rust plumbing. zoom is clamped to a 1.0 floor everywhere it
-        // is written, so `<= 1.0` and `== 1.0` are the same set — `<=` is the float-safe spelling.
-        out property <bool> at-fit: root.zoom <= 1.0;
+        // A width/height choice or an absolute percentage may happen to fit this photo.
+        // Only Fit tracks both axes when the window or the photo changes.
+        in-out property <int> zoom-mode: 0; // Fit, Width, Height, Fill, absolute
+        in property <float> zoom-fit-pct: 0; // native percentage at Fit, zero until measured
+        in property <float> zoom-request-pct: 0; // unrounded absolute request, including wheel steps
+        out property <bool> at-fit: root.zoom-mode == 0 && root.zoom == 1.0;
         in property <int> zoom-pct: 100;     // displayed zoom vs native pixels (100 = 1:1; Rust-computed)
         in-out property <length> pan-x: 0;
         in-out property <length> pan-y: 0;
@@ -552,7 +556,7 @@ import { CornerStub } from "panels.slint";
         // The source shape behind that rectangle. Reduced frames carry their rounding error.
         in property <float> zoom-source-aspect: 0;
         in property <float> zoom-source-error: 0;
-        out property <bool> photo-registered: root.zoom > 1 && root.zoom-aspect > 0;
+        out property <bool> photo-registered: (root.zoom > 1 || root.zoom-mode != 0) && root.zoom-aspect > 0;
         out property <float> view-aspect: root.photo-registered ? root.zoom-aspect : root.img-aspect;
         out property <length> inspect-base-w: root.zoom-aspect > 0
             ? min(root.stage-w, root.stage-h * root.zoom-aspect) : root.base-w;
@@ -690,6 +694,22 @@ import { CornerStub } from "panels.slint";
         in-out property <int> bench-target-mp: 45;       // benchmark target image size (megapixels; synthetic mode)
         in property <string> bench-target-mp-text: "45"; // the field's echo (Rust keeps it clamped)
         callback set-bench-target-mp(string);            // parse-rejecting commit
+        // RC3 (owner, 27 December 2026): the size field's live text, two-way with whichever of its two hosts is
+        // mounted (Settings → Fast View, the Welcome's inline field). Each Run benchmark button commits it first
+        // (`commit-bench-mp-draft`), through the same callback Enter uses, so a size typed without Enter is the size
+        // that runs. Each mount of a field starts from the committed echo (its `init`), so a draft typed into a
+        // field that then unmounted is dropped, never committed by a run that shows no field.
+        property <string> bench-mp-draft: root.bench-target-mp-text;
+        changed bench-target-mp-text => { root.bench-mp-draft = root.bench-target-mp-text; }
+        // Commits a typed draft (Rust parses, clamps and echoes; an empty or unreadable one gets the committed size
+        // back), shows the canonical echo, and gives the keys back as Enter does. Nothing typed: nothing happens.
+        function commit-bench-mp-draft() {
+            if (root.bench-mp-draft != root.bench-target-mp-text) {
+                root.set-bench-target-mp(root.bench-mp-draft);
+                root.bench-mp-draft = root.bench-target-mp-text;
+                keys.focus();
+            }
+        }
         in property <string> fps-text: "30 fps";
         in property <string> bench-text: @tr("falcon" => "device not yet tested");
         // v0.8.82 (tester issue 9): PROVENANCE of the displayed result — the welcome's Quick
@@ -1722,9 +1742,8 @@ import { CornerStub } from "panels.slint";
             } else if (a.act == PanelAct.empty-rejected) {
                 if (root.rv-lib) { root.library-files-ask(3); } else { root.empty-rejected-ask(); }
             } else if (a.act == PanelAct.apply-rotations) {
-                // The cloud-only round (owner answer 10): Rust counts the cloud-only files
-                // first, tells the confirm dialog its cloud line, then raises kind 5. Over the Library the Library's
-                // count, in every folder (`library_rotations.rs`).
+                // Auto-orient off asks about the preview first (kind 12). A write (kind 5)
+                // counts cloud-only inputs. The Library counts across its folders.
                 if (root.rv-lib) { root.library-rotations-ask(true); } else { root.apply-rotations-ask(); }
             } else if (a.act == PanelAct.discard-rotations) {
                 if (root.rv-lib) { root.library-rotations-ask(false); } else { root.confirm-ask(4); }
@@ -1784,12 +1803,9 @@ import { CornerStub } from "panels.slint";
         // where there is no below. Owner ruling: it opens Settings PLAINLY, no deep link.
         in-out property <bool> toast-settings: false;
         in-out property <string> toast-acm-key: "";
-        // The "Open Folders panel" pill (the end-of-folder notice, `roll_events.rs`; the owner, 18 November 2026: "add
-        // the button too"). Every raiser sets it from its own button, so it never stays for a later card.
-        in-out property <bool> toast-folders: false;
         // The "Close anyway" pill (the notice of a close that waits for the Library's saves, `library_notices.rs`; the
         // owner's LQ14 A, 15 November 2026: "wait, with a close-anyway button"). Every raiser sets it from its own
-        // button, as the two pills above.
+        // button, as the Settings pill above.
         in-out property <bool> toast-close-anyway: false;
         in property <bool> toast-show: false;
         in property <int> toast-more: 0;                 // D1: notifications superseded before timeout -> "+N" chip
@@ -1807,7 +1823,8 @@ import { CornerStub } from "panels.slint";
         callback dismiss-toast();                        // × on the toast
         callback reveal-path(string);                    // open an absolute folder path in the OS file manager
         // Which confirm dialog is open: 0 none / 1 copy picks / 2 move rejects / 3 empty ./Rejected / 4 discard rotations /
-        // 5 apply rotations / 6 delete / 7 write sidecars / 8 export: files already exist / 9 export: cloud-only photos.
+        // 5 apply rotations / 6 delete / 7 write sidecars / 8 export: files already exist / 9 export: cloud-only photos /
+        // 10 reveal folders / 11 leave without saving / 12 review rotations with Auto-orient off.
         // ONE door opens it, Rust's `confirm_dialog::ask` (the markup asks through `confirm-ask`): it publishes the
         // dialog's spec below, then sets the kind. A close writes 0 wherever it happens.
         in-out property <int> confirm-kind: 0;
@@ -1822,6 +1839,7 @@ import { CornerStub } from "panels.slint";
         in property <[string]> confirm-list;
         callback confirm-ask(int);                       // the markup's door: open the confirm dialog of this kind (Rust: `confirm_dialog::ask`)
         callback confirm-answer(int);                    // a press (the button's place), Escape or Enter (`ConfirmVia`) on the confirm dialog: Rust's one dispatcher answers it (`confirm_dialog::answer`)
+        callback leave-folder-answer(bool);              // false stays on the edited folder
         callback delete-key();                           // v0.8.13: Delete/Backspace on the stage → Rust gates, then goes at once or opens the popup (confirm-kind 6) (R27)
         callback delete-shot(int);                       // v0.8.28: context-menu Delete… — (shot idx or -1 = current). SAME capture + gate class as delete-key, at the menu's TARGET shot
         callback delete-recycle();                       // v0.8.13: the popup's danger button confirmed → Rust sends the shot's file(s) + sidecars by the route the popup stated, then rereads (R22)
@@ -2054,12 +2072,8 @@ import { CornerStub } from "panels.slint";
         // the focused half? Published beside `cmp-detail-live` from the terms that site has; see
         // `support::detail_pending` for why this is not `!cmp-detail-live`.
         in property <bool> cmp-detail-pending: false;
-        // false = this half's true size is unknowable right now (RAW-only / unreadable header), so
-        // 1:1 cannot be computed: the control renders unavailable and its click refuses out loud.
-        // v0.8.126 (audit N5): "unknowable" means the handler's OWN guard — a shot with a finished
-        // file is knowable even before the header probe lands, because the handler reads it
-        // synchronously. Dimming on ordinary JPEG pairs for the probe window said "this cannot act
-        // here" about a control that can, which is the state O33 refused to create.
+        // A RAW-only half needs its own frame and the developed size from the worker.
+        // A finished file can also be measured on click before its probe arrives.
         in property <bool> cmp-one-to-one-known: false;
         // v0.8.126 (audit N6/N37): the focused half's LATCHED full-res failure. The single-view
         // host has always bound `failed`; compare never did, so the shared badge's "Not sharp"
@@ -2156,6 +2170,15 @@ import { CornerStub } from "panels.slint";
         // x of the strip row: where the glide is in this picture (`filmstrip::before_picture`, once per picture;
         // at rest it centres the current shot). It and `film`'s first tile always change together.
         in property <length> film-offset-px;
+        in property <int> film-base;
+        in property <bool> previous-folder: false;
+        in property <bool> next-folder: false;
+        in property <bool> stepping-folder: false;
+        callback step-folder(bool);
+        property <string> previous-folder-text: "← " + @tr("falcon" => "Previous folder");
+        property <string> next-folder-text: @tr("falcon" => "Next folder") + " →";
+        property <bool> can-step-folder: !root.modal-open && !root.opening-photo && !root.scanning && !root.stepping-folder
+            && !root.immersive && !root.photo-popup-open && !root.sel-dragging;
         in property <float> film-frac: 0.0;     // strip centre position 0..1 → the bottom scrollbar thumb
         in property <float> film-vis-frac: 1.0; // fraction of the folder visible in the strip (thumb width; ≥1 hides the bar)
         callback film-seek(float);              // scrollbar press/drag → jump the strip to this fraction of the folder
@@ -2500,10 +2523,12 @@ import { CornerStub } from "panels.slint";
         // "Pin to start screen", "Unpin", the search's "Cancel (Esc)": an unmounted button never reports the pointer
         // leaving).
         // THE ONE OPENER of the Folders panel, for the title bar's folder icon, the start screen's "Open photo or
-        // folder…", the folder menu's row "Folders panel", "Go to folder" and the end-of-folder notice's pill "Open
-        // Folders panel": the welcome closes, `panel-switch` records the panel it replaces (so the switch
+        // folder…", the folder menu's row "Folders panel" and "Go to folder".
+        // The welcome closes, `panel-switch` records the panel it replaces (so the switch
         // animates once), and the `changed` handler below closes the others. Open already: it stays open.
         function open-folders-panel() {
+            // Escape must reach the folder tree or its search, never Zoom underneath.
+            root.dismiss-zoom();
             root.welcome-open = false;
             root.panel-switch = root.settings-open || root.loading-open || root.sel-open;
             root.folders-panel-open = true;
@@ -2611,8 +2636,8 @@ import { CornerStub } from "panels.slint";
             }
         }
         out property <bool> jump-mounted: root.review-mounted && root.jump-shown;
-        // Lane H, for the no-click check (`FALCON_DEBUG_JUMPLIST`, main.rs): the two jump lists show while
-        // their panel is open as if the pointer rested beside the bar, and (>= 0) the Review list holds its
+        // Lane H, for the no-click check (`FALCON_DEBUG_JUMPLIST`, main.rs): show the jump lists as if
+        // the pointer rested beside the bar, and (>= 0) the photo lists hold their
         // zoom on that entry. Inert at their defaults.
         in property <bool> dbg-jumplist: false;
         in property <int> dbg-jump-entry: -1;
@@ -2691,6 +2716,124 @@ import { CornerStub } from "panels.slint";
         // the opened panel for Standard and Full (nothing new is saved). No left pill in A/B Compare (lane G,
         // G2): its bar carries the JPG / RAW switch and the zoom, and the develop panel is hidden there (Q16).
         out property <bool> lpill-mounted: root.pills-shown && root.raw-open && !root.compare;
+        // The same controls follow the corner pill, the expanded RAW panel or the full-screen line.
+        // The panel never moves when zoom or pan calls up the navigator above it.
+        in-out property <bool> zoom-panel-open;
+        in-out property <bool> navigator-enabled: true;
+        in-out property <bool> navigator-pinned;
+        out property <bool> zoom-typing;
+        private property <bool> zoom-field-hover;
+        // The window's press hook runs before dispatch. Losing focus cancels the
+        // draft, leaving the panel and the pressed control in place.
+        public function zoom-field-pressed() {
+            if (root.zoom-panel-mounted && !root.zoom-field-hover) { root.keys-back(); }
+        }
+        // Fullscreen controls have their own countdown. Keep the map anchored to the same
+        // readout through its linger and fade, even if the controls disappear first.
+        property <ZoomHost> zoom-location: !root.photo-view-shown || root.empty-state || root.front-page-open || root.compare ? ZoomHost.none
+            : root.fs-line-on ? ZoomHost.line
+            : root.immersive ? (root.raw-open && !root.raw-min ? ZoomHost.peek : ZoomHost.none)
+            : root.lpill-mounted ? ZoomHost.pill
+            : root.raw-panel-mounted ? ZoomHost.raw : ZoomHost.none;
+        property <bool> zoom-host: root.zoom-location == ZoomHost.line ? root.fs-line-shown
+            : root.zoom-location == ZoomHost.peek ? root.raw-panel-mounted && root.raw-revealed
+            : root.zoom-location != ZoomHost.none;
+        out property <bool> zoom-panel-mounted: root.zoom-panel-open && root.zoom-host && !root.photo-popup-open;
+        property <length> zoom-left: root.fs-line-on ? 22px : Theme.on-px(root.stage-x + 18px) - root.stage-x;
+        property <length> zoom-base: root.fs-line-on ? root.stage-h - 34px
+            : Theme.on-px(root.content-top + root.stage-h - root.float-bottom
+                - (root.lpill-mounted ? root.pill-ctrl-h + 2 * root.pill-gap : root.raw-panel-h)) - root.content-top;
+        property <length> zoom-panel-height: 200px;
+        property <length> zoom-top: max(0px, root.zoom-base - 8px - root.zoom-panel-height);
+        property <length> navigator-bottom: (root.zoom-panel-mounted ? root.zoom-top
+            : root.zoom-host || root.navigator-from-hover ? root.zoom-base
+            : root.raw-stub-mounted ? root.stage-h - root.float-bottom - 40px
+            : root.immersive && !root.fs-line-on && root.raw-open ? root.stage-h - Theme.reveal-zone-h
+            : root.stage-h - 8px) - 8px;
+        out property <bool> navigator-hot;
+        property <bool> zoom-hot;
+        // Keep the hover reason through the gap to the preview, its linger and its fade.
+        // Closing a panel opened without a hover still hides the map immediately at Fit.
+        property <bool> navigator-from-hover;
+        property <bool> navigator-recent;
+        // Keep the map in place while the stage holds a preview or awaits the next sharp
+        // picture. Its image always follows the stage. Only the current photo accepts input.
+        property <bool> pan-available: root.zoom > 1.0;
+        property <bool> navigator-auto: root.pan-available || root.navigator-from-hover;
+        property <bool> show-navigator: root.navigator-enabled && root.photo-view-shown && !root.compare && !root.empty-state
+            && !root.front-page-open && !root.opening-boundary-wait
+            && (root.navigator-pinned || root.zoom-panel-mounted || (root.navigator-auto && root.navigator-recent));
+        // Leave the photo visible while the automatic map fades. An explicit unpin at Fit is immediate.
+        property <float> navigator-alpha: root.show-navigator ? 1.0 : 0.0;
+        animate navigator-alpha { duration: root.show-navigator || !root.motion-ui ? 0ms : Theme.anim; easing: ease-out; }
+        out property <bool> navigator-mounted: root.navigator-enabled && (!root.zoom-panel-mounted || root.navigator-bottom >= 136px)
+            && root.photo-view-shown && !root.compare && !root.empty-state
+            && !root.front-page-open && !root.opening-boundary-wait
+            && (root.show-navigator || (root.navigator-auto && root.navigator-alpha > 0.001));
+        function zoom-hover(hovered: bool) {
+            root.zoom-hot = hovered && root.zoom-host && root.navigator-enabled && !root.opening-boundary-wait;
+            if (root.zoom-hot && !root.navigator-pinned) {
+                root.navigator-from-hover = true;
+                root.navigator-recent = true;
+            }
+        }
+        // A removed readout cannot send a hover exit. A new host needs its own hover.
+        function clear-zoom-hover() {
+            root.zoom-hot = false;
+            root.navigator-from-hover = false;
+        }
+        changed zoom-location => { root.clear-zoom-hover(); }
+        changed zoom-host => { if (!root.zoom-host) { root.zoom-hot = false; } }
+        changed navigator-pinned => { if (root.navigator-pinned) { root.navigator-from-hover = false; } }
+        function reveal-map() {
+            if (root.pan-available && !root.compare) {
+                root.navigator-recent = true;
+                if (mapwait.running) { mapwait.restart(); }
+            }
+        }
+        changed zoom => { root.reveal-map(); }
+        changed pan-x => { root.reveal-map(); }
+        changed pan-y => { root.reveal-map(); }
+        changed pan-available => {
+            if (root.pan-available) { root.reveal-map(); }
+            else if (!root.navigator-from-hover) { root.navigator-recent = false; }
+        }
+        mapwait := Timer {
+            interval: root.reveal-linger-sec * 1s;
+            running: root.navigator-recent && !root.zoom-hot && !root.navigator-hot && !root.zoom-panel-mounted && !root.navigator-pinned;
+            triggered => { root.navigator-recent = false; }
+        }
+        changed navigator-mounted => {
+            if (!root.navigator-mounted) {
+                root.navigator-hot = false;
+                root.clear-zoom-hover();
+            }
+        }
+        function dismiss-zoom() {
+            root.zoom-field-hover = false;
+            if (root.zoom-typing) { root.zoom-typing = false; root.keys-back(); }
+            root.zoom-panel-open = false;
+        }
+        function zoom-number() {
+            root.dismiss-zoom();
+            // Native size can be smaller than Fit, or exactly equal to it.
+            // Use the same centred 1:1 click path and immediate detail request as the photo.
+            if (root.at-fit) { root.photo-clicked(root.stage-w / 2, root.stage-h / 2); }
+            else { root.pan-reset(); }
+        }
+        function zoom-toggle() {
+            if (root.zoom-panel-open) { root.dismiss-zoom(); }
+            else if (root.zoom-host && !root.photo-popup-open) { root.zoom-panel-open = true; }
+        }
+        changed zoom-panel-mounted => {
+            if (!root.zoom-panel-mounted) {
+                // The hover that opened the panel is over unless the pointer is still here.
+                if (!root.zoom-hot && !root.navigator-hot) { root.navigator-from-hover = false; }
+                root.dismiss-zoom();
+            }
+            else { root.reveal-map(); }
+        }
+
         out property <bool> rpill-mounted: root.pills-shown && root.info-open && (root.info-min || root.info-view == 0);
         // ── the bottom edge's two ends (stage logical px). Widths pushed by the pills / the measurer. ──
         out property <length> lpill-w: 0px;
@@ -2815,9 +2958,9 @@ import { CornerStub } from "panels.slint";
         property <length> rpill-base5: root.rpill-base0 + (root.rpill-n5 > 0 ? root.rpill-gap-name + root.rpill-w5 : 0px);
         // The right pill's extended width: 12 · name · 24 · values · 30 · the SHORT content (216 = 228 - 12).
         // The left end runs to 12 px past the left pill (none without the pill).
-        out property <length> edge-lend: root.lpill-mounted ? 18px + root.lpill-w + 12px : 0px;
+        property <length> left-reserve: root.lpill-mounted ? 18px + root.lpill-w + 12px : 0px;
         // The name elides so that the middle stays at least as wide as the filmstrip handle.
-        property <length> rpill-cap: root.stage-w - root.edge-lend - 30px - bpill.width;
+        property <length> rpill-cap: root.stage-w - root.left-reserve - 30px - bpill.width;
         // REVIEW R2: the extended pill fits the STAGE (the grid dock included) with the middle at least
         // the handle's width. First the name gives way; then the exposure values one at a time from the
         // last (exposure bias first, shutter last); and if not even the bare marks fit, the pill does not
@@ -2839,7 +2982,12 @@ import { CornerStub } from "panels.slint";
         // The right end starts 12 px left of where the EXTENDED pill's left edge is, short or extended, and
         // also while the opened panel stands in for the pill (the main session's stand-in).
         property <bool> edge-rside: root.rpill-mounted || (root.pills-shown && root.info-panel-mounted);
-        out property <length> edge-rend: root.edge-rside ? root.stage-w - 18px - root.rpill-ext-w - 12px : root.stage-w;
+        property <length> right-reserve: root.edge-rside ? root.stage-w - 18px - root.rpill-ext-w - 12px : root.stage-w;
+        // The drawn handle is already centred between the two reserved ends. On a
+        // narrow stage it can extend into their padding. Keep the entire handle hot
+        // without feeding its hit area back into either pill's width or placement.
+        out property <length> edge-lend: min(root.left-reserve, bpill.x - root.stage-x);
+        out property <length> edge-rend: max(root.right-reserve, bpill.x + bpill.width - root.stage-x);
         // Is a stage x (logical px) in the middle, where the filmstrip handle answers? Everywhere outside the
         // Pills layout.
         // REVIEW O2: x outside the stage (the strip under the grid dock) is not one of the pills' ends: today. (A3d:
@@ -3087,6 +3235,7 @@ import { CornerStub } from "panels.slint";
         // root-owned hover flags that a gated TouchArea can strand true mid-fade (a disabled area's
         // changed has-hover may never fire): reset deterministically on the immersive edge.
         changed immersive => {
+            root.dismiss-zoom();
             // v0.8.20 (B1, the F11→restore corner flash): latch square on ENTER exactly like the
             // maximize path — the width/height observers above keep the latch tracking the
             // fullscreen geometry while immersive, so on EXIT sticky-square holds chrome-square
@@ -3787,10 +3936,13 @@ import { CornerStub } from "panels.slint";
         in-out property <length> grid-preferred-w: 392px;
         in-out property <length> grid-dock-w: 392px; // live fit: 128px per column + 8px padding
         out property <length> grid-window-w: root.width; // same logical width the splitter reads
-        in property <length> grid-virtual-h: 0px;    // Rust: pad + virtual-rows × row-pitch
+        // Folder controls sit outside the virtual photo rows. The step reserves each button and its gap.
+        property <length> grid-folder-h: 32px;
+        out property <length> grid-folder-pitch: root.grid-folder-h + 8px;
+        in property <length> grid-virtual-h: 0px;    // Rust: padding, photo rows and any end controls
         in-out property <length> grid-vp-y: 0px;     // Flickable viewport-y mirror (negative when scrolled; the sel-vp-y idiom)
         in-out property <length> grid-vp-h: 0px;     // live dock viewport height (Rust reads for the window math)
-        in property <length> grid-win-y: 0px;        // live-window container y within the viewport (= pad + base-row × pitch)
+        in property <length> grid-win-y: 0px;        // live rows start after the top pad, any Previous button and the rows above this window
         in property <int> grid-cols: 3;              // Rust: columns from the LIVE dock width
         // A3c ruling 1 (PLAN-A3 section 9): where the grid's TILES end, in the dock (which starts at the window's left
         // edge): the dock's inner margin, then a column pitch per column, less the gap after the last column. The
@@ -3835,6 +3987,8 @@ import { CornerStub } from "panels.slint";
         callback nav-released();
         callback toggle-hud();
         callback zoom-at(length, length, float);
+        callback choose-zoom(int, int); // mode and whole native percent
+        callback navigator-zoom(float, float); // fractions of the whole photo to bring to the centre
         callback compare-pan-motion(); // pointer motion during a Compare drag
         callback compare-zoom-input(bool); // accepted wheel (true) or click (false)
         callback stage-hover(length, length); // v0.9.12 (C2/M11): stage-local cursor → Rust (macOS pinch-zoom anchor)
@@ -3898,9 +4052,10 @@ import { CornerStub } from "panels.slint";
         callback rotate-shot(int, int);  // v0.8.0: (shot idx or -1 = current, dir +1 CW / -1 CCW)
         callback discard-rotations();    // v0.8.0: clear all manual rotations for this folder (confirm-kind 4)
         callback apply-rotations();      // v0.8.0 S2: write the manual rotations into the photos (confirm-kind 5)
-        callback apply-rotations-ask();  // 2026-10-28 (the cloud-only round): count the cloud-only files it will read, then raise kind 5
+        callback apply-rotations-ask();  // Auto-orient off: check rotations and ask kind 12. Otherwise count cloud files for kind 5.
+        callback rotation-review-answer(bool); // kind 12, both views. Never starts a file write.
         // Stage 5 (`library_rotations.rs`): the Review panel's Apply (true) or Discard rotations over the Library counts
-        // every folder of the Library off the window thread, then asks kind 5 or 4 with the Library's count; the
+        // every folder of the Library off the window thread, then asks kind 5, 12 or 4 with the Library's count; the
         // confirm dialog's dispatcher answers it back through the second.
         callback library-rotations-ask(bool);
         callback library-rotations-answer(bool);
@@ -4066,8 +4221,8 @@ import { CornerStub } from "panels.slint";
         in-out property <int> strip-frame-way: 0;
         in-out property <int> grid-frame-way: 0;
         // The title bar's row of folders (Rust, `title_row`: the names it publishes, `tb-crumbs`, and the row as shown,
-        // `tb-row`, which toolbar.slint draws), and a press on a folder's name there: 0 open that folder (Rust: the
-        // open-a-folder entry), 1 copy its path.
+        // `tb-row`, which toolbar.slint draws). A name opens that folder at the current photo
+        // when one is shown. A right click always copies its path.
         in property <[TbCrumb]> tb-crumbs;
         in property <[TbItem]> tb-row;
         in property <bool> tb-row-active;
@@ -4165,6 +4320,14 @@ import { CornerStub } from "panels.slint";
         in property <int> tb-measure-weight: 0;
         out property <length> tb-measure-w: tbmeasure.preferred-width;
         callback title-crumb(int, string);
+        // The names along the path and in "…" share this action. A folder chosen in the
+        // Folders panel or an arrow menu always takes the ordinary title-crumb route.
+        callback title-ancestor(string);
+        property <bool> photo-on-path: !root.library-mounted && !root.front-page-open && !root.empty-state && root.count-all > 0;
+        function title-name(kind: int, path: string) {
+            if (kind == 0 && root.photo-on-path) { root.title-ancestor(path); }
+            else { root.title-crumb(kind, path); }
+        }
         // While the window's own title bar is on screen (its mount condition below): Rust plans the bar's glass pieces only then.
         out property <bool> tb-bar-shown: !root.mac-experiment-host && (!root.immersive || root.chrome-fading);
         // Slot i of the title bar's pieces (structs.slint, `TbGlass`) as a shape of the bar's grouped glass (`tbrow`): no
@@ -4189,6 +4352,13 @@ import { CornerStub } from "panels.slint";
         in-out property <length> view-cell: 34px;
         // The size switch's tooltip goes with the Library (an unmount under the pointer fires no hover change).
         changed library-mounted => {
+            if (!root.library-mounted) {
+                root.roll-bar-near = false;
+                root.roll-list-drag = false;
+                root.roll-jump-open = false;
+                root.roll-jump-shown = false;
+                root.roll-jump-under = -1;
+            }
             if (!root.library-mounted) { root.roll-hover-on = false; root.roll-hover-changed(false, 0px, 0px); }
             if (!root.library-mounted && Tip.above) { Tip.text = ""; Tip.cy = 0px; Tip.above = false; }
             if (!root.library-mounted) { root.roll-head-tip("", 0px, 0px); }
@@ -4281,6 +4451,19 @@ import { CornerStub } from "panels.slint";
         // the edge keeps the photo view's look and takes the flag's value at once (`roll-edge`).
         in property <bool> roll-edge-snap: true;
         in property <float> roll-bar-vis: 1.0;
+        // The roll bar and the Review panel over the Library have independent lists.
+        in property <[string]> roll-jump-labels;
+        in property <[string]> roll-jump-details;
+        property <bool> roll-bar-near;
+        property <bool> roll-list-drag;
+        in property <[SelTileRow]> roll-jump-tiles;
+        in property <int> roll-jump-current: 0;
+        out property <int> roll-jump-n;
+        out property <length> roll-jump-pitch;
+        out property <int> roll-jump-under: -1;
+        out property <bool> roll-jump-open;
+        out property <bool> roll-jump-shown;
+        callback roll-jump(int);
         callback roll-seek(float);
         callback roll-seek-top();
         // The bottom bar asks for 94, 190 or 357 px (Small, Medium, Large). Rust publishes the switch value
@@ -4441,15 +4624,12 @@ import { CornerStub } from "panels.slint";
         // tips ("Picks — open Selection") precisely to make that click discoverable. Under a delete
         // confirm, the export sheet or the rotation reminder the panel mounted UNDER the scrim at
         // ~33% brightness, completely inert, its own close × included, with no cue.
-        // v0.8.126 (judge-first k / audit N7, ledger L26): the OPEN direction routes through the
-        // shared body below. C5 taught `open-sel-panel()` to leave immersive first, but this
-        // sibling - the 's' key and the title-bar Selection button - kept its own `!immersive`
-        // refusal, so ONE panel had TWO rules and the comment on the shared body still claimed
-        // they carried the identical gate. The CLOSE direction stays as it was (there is nothing
-        // to leave immersive for when the panel is already shut).
+        // Fullscreen hides an open panel. Reveal it through the same guarded exit as a fresh
+        // open, without closing it (which resets the pin) or choosing a new tab.
         toggle-sel-panel => {
             if (root.sel-open) {
-                if (!root.immersive && !root.modal-blocking) { root.sel-open = false; }
+                if (root.immersive) { root.open-sel-panel(); }
+                else if (!root.modal-blocking) { root.sel-open = false; }
             } else {
                 root.open-sel-panel();
                 // v0.8.135 (W8, owner rule) - THE GENERIC OPEN LANDS ON THE WORK.
@@ -4843,7 +5023,7 @@ import { CornerStub } from "panels.slint";
         // (`sel-preview-*`) has one writer at a time.
         out property <bool> lib-hover-preview-live: root.hover-to-preview && root.sel-open
                                              && !root.immersive && !root.popup-open && !root.compare
-                                             && !root.lib-jump-open && root.rv-lib && root.review-lib-hover-preview;
+                                             && !root.lib-jump-open && !root.roll-jump-open && root.rv-lib && root.review-lib-hover-preview;
         out property <bool> rv-hover-preview-live: root.rv-lib ? root.lib-hover-preview-live : root.hover-preview-live;
         // v0.8.120 (design-sweep Y75): "one title-bar menu at a time", as ONE function instead of a
         // rule two of the bar's ten controls happened to implement. Every title-bar control's
@@ -5122,6 +5302,7 @@ import { CornerStub } from "panels.slint";
                 else if (e.text == Key.Escape) {
                     // The innermost open layer first (`layers.top`): its own close, in `layer-escape`.
                     if (root.layers.top-plus-one > 0) { root.layer-escape(root.layers.top); }
+                    else if (root.zoom-panel-mounted) { root.dismiss-zoom(); }
                     // The Library: Escape cancels a shortcut being captured (Rust, `escape-pressed`), or leaves the full
                     // view, or closes the open menus and panels (the ten `escape_popups_then_ask` closes in Rust), or
                     // else goes on to the rest of the Library's ladder in Rust (`library-escape`): a pending question is
@@ -6173,6 +6354,9 @@ import { CornerStub } from "panels.slint";
                     // set once the press moves past a small threshold → it's a pan, not a
                     // click, so the release must NOT toggle the 1:1 zoom.
                     property <bool> dragged: false;
+                    // Let the stage keep reporting the pinch anchor and reveal zones with
+                    // the popup open. Only a dismissing press and its release are consumed.
+                    property <bool> dismissing-zoom: false;
                     // v0.8.33 (M8): corner reveal hot-zones — pure hover geometry off the stage
                     // pointer (the PREFERRED route: NO new hit surface). `self.mouse-x/y` are
                     // stage-relative (this TA fills the stage); guarded on has-hover so a stale
@@ -6253,8 +6437,10 @@ import { CornerStub } from "panels.slint";
                     }
                     pointer-event(e) => {
                         if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                            self.dismissing-zoom = root.zoom-panel-mounted;
                             self.dragged = false;
-                            root.pan-start();
+                            if (self.dismissing-zoom) { root.dismiss-zoom(); }
+                            else { root.pan-start(); }
                         }
                         // a clean left release (no drag) toggles 1:1 zoom at the cursor.
                         // v0.8.129 (W1-2, the ruled "1:1-toggle gate"): a MODIFIED clean click
@@ -6263,7 +6449,7 @@ import { CornerStub } from "panels.slint";
                         // 1:1 zoom as well — two actions from one gesture. The two accepted
                         // cohabitations are untouched: Ctrl+DRAG still pans (this arm requires
                         // !dragged) and Ctrl+WHEEL still zooms (a different handler entirely).
-                        if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left && !self.dragged) {
+                        if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left && !self.dragged && !self.dismissing-zoom) {
                             if (root.sel-gesture-kind(e.modifiers.control, e.modifiers.shift) >= 0) {
                                 root.sel-gesture(root.cur-idx, root.sel-gesture-kind(e.modifiers.control, e.modifiers.shift), false);
                             } else {
@@ -6288,7 +6474,7 @@ import { CornerStub } from "panels.slint";
                         }
                     }
                     moved => {
-                        if (self.pressed) {
+                        if (self.pressed && !self.dismissing-zoom) {
                             if ((self.mouse-x - self.pressed-x) > 4px || (self.pressed-x - self.mouse-x) > 4px
                              || (self.mouse-y - self.pressed-y) > 4px || (self.pressed-y - self.mouse-y) > 4px) {
                                 self.dragged = true;
@@ -6421,23 +6607,17 @@ import { CornerStub } from "panels.slint";
                                 }
                             }
                         }
-                        // zoom / focus-check row — tap to toggle 1:1; accent + "Focus 1:1" at native px.
-                        // v0.8.125 (C2): this markup moved WHOLESALE into the shared `FocusBadge`
-                        // (controls.slint) so the compare bar can host the IDENTICAL control rather
-                        // than a compare-only twin. Every state, colour rule and word is preserved
-                        // — the N25 sharp rule, the v0.8.96 "Loading…" wording, the v0.8.96-audit
-                        // "Not sharp" third state, the Y69 "Zoomed" band — and the rig still reads
-                        // `fbtext`, now under the component's own element id. The three host-specific
-                        // bits stay here: the M6 input gate, the click, and the hover push into the
-                        // panel's hover-glass OR (a conditional element never fires `changed
-                        // has-hover` on unmount, so the component PUSHES it and the panel latches).
-                        if !root.compare : fbadge := FocusBadge {
+                        // The same Fit / 100% toggle and separate arrow as the corner pill.
+                        if !root.compare : fbadge := ZoomReadout {
+                            width: 100%; height: 30px; compact: false; host-ink: false;
                             pct: root.zoom-pct; pct-valid: root.zoom-pct-valid; full-res: root.zoom-full-res;
                             detail-live: root.detail-live; zoom: root.zoom; failed: root.detail-failed;
                             pending: root.detail-pending; // item 30 (§1.E): the quiet word at Fit
                             hit: (!root.immersive || root.raw-revealed) && !root.photo-popup-open;
-                            clicked => { root.photo-clicked(root.stage-w / 2, root.stage-h / 2); }
-                            hover-changed(h) => { rawpanel.zoom-hot = h; }
+                            mode: root.zoom-mode; open: root.zoom-panel-mounted;
+                            clicked => { root.zoom-number(); }
+                            toggle => { root.zoom-toggle(); }
+                            hover-changed(h) => { rawpanel.zoom-hot = h; root.zoom-hover(h); }
                         }
                         // formats batch F2: honest animation line for a GIF ("Animated GIF, N frames",
                         // or just "GIF" for a still one). Rust sets anim-info = "" for every other format,
@@ -6483,7 +6663,8 @@ import { CornerStub } from "panels.slint";
                     x: 18px;
                     width: 232px;
                     height: tiptext.preferred-height + 14px;
-                    y: max(47px, parent.height - (root.lpill-mounted ? root.pill-ctrl-h + 2 * root.pill-gap : root.raw-panel-h) - root.float-bottom - 6px - self.height);  // the panels' bottom margin (`float-bottom`, B4) + 6px gap
+                    y: max(47px, (root.navigator-mounted ? root.navigator-bottom - 136px
+                        : root.zoom-panel-mounted ? root.zoom-top : root.zoom-base) - 6px - self.height);
                     // Tooltip-family look (since v0.8.45): the Tip layer's badge-bg pill (same fill and
                     // radius, no border), with this card's own wrapping width, multi-line text and
                     // above-panel anchor. "Actively converting" is shown only by the chip's own
@@ -7173,14 +7354,11 @@ import { CornerStub } from "panels.slint";
                             }
                         }
                         Rectangle { width: 14px; }
-                        // Brief 4, T6: the Compare bar's zoom button (`compact`: its outline, word left / number
-                        // right, its hover face), as high as the JPG / RAW switch (`pill-ctrl-h`, 26 px in whole real
-                        // pixels, `pill-gap` above and below in the pill), hugging its words with the button's own padding and gap; the text
-                        // keeps the pill's bright value ink (`host-ink`). Under it, in the glass, a held-back
-                        // dark backing (`zoomback-geo` above).
+                        // The readout includes the arrow. Its whole face shares the switch's
+                        // height and the dark glass backing (`zoomback-geo` above).
                         lpzoomcol := VerticalLayout {
                             alignment: center;
-                            lpzoom := FocusBadge {
+                            lpzoom := ZoomReadout {
                                 compact: true;
                                 host-ink: true;
                                 // Brief 4, T7 (the owner: "the focus/zoom button on the pill has corner radius not
@@ -7193,8 +7371,10 @@ import { CornerStub } from "panels.slint";
                                 detail-live: root.detail-live; zoom: root.zoom; failed: root.detail-failed;
                                 pending: root.detail-pending;
                                 hit: !root.immersive && !root.photo-popup-open;
-                                clicked => { root.photo-clicked(root.stage-w / 2, root.stage-h / 2); }
-                                hover-changed(h) => { glpill.zoom-hot = h; }
+                                mode: root.zoom-mode; open: root.zoom-panel-mounted;
+                                clicked => { root.zoom-number(); }
+                                toggle => { root.zoom-toggle(); }
+                                hover-changed(h) => { glpill.zoom-hot = h; root.zoom-hover(h); }
                             }
                         }
                         Rectangle { width: 14px; }
@@ -7512,16 +7692,18 @@ import { CornerStub } from "panels.slint";
                             changed(i) => { if (root.cur-has-raw) { root.set-raw(i == 1); } }
                         }
                         Rectangle { width: 22px; }
-                        fszoom := FocusBadge {
-                            bare: true;
+                        fszoom := ZoomReadout {
+                            bare: true; compact: false;
                             bare-ink: Theme.text.with-alpha(0.8);
                             width: self.fit-width; height: 15px;
                             pct: root.zoom-pct; pct-valid: root.zoom-pct-valid; full-res: root.zoom-full-res;
                             detail-live: root.detail-live; zoom: root.zoom; failed: root.detail-failed;
                             pending: root.detail-pending;
                             hit: fsline.live && !root.photo-popup-open;
-                            clicked => { root.photo-clicked(root.stage-w / 2, root.stage-h / 2); }
-                            hover-changed(h) => { fsline.fszoom-hot = h; }
+                            mode: root.zoom-mode; open: root.zoom-panel-mounted;
+                            clicked => { root.zoom-number(); }
+                            toggle => { root.zoom-toggle(); }
+                            hover-changed(h) => { fsline.fszoom-hot = h; root.zoom-hover(h); }
                         }
                         Rectangle { width: 14px; }
                         fstag := Rectangle {
@@ -7665,7 +7847,8 @@ import { CornerStub } from "panels.slint";
                             nfspot := GlassSpot { id: GlassIds.note-fs; width: 100%; height: 100%; }
                             x: 22px; width: 232px;
                             height: fsnote.preferred-height + 14px;
-                            y: max(47px, root.fs-row-y - 6px - self.height);
+                            y: max(47px, (root.navigator-mounted ? root.navigator-bottom - 136px
+                                : root.zoom-panel-mounted ? root.zoom-top : root.fs-row-y) - 6px - self.height);
                             background: self.glass ? transparent : Theme.badge-bg; // A7: no fill on the glass
                             border-radius: Theme.radius-sm;
                             fsnote := Text {
@@ -7681,6 +7864,76 @@ import { CornerStub } from "panels.slint";
                 // are all in folders inside it is open (`front-page-open`), in place of the empty card. Before the scan
                 // overlay, so opening a card's folder dims the page under "Scanning folder…" as it dims a photo. Its own
                 // ground starts where the empty card's does (B4: below the title bar's band's reach while the band draws).
+                // These two cards share the stage coordinate system and keep the same gap
+                // whether the host is the left pill, the RAW panel or the full-screen line.
+                if root.zoom-panel-mounted : zoom-layer := Rectangle {
+                    x: 0; y: 0; width: 100%; height: 100%;
+                    // Start each opening at zero. A binding outside this conditional can
+                    // keep the previous open value while the controls are unmounted.
+                    // Fade the glass and content separately, leaving all geometry fixed.
+                    property <float> reveal: 0.0;
+                    animate reveal { duration: root.motion-ui ? Theme.anim-fast : 0ms; easing: ease-out; }
+                    init => { self.reveal = 1.0; }
+                    property <float> amount: root.motion-ui ? self.reveal : 1.0;
+                    if root.glass-on : glasszoom := GlassPicture {
+                        id: GlassIds.zoom-controls; ox: root.stage-x; oy: root.content-top;
+                        opacity: zpopup.glass ? zoom-layer.amount : 0;
+                    }
+                    zpopup := GlassPanel {
+                        width: 250px; height: root.zoom-panel-height;
+                        x: root.zoom-left; y: root.zoom-top;
+                        opacity: zoom-layer.amount;
+                        glass: root.glass-on && zspot.fits;
+                        solid-rest: true;
+                        zspot := GlassSpot { id: GlassIds.zoom-controls; width: 100%; height: 100%; }
+                        zcontrols := ZoomControls {
+                            x: 0px; y: 0px; width: 100%; height: 100%;
+                            pct: root.zoom-pct; fit-pct: root.zoom-fit-pct; mode: root.zoom-mode;
+                            valid: root.photo-ready && root.zoom-pct-valid;
+                            hit: root.zoom-panel-mounted;
+                            glass: zpopup.glass;
+                            navigator-enabled: root.navigator-enabled;
+                            toggle-navigator => { root.navigator-enabled = !root.navigator-enabled; root.reveal-map(); }
+                            choose(kind, pct) => { root.choose-zoom(kind, pct); }
+                            restore-focus => { root.keys-back(); }
+                            dismiss => { root.dismiss-zoom(); }
+                            changed editing => { root.zoom-typing = self.editing; }
+                            changed field-hovered => { root.zoom-field-hover = self.field-hovered; }
+                        }
+                    }
+                }
+                if root.navigator-mounted : Rectangle {
+                    x: 0; y: 0; width: 100%; height: 100%;
+                    if root.glass-on : glassnavigator := GlassPicture {
+                        id: GlassIds.zoom-navigator; ox: root.stage-x; oy: root.content-top;
+                        opacity: znavpanel.glass ? root.navigator-alpha : 0;
+                    }
+                    znavpanel := GlassPanel {
+                        x: root.zoom-left; y: max(0px, root.navigator-bottom - self.height);
+                        width: 198px; height: 136px;
+                        glass: root.glass-on && znspot.fits;
+                        solid-rest: true; opacity: root.navigator-alpha;
+                        znspot := GlassSpot { id: GlassIds.zoom-navigator; width: 100%; height: 100%; }
+                        znavigator := ZoomNavigator {
+                            width: 100%; height: 100%;
+                            photo: root.photo; img-w: root.img-w; img-h: root.img-h;
+                            photo-index: root.cur-idx;
+                            can-pan: root.pan-available;
+                            stage-w: root.stage-w; stage-h: root.stage-h; pan-x: root.pan-x; pan-y: root.pan-y;
+                            pinned: root.navigator-pinned;
+                            on-glass: znavpanel.glass; icon-ink: znavpanel.icon-ink;
+                            hit: !root.photo-popup-open && root.photo-ready && root.show-navigator;
+                            toggle-pin => { root.navigator-pinned = !root.navigator-pinned; root.reveal-map(); }
+                            dismiss => { root.navigator-enabled = false; }
+                            zoom-here(u, v) => { root.navigator-zoom(u, v); }
+                            pan-start => { if (root.zoom-typing) { root.keys-back(); } root.pan-start(); }
+                            pan-move(dx, dy) => { root.pan-move(dx, dy); }
+                            property <bool> keep: self.hovered || self.dragging;
+                            changed keep => { root.navigator-hot = self.keep; }
+                        }
+                    }
+                }
+
                 if root.front-page-open : frontpage := FrontPage {
                     x: 0; y: 0; width: parent.width; height: parent.height;
                     ground-top: root.ground-fade ? root.edge-in-top : 0px;
@@ -7909,6 +8162,18 @@ import { CornerStub } from "panels.slint";
                                 drag-end => { if (root.sel-dragging && !root.opening-photo && root.sel-drag-zone >= 0) { root.sel-to-compare(root.sel-drag-idx, root.sel-drag-zone); } root.sel-dragging = false; root.sel-drag-zone = -1; }
                             }
                         }
+                        // Span the photo columns, leaving the scrollbar and the resize handle clear.
+                        if root.previous-folder : PillBtn {
+                            x: 8px; y: 8px; width: root.grid-tiles-right - 8px; height: root.grid-folder-h;
+                            text: root.previous-folder-text; enabled: root.can-step-folder;
+                            clicked => { root.step-folder(true); }
+                        }
+                        if root.next-folder : PillBtn {
+                            x: 8px; y: root.grid-virtual-h - root.grid-folder-pitch;
+                            width: root.grid-tiles-right - 8px; height: root.grid-folder-h;
+                            text: root.next-folder-text; enabled: root.can-step-folder;
+                            clicked => { root.step-folder(false); }
+                        }
                         } // A3b: the content's offset
                     }
                     // The title bar's shade below the bar over the dock's tiles and under everything drawn over them; the dock's
@@ -8074,6 +8339,8 @@ import { CornerStub } from "panels.slint";
                     bar-vis: root.roll-bar-vis;
                     bar-on-edge: root.roll-bar-on-edge;
                     seek(f) => { root.roll-seek(f); }
+                    list-drag: root.roll-list-drag;
+                    changed near-bar => { root.roll-bar-near = self.near-bar; }
                     pinch-probe: root.roll-pinch-probe;
                     size-wheel(dx, dy, x, y) => { root.roll-size-wheel(root.wheel-zoom-delta(dx, dy), x, y); }
                     tile-pointer(down, x, y, plain) => { root.roll-tile-pointer(down, x, y, plain); }
@@ -8375,6 +8642,19 @@ import { CornerStub } from "panels.slint";
                         }
                     }
                 }
+                // Above the strip-wide pointer layer so a press can never select, rate or drag a tile.
+                if root.previous-folder && root.film-base <= 0 : PillBtn {
+                    x: root.film-offset-px - (root.film-base + 1) * 128px;
+                    y: fsinner.tile-y; width: 120px; height: parent.height - 2 * root.film-tile-top;
+                    text: root.previous-folder-text; enabled: root.can-step-folder;
+                    clicked => { root.step-folder(true); }
+                }
+                if root.next-folder && root.film-base + root.film.length >= root.count-all : PillBtn {
+                    x: root.film-offset-px + (root.count-all - root.film-base) * 128px;
+                    y: fsinner.tile-y; width: 120px; height: parent.height - 2 * root.film-tile-top;
+                    text: root.next-folder-text; enabled: root.can-step-folder;
+                    clicked => { root.step-folder(false); }
+                }
                 // TOP mini scrollbar — press/drag to seek anywhere in a big folder fast. At the TOP of
                 // the strip (user call: the strip sits on the window's bottom edge, so a bottom bar
                 // collided with the OS resize zone). Declared AFTER `ta` so the band wins its hits;
@@ -8512,8 +8792,8 @@ import { CornerStub } from "panels.slint";
                 // Glass trial, step 3: in the Pills layout the handle keeps this place while it lies in the
                 // middle between the edge's two ends, and otherwise sits in the middle of that middle.
                 property <length> today-x: Math.round((parent.width - self.width) / 2 / 2px) * 2px;
-                property <length> mid-lo: root.stage-x + root.edge-lend;
-                property <length> mid-hi: root.stage-x + root.edge-rend;
+                property <length> mid-lo: root.stage-x + root.left-reserve;
+                property <length> mid-hi: root.stage-x + root.right-reserve;
                 // A2c: on a whole real pixel at every scale (`Theme.on-px`; this band starts at the window's left edge).
                 // The even grid is whole at 100, 150 and 200 %, so nothing moves there.
                 x: Theme.on-px(!root.pills-shown || (self.today-x >= self.mid-lo && self.today-x + self.width <= self.mid-hi) ? self.today-x
@@ -8654,6 +8934,7 @@ import { CornerStub } from "panels.slint";
             tb-way: root.title-bar-way;
             tb-row: root.tb-row;
             tb-row-active: root.tb-row-active;
+            photo-on-path: root.photo-on-path;
             // The front page (front_page.slint): the switch with its Photo half lit.
             front-page: root.front-page-open;
             // Back and Forward, first in the row.
@@ -8667,7 +8948,7 @@ import { CornerStub } from "panels.slint";
                     if (forward) { root.nav-forward(); } else { root.nav-back(); }
                 }
             }
-            crumb(kind, path) => { if (!root.immersive && !root.modal-blocking) { root.close-bar-menus(); root.welcome-open = false; root.title-crumb(kind, path); } }
+            crumb(kind, path) => { if (!root.immersive && !root.modal-blocking) { root.close-bar-menus(); root.welcome-open = false; root.title-name(kind, path); } }
             // The row's menus toggle as the Sort menu does: a second press on the same "›" closes; opening one closes
             // every other menu of the bar (another folder's too). A folder's menu, once switched, says so to Rust
             // (`row-menu-switched`), which empties another folder's rows in this same event. The list's rows are
@@ -9711,8 +9992,9 @@ import { CornerStub } from "panels.slint";
                                             spacing: 8px;
                                             Text { text: @tr("falcon" => "Target size"); color: Theme.in-mute(BigGlass.set); font-size: Theme.font-md;
                                                    vertical-alignment: center; horizontal-stretch: 1; }
-                                            TextField { glass: BigGlass.set; field-width: 64px; value: root.bench-target-mp-text;
-                                                accepted(t) => { if (t != "") { root.set-bench-target-mp(t); } keys.focus(); } }
+                                            benchmpfield := TextField { glass: BigGlass.set; field-width: 64px; value: root.bench-target-mp-text;
+                                                text <=> root.bench-mp-draft; init => { root.bench-mp-draft = root.bench-target-mp-text; }
+                                                accepted(t) => { if (t != "") { root.set-bench-target-mp(t); root.bench-mp-draft = root.bench-target-mp-text; } keys.focus(); } }
                                             Text { text: @tr("falcon" => "MP"); color: Theme.in-mute(BigGlass.set); font-size: Theme.font-md; vertical-alignment: center; }
                                         }
                                     }
@@ -9720,8 +10002,9 @@ import { CornerStub } from "panels.slint";
                                         padding-left: 12px; padding-right: 12px; spacing: 12px;
                                         PillBtn { glass: BigGlass.set;
                                             text: root.bench-running ? @tr("falcon" => "Benchmarking…") : @tr("falcon" => "Run benchmark");
-                                            // false = no forcing: this card's "Benchmark with" seg is the mode.
-                                            clicked => { if (!root.bench-running) { root.run-benchmark(false); } }
+                                            // false = no forcing: this card's "Benchmark with" seg is the mode. On Target size the
+                                            // size field above is mounted, and what it shows is committed first (RC3).
+                                            clicked => { if (!root.bench-running) { if (root.bench-use-synthetic) { root.commit-bench-mp-draft(); } root.run-benchmark(false); } }
                                         }
                                         Text { text: root.bench-text; color: Theme.in-mute(BigGlass.set); font-size: Theme.font-md;
                                                vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1; }
@@ -12239,6 +12522,37 @@ import { CornerStub } from "panels.slint";
             list-entered(seq) => { if (root.rv-lib) { self.lib-seen = seq; } else { self.sel-seen = seq; } }
         }
 
+        // The active jump list and its full label must stay above a pinned Review panel,
+        // even if the window is too narrow to fit both alongside one another.
+        if root.library-mounted : libraryjump := RollJumpLayer {
+            x: root.roll-view-x; y: root.roll-view-y; width: root.roll-view-w; height: root.roll-view-h;
+            near-bar: root.roll-bar-near;
+            pinch-probe: root.roll-pinch-probe;
+            ctrl-held: root.ctrl-held;
+            size-wheel(dx, dy, x, y) => { root.roll-size-wheel(root.wheel-zoom-delta(dx, dy), x, y); }
+            bar-on-edge: root.roll-bar-on-edge;
+            jump-usable: !root.popup-open && root.roll-bar-vis < 1.0;
+            list-drag <=> root.roll-list-drag;
+            motion: root.motion-ui;
+            band-h: root.roll-band-h;
+            band-y <=> root.roll-band-y;
+            jump-details: root.roll-jump-details;
+            jump-labels: root.roll-jump-labels;
+            jump-tiles: root.roll-jump-tiles;
+            jump-current: root.roll-jump-current;
+            jump-glass: root.big-d;
+            debug-jump: root.dbg-jumplist;
+            debug-entry: root.dbg-jump-entry;
+            jump(i) => { root.roll-jump(i); }
+            jump-state(open, shown, under, n, pitch) => {
+                root.roll-jump-open = open;
+                root.roll-jump-shown = shown;
+                root.roll-jump-under = under;
+                root.roll-jump-n = n;
+                root.roll-jump-pitch = pitch;
+            }
+        }
+
         // ── THE FOLDERS PANEL (stage 6; `FoldersPanel`, folders_panel.slint): at the Review panel's place, which it never
         //    shows with. Its glass after the Review panel's and before the toast (`GlassIds.folders-panel`). ──
         if root.folders-panel-mounted : fpwrap := FoldersPanel {
@@ -12737,14 +13051,6 @@ import { CornerStub } from "panels.slint";
                     root.settings-open = true; root.loading-open = false; root.sel-open = false; root.folders-panel-open = false;
                     root.dismiss-toast();
                 } }
-            }
-            // The end-of-folder notice's pill (`toast-folders`): the "Open Settings" pattern, its own right-aligned row,
-            // the same `PillBtn`. It opens the Folders panel as the folder menu's row does (`open-folders-panel`) and
-            // dismisses the card. Not in immersive, where the panel cannot show (`folders-panel-mounted`); in A/B Compare
-            // it is there, as the folder menu's row is.
-            if root.toast-folders && toastcard.hot && !root.immersive : HorizontalLayout {
-                alignment: end;
-                PillBtn { text: @tr("falcon" => "Open Folders panel"); clicked => { root.open-folders-panel(); root.dismiss-toast(); } }
             }
             // The close-wait notice's pill (`toast-close-anyway`): the same pattern and `PillBtn`, the words of the
             // unapplied-rotations reminder's button. It is a second close (`close-requested`: the close already waits,
@@ -15046,7 +15352,8 @@ import { CornerStub } from "panels.slint";
                                     // works on a true first launch. A folder open → today's real-photos
                                     // run, unchanged (false = honor the Settings seg).
                                     enabled: !root.bench-running;
-                                    clicked => { if (!root.bench-running) { root.run-benchmark(root.empty-state); } }
+                                    // RC3: with no folder open the inline size field is mounted; what it shows is committed first.
+                                    clicked => { if (!root.bench-running) { if (root.empty-state) { root.commit-bench-mp-draft(); } root.run-benchmark(root.empty-state); } }
                                 }
                                 if root.empty-state : HorizontalLayout {
                                     spacing: 8px;
@@ -15054,8 +15361,9 @@ import { CornerStub } from "panels.slint";
                                     // standard fixed-height cross-axis centring wrapper).
                                     VerticalLayout {
                                         alignment: center;
-                                        TextField { glass: BigGlass.wel; field-width: 64px; value: root.bench-target-mp-text;
-                                            accepted(t) => { if (t != "") { root.set-bench-target-mp(t); } keys.focus(); } }
+                                        welbenchmpfield := TextField { glass: BigGlass.wel; field-width: 64px; value: root.bench-target-mp-text;
+                                            text <=> root.bench-mp-draft; init => { root.bench-mp-draft = root.bench-target-mp-text; }
+                                            accepted(t) => { if (t != "") { root.set-bench-target-mp(t); root.bench-mp-draft = root.bench-target-mp-text; } keys.focus(); } }
                                     }
                                     Text { text: @tr("falcon" => "MP"); color: Theme.in-mute(BigGlass.wel); font-size: Theme.font-md; vertical-alignment: center; }
                                 }
@@ -15733,7 +16041,10 @@ import { CornerStub } from "panels.slint";
             MenuItem { edge-to-edge: true; text: @tr("falcon" => "Date taken"); enabled: !root.opening-photo && !root.applying-rotations; checked: root.shown-sort-method == 1; clicked => { root.sort-pick(1); } }
             MenuItem { edge-to-edge: true; text: @tr("falcon" => "Date modified"); enabled: !root.opening-photo && !root.applying-rotations; checked: root.shown-sort-method == 2; clicked => { root.sort-pick(2); } }
             MenuItem { edge-to-edge: true; text: @tr("falcon" => "Date created"); enabled: !root.opening-photo && !root.applying-rotations; checked: root.shown-sort-method == 3; clicked => { root.sort-pick(3); } }
-            MenuItem { edge-to-edge: true; text: @tr("falcon" => "Size"); enabled: !root.date-sort-only && !root.opening-photo && !root.applying-rotations; checked: root.shown-sort-method == 4; clicked => { root.sort-pick(4); } }
+            // RC3 (owner, 27 December 2026): Size sorts by the file's bytes, so it has its own message, "File size"
+            // (Chinese 文件大小; the shared "Size" is the export sheet's dimensions, 尺寸). English, and any language
+            // without the message, keeps its "Size". The menu bar's Sort row does the same (`menubar_model`).
+            MenuItem { edge-to-edge: true; text: @tr("falcon" => "File size") == "File size" ? @tr("falcon" => "Size") : @tr("falcon" => "File size"); enabled: !root.date-sort-only && !root.opening-photo && !root.applying-rotations; checked: root.shown-sort-method == 4; clicked => { root.sort-pick(4); } }
             MenuItem { edge-to-edge: true; text: @tr("falcon" => "Type"); enabled: !root.date-sort-only && !root.opening-photo && !root.applying-rotations; checked: root.shown-sort-method == 5; clicked => { root.sort-pick(5); } }
             MenuItem { edge-to-edge: true; text: @tr("falcon" => "Rating"); enabled: !root.date-sort-only && !root.opening-photo && !root.applying-rotations; checked: root.shown-sort-method == 6; clicked => { root.sort-pick(6); } }
             MenuSep { extra-inset: 3px; tint: sortmenu.rule-ink; }
@@ -15752,7 +16063,7 @@ import { CornerStub } from "panels.slint";
         // menu opens with the marked row in view (`show-y`: the row at `row-menu-open-at`).
         // It owns the menus' crop while it is open, as Sort.
         // ITS ROWS: the folders inside the menu's folder (`FolderRow`, one a `FolderLine`: `row-menu-rows`), where a click
-        // opens that folder as a click on a name of the row does (`title-crumb` 0; in the open folder's parent's menu,
+        // opens that folder normally (`title-crumb` 0; in the open folder's parent's menu,
         // `row-menu-parent`, the marked row is the open folder's own and only
         // closes the menu: it is open already); a separator while there are folders; then the action rows, acting on
         // THE MENU'S OWN FOLDER, `row-menu-path` (the owner, 2 December 2026: "the folder where the menu is opened
@@ -15851,8 +16162,8 @@ import { CornerStub } from "panels.slint";
         // THE LIST BEHIND THE FOLDER ROW'S "…" (the owner, 15 November 2026: "the ... next to the highest layer of folder
         // visible ... so the user can still access the higher level folders"; 27 November, on the boards: "(b) pressed ·
         // nearest first"): the folders that left the row at that "…", the nearest first, the drive at the bottom, each a
-        // menu row with the folder icon and its name. A left click opens that folder, a right click copies the path up to
-        // it, as on a name of the row (`title-crumb` 0 and 1). On the one menu shell, hanging under the "…"'s wash; it is
+        // menu row with the folder icon and its name. The left and right clicks work as on the visible names
+        // in the row. On the one menu shell, hanging under the "…"'s wash; it is
         // as wide as the board's 200 px, or as its longest name needs.
         if root.row-list-open : rowlist := MenuPanel {
             y: root.content-top;
@@ -15871,7 +16182,7 @@ import { CornerStub } from "panels.slint";
             }
             for c in root.row-list-rows : MenuItem {
                 edge-to-edge: true; icon: 19; text: c.text;
-                clicked => { root.row-list-open = false; root.welcome-open = false; root.title-crumb(0, c.path); }
+                clicked => { root.row-list-open = false; root.welcome-open = false; root.title-name(0, c.path); }
                 right-clicked => { root.row-list-open = false; root.welcome-open = false; root.title-crumb(1, c.path); }
             }
         }

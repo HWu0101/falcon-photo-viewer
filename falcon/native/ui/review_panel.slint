@@ -46,7 +46,7 @@ import { ReviewTile, ReviewTileCtx, TileEvent } from "review_tile.slint";
 //    scroll), so no step reaches the panel's own list, as over the roll, where such a step moves nothing. It is a
 //    scroller with room both ways that is put back to its middle after every step (a wheel step is taken only by a
 //    scroller that can move that way).
-component WheelToLibrary inherits Rectangle {
+export component WheelToLibrary inherits Rectangle {
     in property <length> band-h;
     in property <length> view-h;
     in-out property <length> band-y;

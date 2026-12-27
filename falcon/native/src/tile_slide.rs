@@ -71,7 +71,7 @@ pub(crate) fn seen(app: &crate::MainWindow, old_len: usize, film: &crate::film::
     let strip = (!app.get_immersive() && !app.get_empty_state() && app.get_film_visible()).then(|| film.strip_drawn.get().unwrap_or(film_pos));
     let grid = crate::folder_grid::grid_refills(app, old_len).then(|| {
         let cols = app.get_grid_cols().max(1) as usize;
-        GridWas { scroll: (-app.get_grid_vp_y()).max(0.0), cols, leading: if crate::photo_open::pending_edges(app).0 { cols } else { 0 } }
+        GridWas { scroll: film.grid_buttons.get().row_scroll(app), cols, leading: if crate::photo_open::pending_edges(app).0 { cols } else { 0 } }
     });
     (strip, grid)
 }

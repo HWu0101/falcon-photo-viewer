@@ -1060,7 +1060,7 @@ fn glass_count(app: &ui::MainWindow, id: &str) -> usize {
 /// and 1440 wide and for a landscape and a portrait photo: the left pill 18 px from the stage's left
 /// and bottom, the right pill 18 px from its right and bottom, both 34 high; the right pill SHORT at 228
 /// with the pointer away, EXTENDED under the pointer to the sample's width (585 with Inter) with its
-/// right edge and marks where they were. The left pill hugs the sample (244 with Inter). Every
+/// right edge and marks where they were. The left pill hugs the format, the zoom control and the colour space. Every
 /// label inside its pill; the marks at the board's offsets from the right edge.
 ///
 /// FALSIFIER: anchor the right pill's x to anything but `parent.width - self.width - 18px` (the right
@@ -1085,7 +1085,9 @@ fn the_glass_pills_sit_on_the_stage_corners_at_their_sizes() {
             assert_eq!((r.0 + r.2, r.1 + r.3, r.3), (sw - 18.0, sh - 18.0, 34.0), "{at}: the right pill on the bottom-right corner");
             assert_eq!(r.2, 228.0, "{at}: SHORT with the pointer away and the pin off");
             // "Fit 23 %" in Inter, with the Compare bar's zoom button and its padding.
-            assert!((l.2 - 244.0).abs() <= 0.5, "{at}: the left pill hugs the sample ({:.1} px)", l.2);
+            // The shared sample has 180 px of format, gaps and colour space.
+            let zoom_w = stage_box(&app, &one(&app, "MainWindow::lpzoom")).2;
+            assert!((l.2 - (180.0 + zoom_w)).abs() <= 0.5, "{at}: the left pill hugs the sample ({:.1} px)", l.2);
             assert!((app.get_lpill_w() - l.2).abs() < 0.01, "{at}: the bottom edge uses the left pill's own width");
             // the marks, from the right edge (the board): flag at 216, reject 188, stars 159 (87 wide),
             // the dots' 28 px button at 61, the pin's at 34; each icon centred on the pill's middle line.
@@ -2203,17 +2205,14 @@ fn an_on_flag_or_reject_is_clean_on_the_glass() {
     assert!(!app.invoke_info_row_clean(true), "the switch off: today's rim");
 }
 
-/// BRIEF 4, T6: THE LEFT PILL'S ZOOM IS THE COMPARE BAR'S ZOOM BUTTON. The owner: "the zoom x% has no hover
-/// so make it look similar to the zoom fit button in AB compare". In the pill it is the `compact` dialect
-/// (no longer `bare`), 26 px high with 4 px above and below like the JPG / RAW switch, hugging its words;
-/// its text keeps the pill's bright value ink; on a production badge its face changes under the pointer
-/// (the Compare bar's hover face) and fills with the accent at a sharp 1:1; the glass's backing rectangle
-/// is the button's own, and has no width while the face is solid.
+/// The single-photo arrow and number share one backing, 26 px high with 4 px of clearance.
+/// The number aligns to the left when no status precedes it. At a sharp 1:1 the backing
+/// gives way to the accent fill. Compare retains its own action on the shared badge.
 ///
 /// FALSIFIER: drop the hover branch of the compact face, or publish the backing from the pill's own box (or keep
 /// its width at a sharp 1:1).
 #[test]
-fn the_left_pills_zoom_is_the_compare_bars_button_with_a_backing() {
+fn the_left_pills_zoom_has_a_backing_and_room_for_the_arrow() {
     use i_slint_backend_testing::ElementHandle as E;
     let (app, _g) = glass_pills_rig(1440.0, 900.0, true, true, 0);
     hover(&app, 700.0, 300.0);
@@ -2229,12 +2228,19 @@ fn the_left_pills_zoom_is_the_compare_bars_button_with_a_backing() {
     assert!((b.x - z.0).abs() < 0.01 && (b.y - z.1).abs() < 0.01 && (b.w - z.2).abs() < 0.01 && (b.h - z.3).abs() < 0.01, "{b:?} vs the button {z:?}");
     // the pill's widths for the report (`--nocapture`)
     let mut widths = Vec::new();
-    for (pct, zoom, live, word) in [(23, 1.0f32, true, "Fit"), (99, 2.0, true, "Zoomed"), (100, 2.0, true, "Focus 1:1")] {
+    for (pct, zoom, live, word) in [(23, 1.0f32, true, "Fit"), (99, 2.0, true, ""), (100, 2.0, true, "Focus 1:1")] {
+        app.set_zoom_mode(if zoom == 1. { 0 } else { 4 });
         app.set_zoom_pct(pct);
         app.set_zoom(zoom);
         app.set_detail_live(live);
         hover(&app, 700.0, 301.0);
-        assert!(E::find_by_accessible_label(&app, word).any(|e| stage_box(&app, &e).1 >= l.1 - 0.01 && stage_box(&app, &e).1 < l.1 + l.3), "{word:?} in the pill");
+        if word.is_empty() {
+            let num = stage_box(&app, &one(&app, "FocusBadge::fbpct"));
+            let button = stage_box(&app, &one(&app, "MainWindow::lpzoom"));
+            assert!((num.0 - button.0 - 8.0).abs() < 1., "the number starts on the left when there is no status: {num:?} in {button:?}");
+        } else {
+            assert!(E::find_by_accessible_label(&app, word).any(|e| stage_box(&app, &e).1 >= l.1 - 0.01 && stage_box(&app, &e).1 < l.1 + l.3), "{word:?} in the pill");
+        }
         let lw = stage_box(&app, &one(&app, "MainWindow::glpill")).2;
         assert!((app.get_lpill_w() - lw).abs() < 0.01, "the bottom edge follows the pill's width");
         widths.push(format!("\"{word} {pct} %\" {lw:.2} (zoom {:.2})", stage_box(&app, &one(&app, "MainWindow::lpzoom")).2));

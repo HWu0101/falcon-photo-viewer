@@ -125,7 +125,6 @@
   "./Rejected is already empty.": "./Rejected 已为空。",
   "1. THE KEYS": "1. 按键",
   "10 s": "10 秒",
-  "1:1 needs this photo's true size — this RAW has no finished file to measure, so only its embedded preview is on screen.": "1:1 需要照片的真实尺寸 — 此 RAW 没有可测量的成品图像，因此仅显示内嵌预览。",
   "1:1 needs this photo's true size, which isn't known yet.": "1:1 需要照片的真实尺寸，目前尚未读取。",
   "2. THE FEEL": "2. 体验",
   "3. THE COLOUR": "3. 色彩",
@@ -177,6 +176,26 @@
   "Auto-detect this monitor": "自动检测当前显示器",
   "Auto-detect {name}": "自动检测 {name}",
   "Auto-orient (EXIF)": "自动旋转（EXIF）",
+  "Auto-orient is off. Turn on Auto-orient to review the result. Choose Apply again to write changes.": "自动旋转已关闭。开启自动旋转后可检查结果。再次选择“应用”才会写入更改。",
+  "Auto-orient is off. {n} of {total} photos already matches its saved orientation. Turn on Auto-orient to review the result. Choose Apply again to write changes.": {
+    "other": "自动旋转已关闭。{total} 张照片中有 {n} 张的显示方向已与保存的方向一致。开启自动旋转后可检查结果。再次选择“应用”才会写入更改。"
+  },
+  "Auto-orient is off. {n} photo already matches its saved orientation. Turn on Auto-orient to review the result. Choose Apply again to write changes.": {
+    "other": "自动旋转已关闭。已有 {n} 张照片的显示方向与保存的方向一致。开启自动旋转后可检查结果。再次选择“应用”才会写入更改。"
+  },
+  "Couldn’t check the other file in {n} RAW + image pair. It may look different.": {
+    "other": "有 {n} 对 RAW + 图像无法检查配对文件。该文件的显示方向可能不同。"
+  },
+  "Couldn’t check {n} photo. Its manual rotation will stay. Review it before applying.": {
+    "other": "无法检查 {n} 张照片。将保留手动旋转，请在应用前检查。"
+  },
+  "Turn on and review": "开启并检查",
+  "pending rotation": {
+    "other": "张照片的旋转待应用"
+  },
+  "{n} RAW + image pair has different rotations. The other file may look different.": {
+    "other": "有 {n} 对 RAW + 图像的旋转方向不一致。配对文件的显示方向可能不同。"
+  },
   "BASIC SHORTCUTS": "基本快捷键",
   "Behind": "向后",
   "Benchmark with": "测试素材",
@@ -364,6 +383,8 @@
   "Couldn't copy the path": "无法复制路径",
   "Couldn't copy — the clipboard may be in use by another app": "无法复制，剪贴板可能正被其他应用占用",
   "Couldn't decode this HEIC — the file may be corrupt or an unsupported variant": "无法解码此 HEIC — 文件可能已损坏或属于不支持的变体",
+  "The previous photo is no longer available.": "上一张照片已不可用。",
+  "This photo isn’t in the parent folder’s list.": "上级文件夹的列表中没有这张照片。",
   "This photo needs more memory than is free right now": "当前可用内存不足，无法打开这张照片",
   "Couldn't decode this file — it may be corrupt or unreadable": "无法解码此文件，它可能已损坏或无法读取",
   "Couldn't decode — the HEVC/HEIF Image Extension may not be installed": "无法解码 — 可能尚未安装 HEVC/HEIF 图像扩展",
@@ -467,6 +488,10 @@
   "Dimensions": "尺寸",
   "Direct bulk rating (no ask)": "直接批量评分（不询问）",
   "Discard rotations": "取消旋转",
+  "Leave without saving?": "不保存就离开？",
+  "Falcon couldn’t read this folder’s review data. If you leave, your changes to ratings, flags, rejects and rotations will be lost.": "Falcon 无法读取此文件夹的筛选数据。离开后，你对评分、标记、弃选和旋转所做的更改将丢失。",
+  "Stay": "留在此处",
+  "Leave without saving": "不保存并离开",
   "Display": "显示器",
   "Displayed": "当前显示",
   "Distinct RAW-format icons": "区分 RAW 格式的图标",
@@ -560,6 +585,8 @@
   "Faster preview {sub_res}: {sub_fps}, Sharper preview {super_res}: {super_fps}, Full {full_res}: {full_fps} fps (browse-sustained; decode {sub_decode}/{super_decode}, upload {sub_upload}/{super_upload})": "更快预览 {sub_res}：{sub_fps}，更清晰预览 {super_res}：{super_fps}，原分辨率 {full_res}：{full_fps} fps（持续浏览；解码 {sub_decode}/{super_decode}，上传 {sub_upload}/{super_upload}）",
   "File": "文件",
   "File associations": "文件关联",
+  "File date": "文件日期",
+  "File size": "文件大小",
   "Filename copied — {name}": "已复制文件名 — {name}",
   "Files": "文件",
   "Files will be named {name}": "文件将命名为 {name}",
@@ -1065,6 +1092,7 @@
   "Show filmstrip": "显示缩略图条",
   "Show info panel": "显示信息面板",
   "Show log file": "显示日志文件",
+  "Show navigator": "显示导航图",
   "Show panels": "显示面板",
   "Show photo grid": "显示照片网格",
   "Show welcome": "显示欢迎指南",
@@ -1241,6 +1269,9 @@
   "Your own numbers. Starts as Balanced — adjust it in Settings → Performance.": "你自己设定的数值。初始与均衡相同 — 可在“设置 → 性能”中调整。",
   "Your saved monitor profile “{file}” for {display} isn't available. Falcon will try it again next launch.": "为 {display} 保存的显示器配置文件“{file}”不可用。Falcon 将在下次启动时重试。",
   "Your saved monitor profile “{file}” isn't available. Falcon will try it again next launch.": "保存的显示器配置文件“{file}”不可用。Falcon 将在下次启动时重试。",
+  "Width": "适宽",
+  "Height": "适高",
+  "Fill": "填满",
   "Zoom": "缩放",
   "Zoom 1:1": "缩放至 1:1",
   "Zoom 1:1 at cursor / reset": "以光标为中心缩放至 1:1 / 还原",
@@ -1865,7 +1896,8 @@
   "These photos are no longer where the Library listed them — nothing deleted": "这些照片已不在图库列出的位置 — 未删除任何内容",
   "Folders panel": "文件夹面板",
   "Folders Panel": "文件夹面板",
-  "Open Folders panel": "打开文件夹面板",
+  "Previous folder": "上一个文件夹",
+  "Next folder": "下一个文件夹",
   "Pin this folder to start screen": "将此文件夹固定到开始屏幕",
   "Unpin this folder from start screen": "将此文件夹从开始屏幕取消固定",
   "Unpin": "取消固定",
@@ -1973,6 +2005,7 @@
   "{day0} {month0} {year0} – {day1} {month1} {year1}": "{year0}年{month0}{day0}日 – {year1}年{month1}{day1}日",
   "{day0} {month0} – {day1} {month1} {year}": "{year}年{month0}{day0}日 – {month1}{day1}日",
   "{day0} – {day1} {month} {year}": "{year}年{month}{day0}日 – {day1}日",
+  "{month} {year}": "{year}年{month}",
   "{day} {month} {year}": "{year}年{month}{day}日",
   "Exports": "已导出",
   "{label}, {count}": "{label}，{count}",
@@ -2044,7 +2077,6 @@
   "Open in Photo View": "在照片视图中打开",
   "Drive disconnected: {root}": "驱动器已断开连接：{root}",
   "Photos opened from the Library cannot be moved yet": "暂时无法移动从图库打开的照片",
-  "End of this folder. Show the folders next to it in the Folders panel to keep going.": "已到此文件夹末尾。在文件夹面板中显示同级文件夹即可继续浏览。",
   "Now in {name}": "已进入 {name}",
   "Showing {n} system or hidden photo. To leave them out: Settings › Library": {
     "other": "正在显示 {n} 张系统照片或隐藏照片。如需排除，请前往设置 › 图库。"

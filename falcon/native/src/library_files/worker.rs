@@ -300,15 +300,52 @@ enum Outcome {
     Cloud,
     Absent,
 }
-fn transfer_one(src: &Path, dest: &Path, moving: bool, expected: Option<Stamp>) -> Outcome {
+fn check_source(src: &Path, expected: Option<Stamp>) -> Result<(), Outcome> {
     let current = match metadata(src) {
-        Ok(None) => return Outcome::Absent,
-        Ok(Some(m)) if is_cloud(&m) => return Outcome::Cloud,
+        Ok(None) => return Err(Outcome::Absent),
+        Ok(Some(m)) if is_cloud(&m) => return Err(Outcome::Cloud),
         Ok(Some(m)) if m.is_file() => m,
-        _ => return Outcome::Refused,
+        _ => return Err(Outcome::Refused),
     };
     if expected.is_some() && stamp(&current) != expected {
-        return Outcome::Refused;
+        return Err(Outcome::Refused);
+    }
+    Ok(())
+}
+
+impl Member<'_> {
+    fn check_listing(&self, dir: &Path) -> Result<(), Outcome> {
+        if self.listed_cloud {
+            Err(Outcome::Cloud)
+        } else if self.expected.is_none() || self.src.parent() != Some(dir) {
+            Err(Outcome::Refused)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+// Check both sources before moving either image or its sidecar. The listing can be
+// stale, so use metadata only and keep transfer_one's check at each actual move.
+fn pair_ready(dir: &Path, members: &[&Member<'_>], result: &mut FolderResult) -> bool {
+    let mut ready = 0;
+    for member in members {
+        match member.check_listing(dir).and_then(|_| check_source(member.src, member.expected)) {
+            Ok(()) => ready += 1,
+            Err(Outcome::Cloud) => result.cloud += 1,
+            Err(_) => result.refused += 1,
+        }
+    }
+    if ready == members.len() {
+        return true;
+    }
+    result.skipped += ready;
+    false
+}
+
+fn transfer_one(src: &Path, dest: &Path, moving: bool, expected: Option<Stamp>) -> Outcome {
+    if let Err(outcome) = check_source(src, expected) {
+        return outcome;
     }
     if !matches!(metadata(&support::part_marker(dest)), Ok(None)) {
         return Outcome::Refused;
@@ -388,7 +425,7 @@ fn group_files(
             })
             .collect();
         if members.is_empty() {
-            result.no_content += 1;
+            result.skipped += 1;
             continue;
         }
         if cancel.load(Ordering::Relaxed) {
@@ -414,6 +451,9 @@ fn group_files(
             result.refused += members.len();
             continue;
         }
+        if moving && members.len() > 1 && !pair_ready(dir, &members, result) {
+            continue;
+        }
         let suffix = if shared {
             match root_suffix(&family, dir, &group.dest, root, manifest.as_ref().unwrap()) {
                 Ok(s) => s,
@@ -430,12 +470,12 @@ fn group_files(
                 result.cancelled += 1;
                 continue;
             }
-            if member.listed_cloud {
-                result.cloud += 1;
-                continue;
-            }
-            if member.expected.is_none() || member.src.parent() != Some(dir) {
-                result.refused += 1;
+            if let Err(outcome) = member.check_listing(dir) {
+                if outcome == Outcome::Cloud {
+                    result.cloud += 1;
+                } else {
+                    result.refused += 1;
+                }
                 continue;
             }
             let name = renamed(member.src, &suffix);

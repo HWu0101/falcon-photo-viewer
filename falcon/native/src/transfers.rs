@@ -27,6 +27,7 @@ use crate::support::{
     WM_SIZE_TIERS, divergence_clauses, eff_pct, export_marked, sync_cull_ui, unopenable_clause,
 };
 use crate::export_editor::load_wm_logo;
+use crate::library_file_ops::FileAct;
 use crate::operation_notices::rebuild_notif_model;
 use crate::tick::{self, NotifEntry};
 use crate::window_state::{Frame, Shared};
@@ -64,7 +65,32 @@ pub(crate) struct State {
     pub(crate) local: Local,
 }
 
-type MovedFiles = (String, Vec<(PathBuf, PathBuf)>);
+/// The worker records the subject, file identities and sidecar owners before letting
+/// the snapshot go, even when the window has already left the folder.
+struct MovedFiles {
+    folder: String,
+    pairs: Vec<(PathBuf, PathBuf)>,
+    subject: String,
+    tracking: support::MoveTracking,
+}
+
+impl MovedFiles {
+    fn new(folder: String, shots: &[crate::Shot], pairs: Vec<(PathBuf, PathBuf)>) -> Self {
+        let subject = support::moved_subject(shots, &pairs);
+        let tracking = support::MoveTracking::capture(shots, &pairs);
+        Self { folder, pairs, subject, tracking }
+    }
+
+    /// File history lasts for the session. Only the edit stack and reread belong to the live list.
+    fn record(
+        self, scanned_dir: &str, seq: u64,
+        park: impl FnOnce(&str, &[(PathBuf, PathBuf)]) -> Vec<support::ParkedStep>,
+    ) -> support::MoveRecord {
+        let Self { folder, pairs, subject, tracking } = self;
+        let steps = if folder == scanned_dir { park(&folder, &pairs) } else { Vec::new() };
+        support::MoveRecord { folder, pairs, seq, steps, subject, tracking }
+    }
+}
 type HistoryText = (Option<u64>, i32, String, String);
 
 /// The values only transfer and history wiring read or write.
@@ -290,6 +316,12 @@ pub(crate) enum UndoStep {
     Waits,
     /// The Library's newest marking or turning action is the newest of the one line of history: it is taken back.
     Library,
+    /// In the Library: its own newest delete (`recover`) or move is the newest of the one line, and its notice offers it
+    /// back: the key presses that notice's Recover or Undo for the act of stamp `seq` (`library_file_ops::take_back`).
+    LibraryFiles { recover: bool, seq: u64 },
+    /// In the Library: its own newest delete or move is the newest of the one line and is still on its way (pressed,
+    /// its result not said yet). Nothing can take it back yet: the press does nothing, and takes nothing older back.
+    LibraryFilesOnTheirWay,
     /// On a list of several folders the newest act is of a held kind: the held notice, nothing else.
     HeldSeveral,
     /// In the Library: the photo view's own star, mark or turn is taken back there.
@@ -302,20 +334,78 @@ pub(crate) enum UndoStep {
     PhotoView,
 }
 
-/// What Ctrl+Z does first, from the facts `undo` reads: a delete still on its way (`stash`), the Library's newest act's
-/// stamp (`library_top`, `library_marks::undo_top`), the photo view's live arm (`support::live_undo_arm`), a photo still
-/// on its way back (`returning`), a list of several folders (`several`), the photo view's newest entry (`top`), and
-/// whether the Library is shown (`mounted`).
-pub(crate) fn undo_step(stash: bool, library_top: Option<u64>, arm: Option<support::UndoArm>, returning: Option<u64>,
+/// THE LIBRARY'S NEWEST ACT IN THE ONE LINE OF HISTORY ([`library_top`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LibraryTop {
+    /// Its newest marking or turning action, by its stamp (`library_marks::undo_top`).
+    Marks(u64),
+    /// Its newest delete or move (`library_file_ops::undo_top`).
+    Files(FileAct),
+}
+
+impl LibraryTop {
+    /// The act's stamp, off the app's one act clock.
+    pub(crate) fn seq(self) -> u64 {
+        match self {
+            LibraryTop::Marks(seq) => seq,
+            LibraryTop::Files(act) => act.seq,
+        }
+    }
+
+    /// Whether the Undo control is lit for this act, as `support::undo_control_enabled` answers for the photo view's
+    /// arms: lit when a press can do its work. A marking action always can. A delete or a move of the Library's can
+    /// once its notice offers it back and while no other file operation holds the busy flag: the engine refuses both
+    /// take-backs then (`recover_held`, `undo_move_held`), and only then (a running file queue is no refusal).
+    pub(crate) fn control_enabled(self, op_busy: bool) -> bool {
+        match self {
+            LibraryTop::Marks(_) => true,
+            LibraryTop::Files(act) => act.offered && !op_busy,
+        }
+    }
+
+    /// The Undo control's label for this act (`support::undo_pill_label`'s two strings): "Undo move" for a move of the
+    /// Library's, as for the photo view's; "Undo" for a delete and for a marking action.
+    pub(crate) fn pill_label(self) -> &'static str {
+        support::undo_pill_label(match self {
+            LibraryTop::Files(FileAct { recover: false, seq, .. }) => Some(support::UndoArm::Move(seq)),
+            _ => None,
+        })
+    }
+}
+
+/// The newer of the Library's two newest acts, by their stamps (one clock, so never equal): its newest marking or
+/// turning action (`marks`, `library_marks::undo_top`) and its newest delete or move (`files`,
+/// `library_file_ops::undo_top`). A delete or a move counts only while the Library is shown (`mounted`): on a list of
+/// several folders in the photo view only the marks are the Library's. The one answer for Ctrl+Z ([`undo_step`]), for
+/// the Undo control (`publish_history`) and for the Mac's Undo row (`menu_undo_kind`).
+pub(crate) fn library_top(marks: Option<u64>, files: Option<FileAct>, mounted: bool) -> Option<LibraryTop> {
+    match (marks, files.filter(|_| mounted)) {
+        (Some(mark), Some(act)) if mark > act.seq => Some(LibraryTop::Marks(mark)),
+        (_, Some(act)) => Some(LibraryTop::Files(act)),
+        (mark, None) => mark.map(LibraryTop::Marks),
+    }
+}
+
+/// What Ctrl+Z does first, from the facts `undo` reads: a delete still on its way (`stash`), the Library's newest act
+/// (`library_top`, [`library_top`]), the photo view's live arm (`support::live_undo_arm`), a photo still on its way back
+/// (`returning`), a list of several folders (`several`), the photo view's newest entry (`top`), and whether the Library
+/// is shown (`mounted`).
+pub(crate) fn undo_step(stash: bool, library_top: Option<LibraryTop>, arm: Option<support::UndoArm>, returning: Option<u64>,
     several: bool, top: Option<&UndoEntry>, mounted: bool) -> UndoStep {
     if stash {
         return UndoStep::Waits;
     }
-    // STAGE 5 (`library_marks.rs`; the owner's P5, 22 November 2026): ONE LINE OF HISTORY IN TIME ORDER. A marking or
-    // turning action made from the Library (the roll, or the photo view on a list of several folders) takes back first
-    // when its stamp is newer than the photo view's arm and than a photo still on its way back.
-    if library_top.is_some_and(|l| arm.is_none_or(|a| l > a.seq()) && returning.is_none_or(|r| l > r)) {
-        return UndoStep::Library;
+    // STAGE 5 (`library_marks.rs`; the owner's P5, 22 November 2026): ONE LINE OF HISTORY IN TIME ORDER. An act of the
+    // Library's takes back first when its stamp is newer than the photo view's arm and than a photo still on its way
+    // back: a marking or turning action made from the Library (the roll, or the photo view on a list of several
+    // folders), or a delete or a move made over the Library (the interaction audit's F17.3, 27 December 2026: before it
+    // the key took back an older star in the delete's place, or nothing).
+    if let Some(newest) = library_top.filter(|l| arm.is_none_or(|a| l.seq() > a.seq()) && returning.is_none_or(|r| l.seq() > r)) {
+        return match newest {
+            LibraryTop::Marks(_) => UndoStep::Library,
+            LibraryTop::Files(FileAct { recover, seq, offered: true }) => UndoStep::LibraryFiles { recover, seq },
+            LibraryTop::Files(_) => UndoStep::LibraryFilesOnTheirWay,
+        };
     }
     // R57 R9: on a list of several folders an ordinary star or mark entry still steps, each photo in its own folder
     // through the Library's manager; a held kind (a delete or a move, or an ordinary turn made before the list landed)
@@ -384,13 +474,15 @@ fn undo(awz_u: &Weak<MainWindow>, shared: &Shared) {
         );
         (arm, hist.newest_returning())
     };
-    // The Library's own action is taken back first when it is the newest of the one line of history (its Undo shows as
-    // the reference's does, `library_undo_shown`); otherwise, on a list of several folders, and in the Library for a
-    // delete or a move, the newest act is of a held kind: the key says the held notice and does NOTHING ELSE (it never
-    // skips over it to an older mark). The one decision, which the Mac's Undo row reads too: [`undo_step`].
+    // The Library's own act is taken back first when it is the newest of the one line of history: a marking action by
+    // the Library's history (its Undo shows as the reference's does, `library_undo_shown`), a delete or a move made
+    // over the Library by its notice's own Recover or Undo. Otherwise, on a list of several folders, and in the Library
+    // for a delete or a move of the PHOTO VIEW's, the newest act is of a held kind: the key says the held notice and
+    // does NOTHING ELSE (it never skips over it to an older mark). The one decision, which the Mac's Undo row reads
+    // too: [`undo_step`].
     let mounted = awz_u.upgrade().is_some_and(|a| a.get_library_mounted());
-    let step = undo_step(false, library_marks::undo_top(), arm, returning, several,
-        undo_u.borrow().undo.last().map(|act| &act.entry), mounted);
+    let library = library_top(library_marks::undo_top(), crate::library_file_ops::undo_top(), mounted);
+    let step = undo_step(false, library, arm, returning, several, undo_u.borrow().undo.last().map(|act| &act.entry), mounted);
     match step {
         UndoStep::Waits => {
             waiting_u.set(waiting_u.get() + 1);
@@ -402,6 +494,16 @@ fn undo(awz_u: &Weak<MainWindow>, shared: &Shared) {
             }
             return;
         }
+        // The key presses the notice's own button, through the door that button comes through
+        // (`library_file_ops::take_back`), so the button's safeguards are the key's: presses before the tick are one
+        // take-back, from the engine's own record; a busy engine's refusal is said; a record the engine no longer
+        // holds is said as a failure. No redo entry, as for the photo view's delete and move below.
+        UndoStep::LibraryFiles { recover, seq } => {
+            crate::library_file_ops::take_back(recover, seq);
+            return;
+        }
+        // Nothing can take the act back until its result is said, and the key never skips over it to an older act.
+        UndoStep::LibraryFilesOnTheirWay => return,
         UndoStep::HeldSeveral => {
             library_open::permit(library_open::WriteAction::History); // the held notice, once
             return;
@@ -800,7 +902,7 @@ fn copy_picks(awz_cp: &Weak<MainWindow>, shared: &Shared, content: i32) {
     let (slot, busy, cancel, progress) = (slot.clone(), busy.clone(), op_cancel_cp.clone(), state.progress.clone());
     std::thread::spawn(move || {
         // Drop guard clears sel_busy (+ surfaces a banner) even if the copy panics.
-        let _guard = OpGuard { busy: busy.clone(), slot: slot.clone(), kind: 0, origin: None };
+        let _guard = OpGuard { busy: busy.clone(), slot: slot.clone(), kind: 0, origin: Some(dir.clone()) };
         let _run = RunGuard(progress.clone());
         // Fix round 1 (1 November, CS-26): the star writes queued above land before the
         // sidecars are carried (bounded, logged on timeout; the Delete path's barrier).
@@ -864,7 +966,7 @@ fn copy_picks(awz_cp: &Weak<MainWindow>, shared: &Shared, content: i32) {
         );
         // v0.8.131 (F-P9 rule 2): `att` no longer feeds the error styling on its own — only
         // a real failure does. (It still sends the reader to the log, in its own clause.)
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((msg, OpSeverity::from_err(fail > 0), 0, None));
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((msg, OpSeverity::from_err(fail > 0), 0, Some(dir)));
     });
 }
 
@@ -919,7 +1021,7 @@ fn move_rejects(awz: &Weak<MainWindow>, shared: &Shared) {
     let cancel = op_cancel_mv.clone(); // v0.8.128 (A1.3): the file-boundary latch
     std::thread::spawn(move || {
         // Drop guard clears sel_busy (+ surfaces a banner) even if the move panics.
-        let _guard = OpGuard { busy: busy.clone(), slot: slot.clone(), kind: 1, origin: None };
+        let _guard = OpGuard { busy: busy.clone(), slot: slot.clone(), kind: 1, origin: Some(dir.clone()) };
         let _position = position_guard;
         support::writer_barrier_for(vec![PathBuf::from(&dir)], std::time::Duration::from_secs(10)); // fix round 1 (CS-26), as the copy
         // v0.8.130 (W2-4, spec R-C): manifest = FALSE. A `falcon_export.json` in ./Rejected
@@ -943,18 +1045,17 @@ fn move_rejects(awz: &Weak<MainWindow>, shared: &Shared) {
             support::clause_need_attention(att),
             support::clause_failed(fail)
         );
-        // Hand the undo pairs (tagged with THIS op's folder) to the tick — the tick only accepts
-        // them if that folder is still on screen, so a folder switch mid-move (an empty
-        // folder included, R2) can't produce a wrong-folder undo. Only when this run actually moved something — a no-op re-move
-        // (everything already in ./Rejected) must not wipe a still-valid undo from a prior move.
+        // Publish the move before the reread. History keeps it even while away, but only its
+        // own folder offers Undo. A no-op re-move arms nothing and leaves older records alone.
         if !moves.is_empty() {
-            *mv_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((dir.clone(), moves));
+            let moved = MovedFiles::new(dir.clone(), &snap, moves);
+            *mv_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(moved);
         }
         *rl.lock().unwrap_or_else(|e| e.into_inner()) = Some(PathBuf::from(&dir)); // tick re-scans and lands by photo
         // v0.8.131 (F-P9 rule 2): only a real failure is an error. R48 (Delete round): with none, and no clause
         // above saying anything, it's clean, and doesn't light the bell.
         let said = sk + dv_dest + dv_src + side_not + att;
-        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((msg, OpSeverity::of_result(fail, said), 1, None));
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((msg, OpSeverity::of_result(fail, said), 1, Some(dir)));
     });
 }
 
@@ -1369,18 +1470,18 @@ fn fold_move(frame: &Frame<'_>) {
     let undo_stack_t = &state.undo_stack;
     let file_history_t = &state.file_history;
     let move_claim_t = &state.local.move_claim;
-    if let Some((folder, pairs)) = move_slot_t.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        if folder == *scanned_dir_t.borrow() {
-            let seq = next_act_seq(act_seq_t);
+    let moved = move_slot_t.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(moved) = moved {
+        let seq = next_act_seq(act_seq_t);
+        let record = moved.record(&scanned_dir_t.borrow(), seq, |folder, pairs| {
             // R44: the moved photos take their undo steps with them, as a delete's do, from the
             // list these indices address. So this comes before the reread that would drop them.
             let (on_screen, on_screen_ids) = shots_t.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
-            let steps = support::park_steps(&mut undo_stack_t.borrow_mut(), identity::FolderIx::of(&folder), &on_screen_ids, &support::photos_in_pairs(&on_screen, &pairs));
-            let subject = support::moved_subject(&on_screen, &pairs);
-            shared.folder_opening.note_own_move(Path::new(&folder), &pairs);
-            file_history_t.borrow_mut().push_move(support::MoveRecord { folder, pairs, seq, steps, subject });
-            move_claim_t.set(Some(seq));
-        }
+            shared.folder_opening.note_own_move(Path::new(folder), pairs);
+            support::park_steps(&mut undo_stack_t.borrow_mut(), identity::FolderIx::of(folder), &on_screen_ids, &support::photos_in_pairs(&on_screen, pairs))
+        });
+        file_history_t.borrow_mut().push_move(record);
+        move_claim_t.set(Some(seq));
     }
 }
 
@@ -1461,9 +1562,11 @@ fn publish_history(frame: &Frame<'_>) {
         // naming the step before: the pill is lit, and a click on it waits like the key does. A
         // row landing in that moment moves the rows under the rim, so it follows its stamp, as a
         // dismissed row's handler does (v0.8.186, finding 8).
-        // Stage 5 (P5): the Library's newest marking action when it is newer than the arm, and its redo side; the
-        // controls, the label, the rims and the pinned row follow the one line as `on_undo` / `on_redo` take it.
-        let library_undo = library_marks::undo_top().filter(|&l| arm.is_none_or(|a| l > a.seq()));
+        // Stage 5 (P5): the Library's newest act when it is newer than the arm (a marking action, or a delete or a move
+        // of the Library's own: `library_top`, the answer `undo` takes), and its redo side; the controls, the label, the
+        // rims and the pinned row follow the one line as `on_undo` / `on_redo` take it.
+        let library_undo = library_top(library_marks::undo_top(), crate::library_file_ops::undo_top(), app.get_library_mounted())
+            .filter(|l| arm.is_none_or(|a| l.seq() > a.seq()));
         let library_redo = library_marks::redo_top();
         let redo_armed = redo_armed || library_redo.is_some();
         if support::undo_waits_for_landing(arm, hist.newest_returning()) {
@@ -1478,16 +1581,18 @@ fn publish_history(frame: &Frame<'_>) {
         // is the one whose handler can still refuse after it is armed (a live `sel_busy`), and
         // the atomic is the authority the tick re-derives everything else from
         // (the v0.8.120 O7 rule). The LABEL and the RIM stay on `arm` — a greyed pill still
-        // says what it would undo, which is the honest state, not a blank.
-        app.set_can_cull_undo(library_undo.is_some() || support::undo_control_enabled(
-            arm,
-            sel_busy_t.load(Ordering::Relaxed),
-        ));
+        // says what it would undo, which is the honest state, not a blank. The Library's own
+        // delete or move follows the same rule (`LibraryTop::control_enabled`): greyed while
+        // another file operation runs, and while the act itself is still on its way.
+        let op_busy = sel_busy_t.load(Ordering::Relaxed);
+        app.set_can_cull_undo(library_undo.map_or_else(|| support::undo_control_enabled(arm, op_busy), |l| l.control_enabled(op_busy)));
         app.set_can_cull_redo(redo_armed);
         // THE LINKAGE ROWS. The model is rebuilt from `notif_log` newest-first, so its order is
         // this iteration's order — the index published here indexes the SAME list Slint is
-        // rendering. Zero allocation: the match walks the log's own iterator.
-        let target = library_undo.or(arm.map(|a| a.seq()));
+        // rendering. Zero allocation: the match walks the log's own iterator. A delete or a move
+        // of the Library's has its notice's row, which carries its stamp: the rim is on the row
+        // whose Recover or Undo the key presses.
+        let target = library_undo.map(LibraryTop::seq).or(arm.map(|a| a.seq()));
         let redo_target = match (st.redo_top_seq(), library_redo) {
             (Some(p), Some(l)) => Some(p.min(l)),
             (p, l) => p.or(l),
@@ -1516,7 +1621,7 @@ fn publish_history(frame: &Frame<'_>) {
         if (memo.0, memo.1) != (target, matched) {
             memo.0 = target;
             memo.1 = matched;
-            let label = support::undo_pill_label(if library_undo.is_some() { None } else { arm });
+            let label = library_undo.map_or_else(|| support::undo_pill_label(arm), LibraryTop::pill_label);
             if memo.2 != label {
                 memo.2 = label.to_string();
                 app.set_cull_undo_label(label.into());
@@ -1527,13 +1632,17 @@ fn publish_history(frame: &Frame<'_>) {
             // The sentence comes from the act plus the LIVE state of what it touched, because
             // the entry records what to RESTORE, not what happened. "" = nothing honest to say,
             // and "" is also what mounts nothing.
-            let library_act = library_undo.filter(|_| matched < 0).and_then(|_| library_marks::newest());
+            let library_act = library_undo.filter(|l| matched < 0 && matches!(l, LibraryTop::Marks(_))).and_then(|_| library_marks::newest());
             let last_act = match arm {
                 // Stage 5: the Library's action, in the reference's own words, from its first photo as the roll has it.
                 _ if library_act.is_some() => library_act.as_ref().map_or_else(String::new, |act| {
                     let now = act.edits.first().and_then(|e| roll_tick.try_borrow().ok()?.photo_now(e.folder, &e.name));
                     now.map_or_else(String::new, |(subject, now)| library_marks::last_act_sentence(act, &subject, now))
                 }),
+                // The Library's own delete or move is the act Ctrl+Z reaches: its notice's row names it (the rim
+                // above). With that row dismissed, or the act still on its way, nothing is pinned: never the older
+                // act of the photo view's below, which this press does not take back.
+                _ if matches!(library_undo, Some(LibraryTop::Files(_))) => String::new(),
                 Some(support::UndoArm::Stack(_)) if matched < 0 => {
                     st.undo.last().map_or_else(String::new, |a| {
                         // A step names its photo by id: where that photo stands now is asked of
@@ -1611,7 +1720,7 @@ pub(crate) fn menu_undo_kind(frame: &Frame<'_>) -> crate::menubar_model::UndoKin
     if frame.app.get_library_mounted() {
         return mm::library_undo_kind(undo_step(
             frame.shared.delete_recover.take_out_stash.borrow().is_some(),
-            library_marks::undo_top(),
+            library_top(library_marks::undo_top(), crate::library_file_ops::undo_top(), true),
             arm,
             hist.newest_returning(),
             library_open::marks_through_library(),
@@ -1621,3 +1730,7 @@ pub(crate) fn menu_undo_kind(frame: &Frame<'_>) -> crate::menubar_model::UndoKin
     }
     mm::undo_kind_for(arm, hist.nudge_seq().is_some())
 }
+
+#[cfg(test)]
+#[path = "transfers_tests.rs"]
+mod tests;

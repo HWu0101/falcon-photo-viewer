@@ -61,7 +61,7 @@ impl ViewRow {
 pub(crate) fn act(app: &MainWindow, row: ViewRow, photo: i32) {
     let (modal, empty, full) = (app.get_modal_open(), app.get_empty_state(), app.get_immersive());
     match row {
-        // Compare: the top bar's "1:1" chip's twin; single view: the zoom chip's centre-anchored photo-clicked twin.
+        // Compare: the top bar's "1:1" chip's twin; single view: a click at the centre of the fitted photo.
         ViewRow::ZoomOne => {
             if !app.get_inspection_blocked() && !empty {
                 if app.get_compare() {

@@ -405,6 +405,30 @@ fn the_wheel_over_the_photo_follows_the_pin() {
     assert_eq!(b.wheel(&f.app, 1, 4), 5, "unpinned: the folder");
 }
 
+/// Falsifier: clamp each free half on its own and the pair shrinks on the extra notch.
+#[test]
+fn compare_wheel_stops_both_free_halves_at_either_end_and_reverses() {
+    let f = Folder::new(40, 0xA5_0041);
+    f.picks(&[4, 9, 21, 30]);
+    f.tab(1);
+    let b = Browse::new(&f.app, 40);
+    f.app.set_compare(true);
+    f.app.set_pin_a(false);
+    f.app.set_pin_b(false);
+    for (panel, start, end) in [(false, (0, 38), (1, 39)), (true, (4, 21), (9, 30))] {
+        f.panel(panel);
+        let wheel = |dir, pair| b.compare_wheel(&f.app, dir, pair);
+        let last = wheel(1, start);
+        assert_eq!(last, end);
+        assert_eq!(wheel(1, last), end, "B at the end holds A too");
+        let first = wheel(-1, last);
+        assert_eq!(first, start);
+        assert_eq!(wheel(-1, first), start, "A at the start holds B too");
+        assert_eq!(wheel(1, first), end);
+        assert_eq!(wheel(1, (start.0, start.0)), (end.0, end.0), "same-photo comparison stays possible");
+    }
+}
+
 /// **A/B COMPARE'S WHEEL: EVERY HALF THAT MOVES TAKES ITS OWN NEXT LIST PHOTO WHILE PINNED, THE
 /// FOLDER'S OTHERWISE.** The tick's real step (`step_compare_browse_advance`).
 ///
@@ -1264,7 +1288,7 @@ fn the_line_shows_itself_when_a_step_is_refused_at_the_lists_end() {
     assert_eq!(b.held(app, 1, 39, 40), 39);
     pin::step_line(app, 39, 1, &chip, &shown);
     assert_eq!(chip.get(), 0, "an unpinned list end does not raise the Review line");
-    assert_eq!(crate::library_open::take_events(), [crate::library_open::WindowEvent::EndOfList], "a plain folder's end asks for the notice");
+    assert_eq!(crate::library_open::take_events(), [crate::library_open::WindowEvent::EndOfList], "a plain folder reaches the list end");
 }
 
 /// Exercise the same event queue and scope argument as the input handlers, with a generated list.

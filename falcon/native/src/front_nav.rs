@@ -1,8 +1,8 @@
 //! BACK AND FORWARD: the places a person has been (register NV2 "4 · HISTORY", NV3, NV4; the owner, 14 and 15 November
 //! 2026, and 2 December 2026: built as decided, the control's Back taking the front page's own Back arrow's job).
 //!
-//! - A PLACE is what the window shows, named by its folder and its view: the photo view of a list (its folder: the open
-//!   folder, or the Library's folder while the photo view holds a list the Library opened), a front page of folder
+//! - A PLACE is what the window shows, named by its folder and its view: an ordinary photo list or a combined list
+//!   rooted at that folder (even when both show the same photo), a front page of folder
 //!   cards (its folder), or the Library on a folder (its folder, Folder or Timeline, and in Timeline its level). With
 //!   it the place keeps where the person was in it: the photo shown, the front page's scroll place. An explicitly
 //!   opened empty folder has a place on the side of the Photo | Library switch that shows, even without a list.
@@ -27,8 +27,9 @@
 //!   still opened, on that folder ([`open_target`]), and shows what Falcon shows for a folder it cannot read: on the
 //!   photo side the empty view "Couldn't read this folder"; a Library place, the Library on that folder with the outline
 //!   folder with an x and the same words (`roll_view::root_unreadable`; the owner, message 786). It stays in the chain;
-//!   the next Back goes on to the place before it. A
-//!   photo gone from a folder that is still there is not this: its open fails as any open of a missing file does.
+//!   the next Back goes on to the place before it. A missing photo opens the visited folder
+//!   normally, for both ordinary and combined lists. The landing replaces just that entry,
+//!   even if the folder appears identical to the one the person left.
 //! - While an open is on its way nothing is looked at: the window then still shows the place being left.
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -42,8 +43,10 @@ pub(crate) const MOST: usize = 100;
 /// What a place shows of its folder.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum View {
-    /// The photo view of the folder's list.
+    /// The photo view of just this folder.
     Photo,
+    /// The photo view of a list that includes this folder's descendants.
+    Combined,
     /// The folder's front page of folder cards.
     Front,
     /// The Library on the folder: Timeline or Folder, and Timeline's level (0 in Folder).
@@ -75,11 +78,12 @@ impl Place {
     fn same(&self, other: &Place) -> bool {
         self.view == other.view && self.folder == other.folder
     }
-    /// The place a Back or Forward asked for, as the window shows it once there: its folder on the same side of the
-    /// title bar's switch (the Library once its saved order is ready; the photo side as that folder now is: its front page
-    /// or its photos), or the photo it kept, shown in another list (a photo of a list the Library opened, opened again
-    /// in its own folder). What is seen then stands in the chain for it.
+    /// A combined visit requires both its own root and the exact photo. A single folder can return
+    /// as a front page or empty if its contents changed. The Library settles after its order arrives.
     fn reached_by(&self, seen: &Place) -> bool {
+        if self.view == View::Combined || seen.view == View::Combined {
+            return self.shown_by(seen);
+        }
         let library = |v: View| matches!(v, View::Library { .. });
         (self.folder == seen.folder && library(self.view) == library(seen.view))
             || (self.view == View::Photo && seen.view == View::Photo && self.photo.is_some() && self.photo == seen.photo)
@@ -87,7 +91,7 @@ impl Place {
     /// What the switch would show (`under`, the photo side under the Library) is this place as it was left: its folder
     /// and view, and in the photo view the photo it kept.
     pub(crate) fn shown_by(&self, under: &Place) -> bool {
-        self.same(under) && (self.view != View::Photo || self.photo == under.photo)
+        self.same(under) && self.photo == under.photo
     }
     /// Its name in the tooltip ("Back to 2026"): its folder's own name.
     pub(crate) fn name(&self) -> Cow<'_, str> {
@@ -117,7 +121,7 @@ impl FrontNav {
             self.going = None;
             return true;
         }
-        // A combined list's photo reopens in its own folder. That can be the very folder we left.
+        // A fresh ordinary open can resolve to the very folder we left.
         let reached = self.going.filter(|&i| self.places.get(i).is_some_and(|p| p.reached_by(&now)));
         let reopened = std::mem::take(&mut self.photo_landed) && now.photo.is_some()
             && reached.is_some_and(|i| self.places[i].photo == now.photo);
@@ -198,18 +202,27 @@ pub(crate) struct Trip {
     pub(crate) restore: Option<f32>,
     pub(crate) photo_view: bool,
     pub(crate) folder: Option<PathBuf>,
+    /// A combined visit whose saved file was missing. Only this open may replace that history entry.
+    pub(crate) combined_index: Option<usize>,
+    /// The worker found the ordinary visit's folder but its photo was gone.
+    pub(crate) missing_photo: bool,
 }
 
 /// THE TARGET OF AN OPEN (`folder_opening`'s open worker, off the interface thread): the folder and the photo to
 /// select, as any open resolves them (`resolve_existing_target`). A Back or Forward (`trip` with its place's folder)
 /// whose target is gone because THE PLACE'S FOLDER is gone opens that folder anyway: its listing then fails, and the
-/// window shows the empty view of a folder that cannot be read (the owner's message 780). A photo gone from a folder
-/// that is still there, and every other open, fail as before.
-pub(crate) fn open_target(path: &Path, trip: Option<&Trip>) -> std::io::Result<(PathBuf, Option<String>)> {
+/// window shows the empty view of a folder that cannot be read (the owner's message 780). Only a
+/// history request may fall back to the saved folder when the file itself is gone.
+pub(crate) fn open_target(path: &Path, trip: Option<&mut Trip>) -> std::io::Result<(PathBuf, Option<String>)> {
     let gone = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory);
     crate::support::resolve_existing_target(path).or_else(|error| {
-        let Some(folder) = trip.and_then(|t| t.folder.as_deref()).filter(|_| gone(&error)) else { return Err(error) };
+        let Some(trip) = trip.filter(|_| gone(&error)) else { return Err(error) };
+        let Some(folder) = trip.folder.as_deref() else { return Err(error) };
         match std::fs::metadata(folder) {
+            Ok(meta) if meta.is_dir() && path.parent() == Some(folder) => {
+                trip.missing_photo = true;
+                Ok((std::path::absolute(folder)?, None))
+            }
             Err(e) if gone(&e) => Ok((std::path::absolute(folder)?, None)),
             _ => Err(error),
         }
@@ -240,6 +253,8 @@ pub(crate) struct State {
     show_photo_view: bool,
     /// Only the requested photo's own landing can confirm a return within the same folder.
     photo_return: Option<u64>,
+    folder_return: Option<(u64, usize)>,
+    folder_landed: Option<usize>,
     /// The photo side's place as the last look saw it: what the title bar's switch shows while the Library is up.
     pub(crate) under: Option<Place>,
     /// A successful explicit empty open has a place in history without an open photo list, page or roll.
@@ -247,11 +262,30 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// Keep the destination on the replacement itself. A refused, cancelled or superseded
+    /// request cannot consume Forward when that same folder is opened later by hand.
+    pub(super) fn defer_combined(state: &std::rc::Rc<std::cell::RefCell<Self>>, root: &Path, photo_view: bool)
+        -> (impl FnOnce() + use<>, Trip) {
+        let state = state.clone();
+        let index = state.borrow_mut().history.going.take();
+        let trip = Trip { photo_view, folder: Some(root.to_owned()), combined_index: index, ..Trip::default() };
+        (move || state.borrow_mut().history.going = index, trip)
+    }
+
     pub(crate) fn supersede(&mut self) {
         self.pending = None;
         self.photo_view = None;
         self.photo_return = None;
+        self.folder_return = None;
+        self.folder_landed = None;
         self.history.photo_landed = false;
+    }
+
+    /// Stay and a failed replacement have no destination. A newer Back or
+    /// Forward, in contrast, already set its own destination before supersede.
+    pub(super) fn cancel_open(&mut self) {
+        self.supersede();
+        self.history.going = None;
     }
 
     /// The chain and what waits, emptied (the tests: a chain that no longer holds a kept page).
@@ -261,6 +295,8 @@ impl State {
     }
 
     pub(crate) fn resolved(&mut self, id: u64, trip: Trip) {
+        let replacement = if trip.missing_photo { self.history.going.take() } else { trip.combined_index };
+        self.folder_return = replacement.map(|i| (id, i));
         self.pending = trip.restore.map(|scroll| (id, scroll));
         self.photo_view = trip.photo_view.then_some(id);
         self.photo_return = self.history.going.and_then(|i| self.history.places.get(i))
@@ -269,6 +305,9 @@ impl State {
     }
 
     pub(crate) fn land(&mut self, id: u64, front_page: bool) {
+        if let Some((_, i)) = self.folder_return.take_if(|(request, _)| *request == id) {
+            self.folder_landed = Some(i);
+        }
         if self.photo_return.take_if(|request| *request == id).is_some() {
             self.history.photo_landed = !front_page;
         }
@@ -355,8 +394,10 @@ pub(crate) fn photo_side(
     if !app.get_front_page_folder().is_empty() {
         return Some(Place::front(open, -app.get_front_scroll_y()));
     }
-    let folder = if whole { library? } else { open };
-    Some(Place::photo(folder, photo))
+    if whole {
+        return Some(Place { folder: library?.to_owned(), view: View::Combined, photo: photo.map(Path::to_owned), scroll: 0.0 });
+    }
+    Some(Place::photo(open, photo))
 }
 
 /// Once a tick, before the title bar's row is decided and the front page's own tick: what the window shows goes into
@@ -376,8 +417,17 @@ pub(crate) fn look_at_window(
         if std::mem::take(&mut state.show_photo_view) && app.get_library_mounted() {
             return Some(Next::PhotoView);
         }
-        let now = now.or_else(|| state.empty_place(app))?;
-        state.history.see(now)
+        let now = now.or_else(|| state.empty_place(app));
+        if let Some(i) = state.folder_landed.take() {
+            // The same folder may still be on screen throughout a reopen. Wait for this
+            // request's actual landing. An unreadable root has no live folder or page.
+            let place = state.history.places.get_mut(i)?;
+            *place = now.unwrap_or_else(|| Place::photo(&place.folder, None));
+            state.history.at = i;
+            true
+        } else {
+            state.history.see(now?)
+        }
     };
     if changed {
         publish(app, &state.borrow().history);

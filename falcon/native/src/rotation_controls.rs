@@ -361,9 +361,8 @@ impl State {
                     // so drop the cached JPG-side base + the EXIF dims row (item 3).
                     meta.orientation_written(idx);
                 }
-                // Under AUTO-ORIENT the effective turns are UNCHANGED (base += delta, delta → 0) → apply is
-                // a visual no-op, so we DON'T evict the pixel tiers (no flicker/re-upload). With auto-orient
-                // OFF the effective flips to 0 → evict so the shot re-renders unrotated (item 9).
+                // Apply starts with Auto-orient on. Evict only if the effective turn actually
+                // moved, e.g. if the person changed the setting while the job ran.
                 for idx in moved {
                     rotate_invalidate(
                         idx, &fast.cache, &detail.cache, &detail.order, &roi.tiles, &roi.region,
@@ -789,6 +788,13 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
             if support::apply_rotations_waits(&cur_dir.borrow()) {
                 return;
             }
+            if !rot.auto.get() {
+                agreed.borrow_mut().clear();
+                if let Some(a) = awz.upgrade() {
+                    library_rotations::review_folder(&a, &apply_rotations_ask);
+                }
+                return;
+            }
             let snap = shots.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let plans = support::rotation_apply_plans(rot, &snap);
             let cloud: HashSet<PathBuf> = plans
@@ -818,7 +824,6 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
         let start_window = app.as_weak();
         let start = move |msg: &str| transfers::try_start(&start_window, &start_shared, msg);
         let awz = app.as_weak();
-        let photo_gate = app.as_weak();
         app.on_apply_rotations(move || {
             let shots = &apply_rotations.photos.shots;
             let rot = &apply_rotations.photos.rot;
@@ -829,16 +834,16 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
             let op_cancel_ap = &apply_rotations.transfers.cancel; // fix round 1 (CS-32): the quit latch, polled per photo
             let applying = &apply_rotations.rotation.applying_rotations; // fix round 1 (F13-apply-4): the sort picks' switch
             let apply_agreed = &apply_rotations.rotation.apply_cloud_agreed; // the cloud-only round: the ask's answer
-            if photo_gate.upgrade().is_some_and(|a| a.get_opening_photo()) { return; }
+            let Some(a) = awz.upgrade() else { return };
+            if a.get_opening_photo() { return; }
+            if a.get_confirm_kind() != confirm_dialog::ConfirmKind::ApplyRotations as i32 { return; }
             if !library_open::permit(library_open::WriteAction::Rotation) { return; }
             let dir = cur_dir.borrow().clone();
             // Safety round review R2 (1 November, owner: grey it out): the same answer as the button and
             // the ask, so a confirm left open writes nothing to a photo whose review file can't take
             // the save that follows; it just closes.
-            if support::apply_rotations_waits(&dir) {
-                if let Some(a) = awz.upgrade() {
-                    a.set_confirm_kind(0);
-                }
+            if !rot.auto.get() || support::apply_rotations_waits(&dir) {
+                a.set_confirm_kind(0);
                 return;
             }
             let snap = shots.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -856,9 +861,7 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
             // …and the files the user agreed to download when the ask counted them (owner answer 10).
             let agreed = std::mem::take(&mut *apply_agreed.borrow_mut());
             if plans.is_empty() || dir.is_empty() {
-                if let Some(a) = awz.upgrade() {
-                    a.set_confirm_kind(0);
-                }
+                a.set_confirm_kind(0);
                 return;
             }
             if !start(i18n::tr("Applying rotations…")) {
@@ -868,9 +871,7 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
             // re-derives the property from the atomic after that). The guard is made here, so even a
             // spawn that never runs lowers the switch, and moved into the worker below.
             applying.store(true, Ordering::SeqCst);
-            if let Some(a) = awz.upgrade() {
-                a.set_applying_rotations(true);
-            }
+            a.set_applying_rotations(true);
             let applying_guard = support::FlagGuard(applying.clone());
             // Feedback matches the sibling Selection batch ops (copy/move): the "Applying rotations…"
             // toast + sel-busy dim while the worker runs, then the result line. NOT the export-progress

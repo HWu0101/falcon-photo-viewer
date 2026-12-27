@@ -100,13 +100,17 @@ pub(crate) fn undo_kind_for(arm: Option<crate::support::UndoArm>, has_record: bo
 }
 
 /// While the Library is shown, what the Undo row says and whether ⌘Z has anything to do there, from the step the key
-/// itself takes (`transfers::undo_step`, the one decision of `undo` and of this row): nothing to take back greys the
-/// row; any other step does something (it takes an act back, waits for a delete still on its way to take it back, or
-/// says the held notice), and in the Library no step takes a delete back, so the row says the plain "Undo" (the main
-/// session's decision, 7 December 2026: a row never names an action a press will not undo).
+/// itself takes (`transfers::undo_step`, the one decision of `undo` and of this row). The row is greyed when the press
+/// does nothing: nothing to take back, or the Library's own delete or move still on its way, which nothing can take
+/// back yet. Any other step does something: it takes an act back (also the Library's own delete or move, through its
+/// notice's Recover or Undo), waits for a delete of the photo view's still on its way to take it back, or says the
+/// held notice. The row says the plain "Undo" for every one of them, also where the press brings the Library's own
+/// delete back (the main session's decision, 7 December 2026: a row never names an action a press will not undo, and
+/// the plain word names none).
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn library_undo_kind(step: crate::transfers::UndoStep) -> UndoKind {
-    if step == crate::transfers::UndoStep::NothingInLibrary { UndoKind::None } else { UndoKind::Other }
+    use crate::transfers::UndoStep;
+    if matches!(step, UndoStep::NothingInLibrary | UndoStep::LibraryFilesOnTheirWay) { UndoKind::None } else { UndoKind::Other }
 }
 
 /// The LIVE display keys (already pretty-formatted via `support::menu_shortcut` — the same single
@@ -169,7 +173,7 @@ pub(crate) struct MenuSnapshot {
     pub(crate) applying_rotations: bool,
     pub(crate) inspect_open: bool, // while a folder loads, the zoom rows wait only for the opened photo itself
     pub(crate) compare: bool,
-    pub(crate) at_fit: bool, // single-view zoom == 1.0 (±0.01 — on_photo_clicked's own tolerance); drives the honest Zoom 1:1 / Zoom to Fit enablement split (L17)
+    pub(crate) at_fit: bool, // single-view Fit mode; drives the honest Zoom 1:1 / Zoom to Fit enablement split (L17)
     pub(crate) immersive: bool,
     /// v0.9.63 (B-R5-2): is the NSWindow itself in NATIVE fullscreen? Independent of `immersive` —
     /// a green-button / ⌃⌘F / Spaces fullscreen leaves Falcon's chrome on and `immersive` false, and
@@ -792,14 +796,21 @@ pub(crate) fn top_menus(s: &MenuSnapshot) -> Vec<(TopMenu, Vec<ItemDef>)> {
             tr_noop!("Date taken"),
             tr_noop!("Date modified"),
             tr_noop!("Date created"),
-            tr_noop!("Size"),
+            tr_noop!("File size"),
             tr_noop!("Type"),
             tr_noop!("Rating"),
         ];
+        // RC3 (owner, 27 December 2026): Size sorts by the file's bytes, so it has its own message, "File size"
+        // (Chinese 文件大小; the shared "Size" is the export sheet's dimensions, 尺寸). English, and any language
+        // without the message, keeps its "Size" — as the in-app Sort menu's row does.
+        let title = |m: &'static str| match (m, i18n::tr(m)) {
+            ("File size", "File size") => i18n::tr("Size"),
+            (_, t) => t,
+        };
         let mut v: Vec<ItemDef> = METHODS
             .iter()
             .enumerate()
-            .map(|(i, &m)| ItemDef::act(TAG_SORT_M0 + i as i32, i18n::tr(m)).check(s.sort_method == i as i32))
+            .map(|(i, &m)| ItemDef::act(TAG_SORT_M0 + i as i32, title(m)).check(s.sort_method == i as i32))
             .collect();
         v.push(ItemDef::sep());
         v.push(ItemDef::act(TAG_SORT_ASC, i18n::tr("Ascending")).check(!s.sort_desc));
@@ -1622,6 +1633,20 @@ mod tests {
             rows,
             ["Name", "Date taken", "Date modified", "Date created", "Size", "Type", "Rating", "Ascending", "Descending"]
         );
+    }
+
+    /// RC3 (owner, 27 December 2026): the menu bar's Sort row for Size (the file's bytes) reads 文件大小 in Chinese,
+    /// not the export sheet's 尺寸 (dimensions); English keeps "Size" (`sort_radio_mirrors_live_mode` above).
+    /// FALSIFIER: put the row back on the shared "Size" message and the Chinese row reads 尺寸.
+    #[test]
+    fn rc3_menu_bar_size_sort_row_names_file_size_in_chinese() {
+        crate::i18n::use_test_pack("zh-CN", "none", include_str!("../translations/zh-CN.json"));
+        let km = default_keymap();
+        let menus = build_menus(&snap_with(&km));
+        let sort = menus[3].1.iter().find(|i| i.tag == TAG_SORT_PARENT).unwrap().submenu.as_ref().unwrap();
+        let row = sort.iter().find(|i| i.tag == TAG_SORT_M0 + 4).expect("the Size sort row");
+        assert_eq!(row.title.as_str(), "文件大小");
+        crate::i18n::use_english();
     }
 
     /// L17 zoom-pair enablement honesty: in single view the "Zoom 1:1"/"Zoom to Fit" pair is

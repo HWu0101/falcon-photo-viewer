@@ -1596,6 +1596,54 @@ mod review_save_recovery_tests {
         departed.close();
     }
 
+    fn persist_step(rig: &SaveRig, app: &crate::MainWindow, checking_return: bool, closing: bool,
+        enqueue: impl Fn(&Path, Vec<u8>) -> std::io::Result<()>) {
+        let panel = Cell::new((app.get_info_min(), app.get_raw_min(), app.get_info_view()));
+        crate::settings_quit::step_persistence(app, &rig.shots, crate::identity::ListFolders::One(rig.row.folder),
+            &rig.save_ctr, &AtomicBool::new(false), &AtomicBool::new(true), &RefCell::default(),
+            &RefCell::new(rig.row.spelling.clone()), &rig.row, &RefCell::default(), &RefCell::default(),
+            &RefCell::default(), &rig.ratings, &rig.marks, &rig.warned, &rig.sel_gen, &rig.last_sel_gen,
+            &rig.quiesce_ctr, &rig.last_flush_gen, &rig.flush_backstop, &rig.notices,
+            &rig.lrus[0], &rig.lrus[1], &RefCell::default(), &rig.lrus[2], &panel, &Cell::new(0),
+            &RefCell::default(), &Cell::new(false), &Default::default(), checking_return, closing, None,
+            enqueue, Instant::now());
+    }
+
+    /// F20.2. Waiting for the quiet point misses an immediate close. Treating every
+    /// waiting tick as a new edit would resubmit failed ratings ahead of the backstop.
+    #[test]
+    fn photo_close_submits_once_after_return_and_keeps_the_newest_edit() {
+        let _lock = SAVE_STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::test_rig::backend();
+        let app = crate::test_rig::bare();
+        let rig = SaveRig::open("photo-close", &["1"], None);
+        let tick = |checking| persist_step(&rig, &app, checking, true, |dir, bytes| {
+            rig.queued.set(rig.queued.get() + 1);
+            enqueue_review_data_via(rig.tx.borrow().as_ref(), dir, bytes)
+        });
+        tick(false);
+        assert_eq!(rig.queued.get(), 0, "clean");
+        rig.star("1", 3);
+        tick(true);
+        assert_eq!(rig.queued.get(), 0, "wait for the other window's marks");
+        tick(false);
+        assert_eq!(review_final_status(&rig.dir), Some(ReviewSaveStatus::Pending));
+        rig.writer(usize::MAX);
+        for _ in 0..20 { tick(false); }
+        assert_eq!(rig.queued.get(), 1);
+        assert_eq!(review_final_status(&rig.dir), Some(ReviewSaveStatus::Failed));
+        rig.star("1", 4);
+        tick(false);
+        rig.star("1", 5);
+        tick(false);
+        tick(false);
+        assert_eq!(rig.queued.get(), 3);
+        rig.writer(0);
+        assert_eq!(review_final_status(&rig.dir), Some(ReviewSaveStatus::Saved));
+        assert_eq!(rig.file().unwrap().photos["1"].rating, 5);
+        rig.close();
+    }
+
     /// Record the messages at the actual persistence step. Removing either clock edge,
     /// emitting a second snapshot, or serializing a different field changes this sequence.
     #[test]
@@ -1609,16 +1657,8 @@ mod review_save_recovery_tests {
         let expected = RefCell::new(Vec::new());
         for rating in [2, 5] {
             rig.star(&name, rating);
-            let panel = Cell::new((app.get_info_min(), app.get_raw_min(), app.get_info_view()));
             for _ in 0..17 {
-                crate::settings_quit::step_persistence(&app, &rig.shots, crate::identity::ListFolders::One(rig.row.folder),
-                    &rig.save_ctr, &AtomicBool::new(false), &AtomicBool::new(true), &RefCell::default(),
-                    &RefCell::new(rig.row.spelling.clone()), &rig.row, &RefCell::default(), &RefCell::default(),
-                    &RefCell::default(), &rig.ratings, &rig.marks, &rig.warned, &rig.sel_gen, &rig.last_sel_gen,
-                    &rig.quiesce_ctr, &rig.last_flush_gen, &rig.flush_backstop, &rig.notices,
-                    &rig.lrus[0], &rig.lrus[1], &RefCell::default(), &rig.lrus[2], &panel, &Cell::new(0),
-                    &RefCell::default(), &Cell::new(false), &Default::default(), false, None,
-                    |d, b| { assert!(d == rig.dir); actual.borrow_mut().push(b); Ok(()) }, Instant::now());
+                persist_step(&rig, &app, false, false, |d, b| { assert!(d == rig.dir); actual.borrow_mut().push(b); Ok(()) });
             }
             let map = BTreeMap::from([(name.clone(), Sel { rating: rating as u8, ..Sel::default() })]);
             save_selection_via(&rig.dir, &map, &BTreeMap::new(), &Default::default(), |_, b| {

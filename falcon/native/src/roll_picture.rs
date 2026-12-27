@@ -169,6 +169,109 @@ struct Cell {
     frame: Frame,
     tier: Tier,
 }
+
+#[derive(Default)]
+struct PendingCells {
+    shown: HashMap<PhotoKey, Reservation>,
+    visible: VecDeque<Cell>,
+    nearby: VecDeque<Cell>,
+}
+impl PendingCells {
+    // Move pending cells once when the view changes. A retry or a new frame then
+    // takes one lookup, and all frames for one destination stay in arrival order.
+    fn view(&mut self, demand: &[Demand], reservations: &HashMap<SlotKey, Reservation>) {
+        self.shown.clear();
+        self.shown.extend(demand.iter().filter(|d| d.visible)
+            .filter_map(|d| Some((d.key, *reservations.get(&d.slot())?))));
+        let nearby = self.nearby.len();
+        for _ in 0..self.visible.len() {
+            let c = self.visible.pop_front().unwrap();
+            self.arrived(c);
+        }
+        for _ in 0..nearby {
+            let c = self.nearby.pop_front().unwrap();
+            self.arrived(c);
+        }
+    }
+    fn lane(&mut self, c: &Cell) -> &mut VecDeque<Cell> {
+        if self.shown.get(&c.key) == Some(&c.reservation) { &mut self.visible } else { &mut self.nearby }
+    }
+    fn arrived(&mut self, c: Cell) { self.lane(&c).push_back(c); }
+    fn again(&mut self, cells: Vec<Cell>) {
+        for c in cells.into_iter().rev() { self.lane(&c).push_front(c); }
+    }
+    fn has_visible(&self) -> bool { !self.visible.is_empty() }
+    fn next(&mut self) -> &mut VecDeque<Cell> {
+        if self.has_visible() { &mut self.visible } else { &mut self.nearby }
+    }
+    fn batch(&mut self, tier: Tier, slots: &impl Slots) -> Vec<Cell> {
+        let waiting = self.next();
+        let (mut batch, mut bytes) = (Vec::new(), 0);
+        let mut previews = HashSet::new();
+        let mut refinements = VecDeque::new();
+        while waiting.front().is_some_and(|c| c.tier == tier) {
+            let c = waiting.pop_front().unwrap();
+            // An upgrade waits one draw behind its own base. Other photos can
+            // still share this upload, even when the worker delivered adjacent pairs.
+            if previews.contains(&c.key) {
+                refinements.push_back(c);
+                continue;
+            }
+            let side = tier.side();
+            let whole = c.frame.w > 0 && c.frame.h > 0 && c.frame.w <= side && c.frame.h <= side
+                && c.frame.rgba.len() as u64 == u64::from(c.frame.w) * u64::from(c.frame.h) * 4;
+            if !whole || !slots.is_current(c.reservation) { continue; }
+            if c.base_before_upgrade { previews.insert(c.key); }
+            bytes += c.frame.rgba.len();
+            batch.push(c);
+            if bytes >= BATCH_BYTES { break; }
+        }
+        while let Some(c) = refinements.pop_back() { waiting.push_front(c); }
+        batch
+    }
+}
+
+#[test]
+fn library_visible_first_upload_rechecks_a_blocked_batch_and_its_upgrades() {
+    let mut slots = falcon_gpu::roll_pages::SlotAllocator::new(3);
+    let mut demand: Vec<_> = (0..3).map(|rank| Demand {
+        rank, key: PhotoKey { folder: 0, row: rank as u32 }, visible: rank == 0,
+        size: [400, 300], tier: Tier::Large,
+    }).collect();
+    let reservations: HashMap<_, _> = demand.iter().map(|d|
+        (d.slot(), slots.reserve(d.slot(), d.rank as u64).unwrap())).collect();
+    let cell = |row, state| Cell {
+        key: PhotoKey { folder: 0, row }, reservation: reservations[&SlotKey { folder: 0, row }],
+        retained: 0, state, terminal: false, base_before_upgrade: state == State::Soft,
+        frame: Frame { w: 1, h: 1, rgba: vec![0; 4], gamut: Gamut::Srgb }, tier: Tier::Large,
+    };
+    let mut q = PendingCells::default();
+    q.view(&demand, &reservations);
+    q.arrived(cell(0, State::Soft));
+    let (back, events) = mpsc::channel();
+    let blocked = prepare(q.batch(Tier::Large, &slots), std::sync::Weak::new(),
+        1, Arc::default(), back, Arc::new(|| {}));
+    q.arrived(cell(0, State::Sharp));
+    q.arrived(cell(1, State::Soft));
+    demand[0].visible = false;
+    demand[1].visible = true;
+    q.view(&demand, &reservations);
+    drop(blocked); // UploadDoor returned this closure unrun.
+    let Event::Back(Back::Again(1, cells)) = events.try_recv().unwrap() else { panic!("lost the blocked batch") };
+    q.again(cells);
+    assert!(matches!(events.try_recv(), Ok(Event::Back(Back::Done(1)))));
+    q.arrived(cell(1, State::Sharp));
+    assert!(q.has_visible());
+    for row in [1, 0] {
+        for state in [State::Soft, State::Sharp] {
+            let batch = q.batch(Tier::Large, &slots);
+            assert_eq!(batch.len(), 1);
+            let c = &batch[0];
+            assert_eq!((c.key.row, c.state), (row, state));
+        }
+        assert!(!q.has_visible(), "offscreen uploads cannot release the first-tile wait");
+    }
+}
 /// What the drawing callback knows of a cell whose copy it recorded.
 #[derive(Clone, Copy)]
 struct Landed {
@@ -383,10 +486,19 @@ impl Stop {
 struct Finished(Arc<AtomicBool>);
 #[cfg(test)]
 impl Drop for Finished { fn drop(&mut self) { self.0.store(true, Ordering::Release); } }
-struct Flight(mpsc::Sender<Event>, u64);
+struct Flight {
+    back: mpsc::Sender<Event>,
+    epoch: u64,
+    unstarted: Vec<Cell>,
+}
 impl Drop for Flight {
     fn drop(&mut self) {
-        let _ = self.0.send(Event::Back(Back::Done(self.1)));
+        // A full upload queue returns the closure unrun. Give its cells back
+        // through the same path as a staging refusal, before releasing this flight.
+        if !self.unstarted.is_empty() {
+            let _ = self.back.send(Event::Back(Back::Again(self.epoch, std::mem::take(&mut self.unstarted))));
+        }
+        let _ = self.back.send(Event::Back(Back::Done(self.epoch)));
     }
 }
 
@@ -402,8 +514,9 @@ fn discard_parked(batch: CellBatch, events: mpsc::Sender<Event>) -> UploadWork {
 
 /// The work that fills one batch's staging buffer on the upload thread.
 fn prepare(cells: Vec<Cell>, page: std::sync::Weak<Mutex<PageStore>>, epoch: u64, inbox: Arc<Mutex<Inbox>>, back: mpsc::Sender<Event>, wake: Arc<dyn Fn() + Send + Sync>) -> UploadWork {
-    let flight = Flight(back, epoch);
+    let mut flight = Flight { back, epoch, unstarted: cells };
     Box::new(move |device, stager| {
+        let cells = std::mem::take(&mut flight.unstarted);
         if lock(&inbox).epoch != epoch { return; }
         let Some(page) = page.upgrade() else { return };
         let (texture, spec) = { let p = lock(&page); (p.texture().clone(), p.spec) };
@@ -424,7 +537,7 @@ fn prepare(cells: Vec<Cell>, page: std::sync::Weak<Mutex<PageStore>>, epoch: u64
             }
             Ok(None) => {
                 drop(copies);
-                let _ = flight.0.send(Event::Back(Back::Again(epoch, cells)));
+                let _ = flight.back.send(Event::Back(Back::Again(epoch, cells)));
             }
             Err(e) => crate::support::log_event(&format!("library: a batch of thumbnails could not be staged: {e:#}")),
         }
@@ -450,8 +563,8 @@ fn work(drive: SessionDrive, make: MakeService, colour: (Gamut, u64), events: mp
     let mut parked_order = None;
     let mut jump_lane = None;
     let mut date_work = None;
-    let mut waiting: VecDeque<Cell> = VecDeque::new();
-    let (mut flying, mut held): (Option<u64>, Option<UploadWork>) = (None, None);
+    let mut cells_waiting = PendingCells::default();
+    let mut flying = None;
     let (mut retry, mut delay): (Option<Instant>, Duration) = (None, RETRY_MIN);
     'worker: loop {
         let first = match retry {
@@ -487,8 +600,7 @@ fn work(drive: SessionDrive, make: MakeService, colour: (Gamut, u64), events: mp
                         parked_order.get_or_insert(old.snapshot);
                     }
                     current = None;
-                    waiting.clear();
-                    held = None;
+                    cells_waiting = PendingCells::default();
                     retry = None;
                     service.cancel_pixels();
                 }
@@ -509,13 +621,13 @@ fn work(drive: SessionDrive, make: MakeService, colour: (Gamut, u64), events: mp
                 Event::FactsTaken => { #[cfg(test)] { pending.channel = (0, 0); } }
                 Event::ReviewsTaken => { #[cfg(test)] { pending.review_channel_bytes = 0; } }
                 #[cfg(test)] Event::Measure(mut m, reply) => {
-                    measurement::worker(&mut m, &service, &current, &pending, &waiting, &inbox, held.is_some());
+                    measurement::worker(&mut m, &service, &current, &pending, &cells_waiting, &inbox);
                     let _ = reply.send(m);
                 }
                 Event::Back(Back::Done(epoch)) => { if flying == Some(epoch) { flying = None; } }
                 Event::Back(Back::Again(epoch, cells)) => {
                     if epoch != lock(&inbox).epoch { continue; }
-                    for c in cells.into_iter().rev() { waiting.push_front(c); }
+                    cells_waiting.again(cells);
                     retry = Some(Instant::now() + delay); delay = (delay * 2).min(RETRY_MAX);
                 }
             }
@@ -543,6 +655,7 @@ fn work(drive: SessionDrive, make: MakeService, colour: (Gamut, u64), events: mp
             service.request_pictures(&a.snapshot, &mut SharedSlots(&a), ViewRequest {
                 visible: a.visible.clone(), device_size: a.device_size, pages: a.primary, output: a.output, colour_key: a.colour_key,
             }, &a.demand);
+            cells_waiting.view(&a.demand, &a.reservations);
             current = Some(a);
             if !service.file_updates.is_empty() {
                 lock(&inbox).changes.append(&mut service.file_updates);
@@ -576,7 +689,7 @@ fn work(drive: SessionDrive, make: MakeService, colour: (Gamut, u64), events: mp
         let (mut pictureless, mut cloud_only) = (Vec::new(), Vec::new());
         let updates = service.drain(&SharedSlots(a), |ready| {
             if let Some(frame) = ready.frame {
-                waiting.push_back(Cell { retained: ready.retained, key: ready.key, reservation: ready.reservation, state: ready.state, terminal: ready.terminal, base_before_upgrade: ready.base_before_upgrade, frame, tier: ready.tier });
+                cells_waiting.arrived(Cell { retained: ready.retained, key: ready.key, reservation: ready.reservation, state: ready.state, terminal: ready.terminal, base_before_upgrade: ready.base_before_upgrade, frame, tier: ready.tier });
             } else if ready.none_coming {
                 pictureless.push(ready.key);
                 if ready.cloud { cloud_only.push(ready.key); }
@@ -595,7 +708,11 @@ fn work(drive: SessionDrive, make: MakeService, colour: (Gamut, u64), events: mp
         }
         // The first visible pixels have reached the upload lane (or all visible reads
         // ended without pixels). Offscreen review I/O can now use spare drive slots.
-        first_tiles_done |= !waiting.is_empty() || ((!a.demand.is_empty() || a.snapshot.progress != crate::roll_model::Progress::Walking) && service.visible_reads_settled());
+        if !first_tiles_done {
+            first_tiles_done = cells_waiting.has_visible()
+                || ((!cells_waiting.shown.is_empty() || a.snapshot.progress != crate::roll_model::Progress::Walking)
+                    && service.visible_reads_settled());
+        }
         // A parked photo list or panel can need the count before the first tile arrives.
         if first_tiles_done || service.parked_count_awaited() {
             if let Some(scope) = count_scope.take() { service.count_scope(&scope); }
@@ -607,50 +724,25 @@ fn work(drive: SessionDrive, make: MakeService, colour: (Gamut, u64), events: mp
         if !date_pass(&mut service, date_source, &signal, &drive, &mut date_work, &mut pending, &facts, &*wake) { break; }
         if retry.is_some_and(|at| at > Instant::now()) { continue; }
         retry = None;
-        if flying.is_none() && held.is_none() && !waiting.is_empty() {
-            while waiting.front().is_some_and(|c| a.pages[c.tier as usize].as_ref()
-                .is_none_or(|p| !lock(p).slots.is_current(c.reservation))) {
-                waiting.pop_front();
-            }
+        if flying.is_some() { continue; }
+        while cells_waiting.next().front().is_some_and(|c| a.pages[c.tier as usize].as_ref()
+            .is_none_or(|p| !lock(p).slots.is_current(c.reservation))) {
+            cells_waiting.next().pop_front();
         }
+        let Some(tier) = cells_waiting.next().front().map(|c| c.tier) else { continue };
         // Only a draw can consume our parked batches. When we own both staging permits,
         // leave the upload thread free for photos until the roll returns. The existing retry
         // still covers unavailable buffers and permits held by another picture.
-        if flying.is_none() && (held.is_some() || !waiting.is_empty()) && !picture.mounted.load(Ordering::Acquire)
+        if !picture.mounted.load(Ordering::Acquire)
             && lock(&inbox).ready.len() >= falcon_gpu::stage::PREPARED_CELL_BATCHES {
             continue;
         }
-        if flying.is_none() && held.is_none() && !waiting.is_empty() {
-            let tier = waiting[0].tier;
+        let batch = cells_waiting.batch(tier, &SharedSlots(a));
+        if !batch.is_empty() {
             let page = a.pages[tier as usize].as_ref().unwrap();
-            let spec = lock(page).spec;
-            let (mut batch, mut bytes) = (Vec::new(), 0);
-            let mut previews = HashSet::new();
-            let mut refinements = VecDeque::new();
-            while waiting.front().is_some_and(|c| c.tier == tier) {
-                let c = waiting.pop_front().unwrap();
-                // An upgrade waits one draw behind its own base. Other photos can
-                // still share this upload, even when the worker delivered adjacent pairs.
-                if previews.contains(&c.key) {
-                    refinements.push_back(c);
-                    continue;
-                }
-                let side = spec.tier.side();
-                let whole = c.frame.w > 0 && c.frame.h > 0 && c.frame.w <= side && c.frame.h <= side
-                    && c.frame.rgba.len() as u64 == u64::from(c.frame.w) * u64::from(c.frame.h) * 4;
-                if !whole || !SharedSlots(a).is_current(c.reservation) { continue; }
-                if c.base_before_upgrade { previews.insert(c.key); }
-                bytes += c.frame.rgba.len();batch.push(c);
-                if bytes >= BATCH_BYTES { break; }
-            }
-            while let Some(c) = refinements.pop_back() { waiting.push_front(c); }
-            if !batch.is_empty() { held = Some(prepare(batch, Arc::downgrade(page), a.epoch, inbox.clone(), signal.tx.clone(), wake.clone())); }
-        }
-        if let Some(w) = held.take() {
-            match upload(w) {
-                Ok(()) => { flying = Some(a.epoch); delay = RETRY_MIN; }
-                Err(w) => { held = Some(w); retry = Some(Instant::now() + delay); delay = (delay * 2).min(RETRY_MAX); }
-            }
+            flying = Some(a.epoch);
+            let work = prepare(batch, Arc::downgrade(page), a.epoch, inbox.clone(), signal.tx.clone(), wake.clone());
+            if upload(work).is_ok() { delay = RETRY_MIN; }
         }
     }
     service.finish_dates();
@@ -1101,6 +1193,22 @@ impl Picture {
         self.panel_service().map_or_else(
             || vec![crate::roll_panel::PanelImage::Pending; rows.len()],
             |panel| panel.jump_tiles(shown, rows, px, colour, &changes),
+        )
+    }
+    pub(crate) fn roll_jump_thumbs(
+        &mut self,
+        shown: &Arc<RollSnapshot>,
+        rows: &[crate::roll_model::ReviewRow],
+        px: [u32; 2],
+        colour: (Gamut, u64),
+    ) -> Vec<crate::roll_panel::PanelImage> {
+        if self.panel.is_none() && rows.is_empty() {
+            return Vec::new();
+        }
+        let changes = self.changes.clone();
+        self.panel_service().map_or_else(
+            || vec![crate::roll_panel::PanelImage::Pending; rows.len()],
+            |panel| panel.roll_jump_tiles(shown, rows, px, colour, &changes),
         )
     }
     fn panel_service(&mut self) -> Option<&mut crate::roll_panel::PanelPictures> {

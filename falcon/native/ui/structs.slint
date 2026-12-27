@@ -299,46 +299,49 @@
         out property <int> info: 5;             // the opened info panel (also the photo-fed engine's)
         out property <int> right-pill: 6;       // the right pill (also the photo-fed engine's)
         out property <int> note-fs: 7;          // the colour space's note above the full-screen line's row (its second host)
-        out property <int> library-heading: 8;  // the Library's surfaces over the roll (roll.slint): the floating heading,
-        out property <int> library-line: 9;     // the reading line, the note "Putting the dates in order…" and the bottom bar
-        out property <int> library-note: 10;
-        out property <int> library-bar: 11;
-        out property <int> library-levels: 12;  // the upper bar of a narrow window (the levels alone)
-        out property <int> settings: 13;         // Settings, then its section list's card
-        out property <int> sections: 14;
-        out property <int> speed: 15;           // the browsing-speed popup
-        out property <int> review: 16;          // the Review panel, then its jump list's card (review_panel.slint)
-        out property <int> jump: 17;
-        out property <int> folders-panel: 18;   // the Folders panel (folders_panel.slint)
-        out property <int> toast: 19;           // the notification toast, then the notifications panel
-        out property <int> events: 20;
-        out property <int> confirm: 21;         // the dialogs drawn before the floating EXIF panels (modal_host.slint)
-        out property <int> rotation-reminder: 22;
-        out property <int> export: 23;
-        out property <int> welcome: 24;
-        out property <int> assoc-prompt: 25;
-        out property <int> update-prompt: 26;
-        out property <int> float-exif-0: 27;    // the floating EXIF panels, by their row in `float-exif` (four at most)
-        out property <int> float-exif-1: 28;
-        out property <int> float-exif-2: 29;
-        out property <int> float-exif-3: 30;
-        out property <int> preview: 31;         // the Review panel's hover preview
-        out property <int> photo-menu: 32;      // the menus, on the menu shell (menu_panel.slint), in the file's order
-        out property <int> tile-menu: 33;
-        out property <int> language-list: 34;
-        out property <int> sort-menu: 35;
-        out property <int> row-menu: 36;        // the title bar's folder row: its menu, and the list behind its "…"
-        out property <int> row-list: 37;
-        out property <int> font-picker: 38;     // the dialogs drawn after the menus
-        out property <int> preset-delete: 39;
-        out property <int> display-forget: 40;
-        out property <int> meter-tip: 41;       // the preload meter's own tooltip
-        out property <int> about: 42;           // About, under the tooltip's layer
-        out property <int> tip: 43;             // the tooltip, the window's last surface
-        out property <int> raw: 44;             // the photo-fed engine's own: the develop panel, its magnifier stub,
-        out property <int> mag-stub: 45;        // the full-screen cull card, the left pill (reports only, no slot)
-        out property <int> cull: 46;
-        out property <int> left-pill: 47;
+        out property <int> zoom-controls: 8;    // photo zoom panel, then the navigator above it
+        out property <int> zoom-navigator: 9;
+        out property <int> library-heading: 10;  // the Library's surfaces over the roll (roll.slint): the floating heading,
+        out property <int> library-line: 11;     // the reading line, the note "Putting the dates in order…" and the bottom bar
+        out property <int> library-note: 12;
+        out property <int> library-bar: 13;
+        out property <int> library-levels: 14;  // the upper bar of a narrow window (the levels alone)
+        out property <int> settings: 15;         // Settings, then its section list's card
+        out property <int> sections: 16;
+        out property <int> speed: 17;           // the browsing-speed popup
+        out property <int> review: 18;          // the Review panel, then its jump list's card (review_panel.slint)
+        out property <int> jump: 19;
+        out property <int> roll-jump: 20;       // jump list beside the Library scroll bar
+        out property <int> folders-panel: 21;   // the Folders panel (folders_panel.slint)
+        out property <int> toast: 22;           // the notification toast, then the notifications panel
+        out property <int> events: 23;
+        out property <int> confirm: 24;         // the dialogs drawn before the floating EXIF panels (modal_host.slint)
+        out property <int> rotation-reminder: 25;
+        out property <int> export: 26;
+        out property <int> welcome: 27;
+        out property <int> assoc-prompt: 28;
+        out property <int> update-prompt: 29;
+        out property <int> float-exif-0: 30;    // the floating EXIF panels, by their row in `float-exif` (four at most)
+        out property <int> float-exif-1: 31;
+        out property <int> float-exif-2: 32;
+        out property <int> float-exif-3: 33;
+        out property <int> preview: 34;         // the Review panel's hover preview
+        out property <int> photo-menu: 35;      // the menus, on the menu shell (menu_panel.slint), in the file's order
+        out property <int> tile-menu: 36;
+        out property <int> language-list: 37;
+        out property <int> sort-menu: 38;
+        out property <int> row-menu: 39;        // the title bar's folder row: its menu, and the list behind its "…"
+        out property <int> row-list: 40;
+        out property <int> font-picker: 41;     // the dialogs drawn after the menus
+        out property <int> preset-delete: 42;
+        out property <int> display-forget: 43;
+        out property <int> meter-tip: 44;       // the preload meter's own tooltip
+        out property <int> about: 45;           // About, under the tooltip's layer
+        out property <int> tip: 46;             // the tooltip, the window's last surface
+        out property <int> raw: 47;             // the photo-fed engine's own: the develop panel, its magnifier stub,
+        out property <int> mag-stub: 48;        // the full-screen cull card, the left pill (reports only, no slot)
+        out property <int> cull: 49;
+        out property <int> left-pill: 50;
     }
     // The two lists, made by Rust with their full length once with the window, before any host can push
     // (`glass_registry::init`): `reports`, a row a reporting host, written by the hosts' spots; `slots`, a row a table

@@ -21,7 +21,7 @@ use ui::MainWindow;
 
 use crate::i18n;
 
-/// The ten questions, with the numbers `confirm-kind` has for them (0, closed, is no member).
+/// The questions, with the numbers `confirm-kind` has for them (0, closed, is no member).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConfirmKind {
     /// Copy the shown set to `./Picks`.
@@ -44,10 +44,14 @@ pub(crate) enum ConfirmKind {
     ExportCloud = 9,
     /// Reveal photos that lie in several folders: the file manager is asked once for each folder (`clipboard::reveal_photos`).
     RevealFolders = 10,
+    /// Leave an ordinary folder with edits that could not be saved.
+    LeaveFolder = 11,
+    /// Auto-orient is off. Review the pending rotations without writing to the photos.
+    ReviewRotations = 12,
 }
 
 impl ConfirmKind {
-    pub(crate) const ALL: [ConfirmKind; 10] = [
+    pub(crate) const ALL: [ConfirmKind; 12] = [
         ConfirmKind::CopyPicks,
         ConfirmKind::MoveRejects,
         ConfirmKind::EmptyRejected,
@@ -58,6 +62,8 @@ impl ConfirmKind {
         ConfirmKind::ExportCollide,
         ConfirmKind::ExportCloud,
         ConfirmKind::RevealFolders,
+        ConfirmKind::LeaveFolder,
+        ConfirmKind::ReviewRotations,
     ];
 
     /// The kind `confirm-kind` holds, `None` while it is closed (0) or holds no kind.
@@ -154,6 +160,7 @@ pub(crate) struct Told {
     /// `count-rotated`), or the Library's, told by its question (`library_rotations.rs`) with its count of photos and
     /// the number of folders holding them; the answer goes back to the asker ([`answer`]).
     pub rotations: RotationsAsked,
+    pub rotation_review: RotationReview,
     /// Whose files the copy, the move, the empty and the delete (kinds 1, 2, 3 and 6) ask about: the open folder's (the
     /// words and counts above), or the Library's, told by its question (`library_file_ops.rs`) with everything the
     /// dialog says; the answer goes back to the asker ([`answer`]).
@@ -180,6 +187,14 @@ pub(crate) enum SidecarsAsked {
     /// Several folders' (`xmp_catch_up.rs`): the rated photos, and how many folders hold them (named in the title
     /// when two or more, after the rotation questions' pattern: the main session's decision, 7 December 2026).
     Folders { photos: i32, folders: i32 },
+}
+
+/// The checked count and warnings for Apply with Auto-orient off, frozen at the question.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct RotationReview {
+    pub photos: i32,
+    pub body: SharedString,
+    pub warnings: Vec<SharedString>,
 }
 
 /// What the reveal's question (kind 10) says ([`Told::reveal_question`]).
@@ -272,6 +287,7 @@ impl Default for Told {
             move_cloud_notice: SharedString::new(),
             apply_cloud_notice: SharedString::new(),
             rotations: RotationsAsked::Folder,
+            rotation_review: RotationReview::default(),
             files: FilesAsked::Folder,
             reveal_question: RevealAsked::default(),
             sidecars: SidecarsAsked::Folder,
@@ -604,6 +620,27 @@ pub(crate) fn spec(kind: ConfirmKind, f: &Facts) -> ConfirmSpec {
             Vec::new(),
             two(tr("Reveal"), Tone::Plain),
         ),
+        K::LeaveFolder => ConfirmSpec {
+            title: tr("Leave without saving?"),
+            body: tr("Falcon couldn’t read this folder’s review data. If you leave, your changes to ratings, flags, rejects and rotations will be lost."),
+            buttons: vec![
+                SpecButton { text: tr("Stay"), ..cancel() },
+                primary(tr("Leave without saving"), Tone::Destructive, true),
+            ],
+            enter: ConfirmAnswer::Cancel,
+            ..ConfirmSpec::default()
+        },
+        K::ReviewRotations => {
+            let review = &f.told.rotation_review;
+            enter_cancels(counted_spec(
+                review.photos,
+                Ink::Warn,
+                tr_counted("pending rotation", "pending rotations", review.photos),
+                review.body.clone(),
+                review.warnings.clone(),
+                two(tr("Turn on and review"), Tone::Warn),
+            ))
+        }
     }
 }
 
@@ -712,6 +749,10 @@ impl State {
     /// The open folder's Discard (the markup's asking, [`wire_markup`]): its scope is the open folder's.
     pub(crate) fn tell_folder_rotations(&self) {
         self.tell(|t| t.rotations = RotationsAsked::Folder);
+    }
+
+    pub(crate) fn tell_rotation_review(&self, review: RotationReview) {
+        self.tell(|t| t.rotation_review = review);
     }
     /// The open folder's sidecar catch-up (`xmp_catch_up.rs`, the photo view on one folder): the window's `count-rated`.
     pub(crate) fn tell_folder_sidecars(&self) {
@@ -850,9 +891,20 @@ fn build_and_publish(state: &State, app: &MainWindow, kind: ConfirmKind, facts: 
     w
 }
 
+/// A Library count can finish while Leave is open. Retire its held open before
+/// publishing the next question, or on the first tick after a bare close.
+/// An explicit answer already took the key before calling the folder handler.
+fn stay_if_displaced(app: &MainWindow, state: &State) {
+    if matches!(&*state.local.read.borrow(), Some((ConfirmKind::LeaveFolder, _))) {
+        state.local.read.take();
+        app.invoke_leave_folder_answer(false);
+    }
+}
+
 /// THE ONE DOOR: opens the confirm dialog of `kind`. The spec is published BEFORE the kind is set, in the same
 /// synchronous call, so the first frame that draws the dialog has its words.
 pub(crate) fn ask(app: &MainWindow, state: &State, kind: ConfirmKind) {
+    if kind != ConfirmKind::LeaveFolder { stay_if_displaced(app, state); }
     build_and_publish(state, app, kind, Facts::read(app, state));
     app.set_confirm_kind(kind as i32);
 }
@@ -860,7 +912,7 @@ pub(crate) fn ask(app: &MainWindow, state: &State, kind: ConfirmKind) {
 /// What one live step did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stepped {
-    /// The dialog is closed: `confirm-kind` was read, nothing else.
+    /// The dialog is closed. No window facts are read beyond `confirm-kind`.
     Closed,
     /// Open with the kind and facts of the last build: nothing was built or written.
     Same,
@@ -870,7 +922,10 @@ pub(crate) enum Stepped {
 
 /// THE LIVE STEP's work, on the window and this feature's state.
 pub(crate) fn step(app: &MainWindow, state: &State) -> Stepped {
-    let Some(kind) = ConfirmKind::from_raw(app.get_confirm_kind()) else { return Stepped::Closed };
+    let Some(kind) = ConfirmKind::from_raw(app.get_confirm_kind()) else {
+        stay_if_displaced(app, state);
+        return Stepped::Closed;
+    };
     let facts = Facts::read(app, state);
     if matches!(&*state.local.read.borrow(), Some((k, f)) if *k == kind && *f == facts) {
         return Stepped::Same;
@@ -906,7 +961,7 @@ impl Via {
 /// Enter alike); ONE match performs it by calling the window's own callbacks, in the order the markup's arms called
 /// them before this slice. Each primary's and the delete's middle choice's callback closes the dialog itself (a refused
 /// start may leave it open), except where an arm below closes it first: the export's two questions (the order trap
-/// below) and the reveal's question (kind 10), whose Reveal and Cancel both close it before `reveal-folders-answer`. A
+/// below), the reveal's question and the leave question, which close before either button's callback. A
 /// close is `confirm-kind = 0`, as everywhere.
 ///
 /// THE ORDER TRAP: the export's Overwrite and Skip existing close kind 8 BEFORE their callback, which may raise kind 9
@@ -957,6 +1012,15 @@ pub(crate) fn answer(app: &MainWindow, state: &State, via: Via) {
             close();
             app.invoke_reveal_folders_answer(true);
         }
+        (K::LeaveFolder, answer) => {
+            state.local.read.take();
+            close();
+            app.invoke_leave_folder_answer(answer == A::Primary);
+        }
+        (K::ReviewRotations, A::Cancel | A::Primary) => {
+            close();
+            app.invoke_rotation_review_answer(answer == A::Primary);
+        }
         // Every other kind's Cancel dismisses to what is behind it.
         (_, A::Cancel) => close(),
         (K::CopyPicks, A::Primary) => app.invoke_copy_picks(app.get_copy_content()),
@@ -987,7 +1051,7 @@ pub(crate) fn answer(app: &MainWindow, state: &State, via: Via) {
             if library { app.invoke_library_export_answer(4) } else { app.invoke_export_cloud_go() }
         }
         // No other kind's row holds a middle choice.
-        (K::CopyPicks | K::MoveRejects | K::EmptyRejected | K::DiscardRotations | K::ApplyRotations | K::WriteSidecars | K::ExportCloud | K::RevealFolders, A::Alternate) => {}
+        (K::CopyPicks | K::MoveRejects | K::EmptyRejected | K::DiscardRotations | K::ApplyRotations | K::WriteSidecars | K::ExportCloud | K::RevealFolders | K::ReviewRotations, A::Alternate) => {}
     }
 }
 

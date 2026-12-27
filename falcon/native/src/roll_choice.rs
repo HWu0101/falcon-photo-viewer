@@ -616,7 +616,7 @@ pub(crate) fn set_note(note: AskCard) {
 pub(super) fn note(app: &MainWindow, text: &str) {
     if let Some(n) = NOTE.with(|n| n.borrow().clone()) { n(app, text); }
 }
-pub(super) fn say(app: &MainWindow, text: &str) {
+pub(crate) fn say(app: &MainWindow, text: &str) {
     say_for(app, text, 5_000);
 }
 pub(super) fn say_for(app: &MainWindow, text: &str, ms: i32) {
@@ -847,9 +847,9 @@ fn reference_marks<'a>(photos: impl Iterator<Item = crate::roll_model::MarkPhoto
 /// The chosen photos' values for the group's direction, its "nothing to change" answer and its rating question (R57 R5,
 /// R61 A1), each as (flag or reject, stars): what each photo's folder holds in its own review data, through the saving
 /// manager as the mark itself reads and changes it ([`crate::library_saving::LibrarySaving::values_many`]), NEVER what its
-/// tile shows. A tile's badge is not the saved value: a folder's badges are read once a walk and only when one of its
-/// tiles came into view, a read writes only the photos its review file names, and a page of 128 badge bytes exists as
-/// soon as ONE of its photos was read or edited, so "shows no mark" says nothing about a photo. Only a photo whose
+/// tile shows. The Library shares the count read with badges for every included folder.
+/// Until a folder's read arrives, an edit can already have allocated a page of 128 badge bytes.
+/// A zero there alone cannot prove a photo has no saved mark. Only a photo whose
 /// folder refuses (its review data cannot be read: the mark is refused too, and P6's notice says so), or whose session
 /// knows it has gone, counts as its tile shows it.
 pub(super) fn group_values(selection: &MarkSelection) -> (Vec<u8>, Vec<i32>) {

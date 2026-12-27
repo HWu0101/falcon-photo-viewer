@@ -266,6 +266,9 @@ impl ReviewRow {
     pub(crate) fn photo(&self) -> FilePhoto<'_> {
         self.origin.file_photos().nth(self.rank).unwrap()
     }
+    pub(crate) fn source_snapshot(&self) -> &RollSnapshot {
+        &self.origin
+    }
     pub(crate) fn folder_name(&self) -> Cow<'_, str> {
         let key = self.origin.order.photos[self.rank];
         crate::identity::folder_own_name(&self.origin.folders[&key.folder].path)

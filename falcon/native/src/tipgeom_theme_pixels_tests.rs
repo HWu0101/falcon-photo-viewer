@@ -1721,7 +1721,16 @@ fn the_chevron_is_one_drawing_centred_in_every_cell() {
             "the stock 14px box, at every mount the app shows"
         );
         let p = c.absolute_position();
-        assert!(p.x > 60.0 && p.y < 800.0, "a chevron at ({}, {}) on an edge handle", p.x, p.y);
+        // The zoom popup arrow in the lower-left corner belongs to its own
+        // 30 px hit area. Its centre must stay in that area as the word changes.
+        if p.y >= 800.0 {
+            let id = if app.get_lpill_mounted() { "MainWindow::lpzoom" } else { "MainWindow::fbadge" };
+            let (x, y, w, h) = crate::test_rig::by_id(&app, id);
+            assert!((p.x + 7. - (x + w - 15.)).abs() < 0.51 && (p.y + 7. - (y + h / 2.)).abs() < 0.51,
+                "the bottom arrow must be inside the zoom control, got {p:?} for {id} at {x}, {y}");
+        } else {
+            assert!(p.x > 60.0, "a chevron at ({}, {}) on a left edge handle", p.x, p.y);
+        }
     }
 }
 

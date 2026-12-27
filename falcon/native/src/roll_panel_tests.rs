@@ -136,6 +136,35 @@ fn jump_and_window_keep_each_others_requests_and_images() {
 }
 
 #[test]
+fn roll_jump_yields_to_review_and_withdraws_only_its_own_reads() {
+    let drive = drive();
+    let (_blocker, release) = hold_drive(&drive);
+    let shown = listing(Path::new("62"), &[0, 1, 2, 3]);
+    let changes = Default::default();
+    let entered = Arc::new(Mutex::new(Vec::new()));
+    let order = entered.clone();
+    let mut panel = PanelPictures::with_reader(
+        drive,
+        store(),
+        Arc::new(|| {}),
+        Arc::new(|_| false),
+        Arc::new(move |shot, _, _, _, _| {
+            order.lock().unwrap().push(shot.name.parse::<u8>().unwrap());
+            Ok(flat(SHARP, 6, 4))
+        }),
+    );
+    panel.roll_jump_tiles(&shown, &rows(&shown, [0, 1]), JUMP, OUTPUT, &changes);
+    panel.jump_tiles(&shown, &rows(&shown, [2]), JUMP, OUTPUT, &changes);
+    tile_states(&mut panel, &shown, &rows(&shown, [3]));
+    panel.roll_jump_tiles(&shown, &[], JUMP, OUTPUT, &changes);
+    let roll = rows(&shown, [1]);
+    panel.roll_jump_tiles(&shown, &roll, JUMP, OUTPUT, &changes);
+    release.send(()).unwrap();
+    settled(|| pixels_of(&panel.roll_jump_tiles(&shown, &roll, JUMP, OUTPUT, &changes)[0]));
+    assert_eq!(*entered.lock().unwrap(), [3, 2, 1]);
+}
+
+#[test]
 fn jump_reads_yield_to_all_queued_window_reads_and_keep_row_order() {
     let drive = drive();
     let (_blocker, release) = hold_drive(&drive);
@@ -244,6 +273,12 @@ fn jump_cloud_photos_are_terminal_without_a_read() {
     );
     let answer = panel.jump_tiles(&shown, &jump, JUMP, OUTPUT, &changes);
     assert!(matches!(answer[0], PanelImage::CloudOnly));
+    let roll = panel.roll_jump_tiles(&shown, &jump, JUMP, OUTPUT, &changes);
+    assert!(matches!(roll[0], PanelImage::CloudOnly));
+    settled(|| {
+        let roll = panel.roll_jump_tiles(&shown, &jump, JUMP, OUTPUT, &changes);
+        matches!(roll[1], PanelImage::CloudOnly).then_some(())
+    });
     settled(|| {
         let answer = panel.jump_tiles(&shown, &jump, JUMP, OUTPUT, &changes);
         matches!(answer[1], PanelImage::CloudOnly).then_some(())

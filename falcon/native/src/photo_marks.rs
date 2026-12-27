@@ -805,8 +805,8 @@ pub(crate) fn wire(app: &MainWindow, shared: &Shared) {
 }
 
 /// WHEN the tick asks for the open folder's review save (`support::save_row` under
-/// `SaveReason::Tick`, which then decides whether anything is owed). Two points, each asked once
-/// per tick by [`settings_quit::step_persistence`], and the five counters they keep. Nothing else moves the
+/// `SaveReason::Tick`, which then decides whether anything is owed). The quiet point (brought
+/// forward on close), the one-second round and the five counters they keep. Nothing else moves the
 /// counters: not a landing, not a save by another caller.
 pub(crate) struct ReviewFlushClock<'a> {
     /// Bumped by every edit of stars, marks, turns or panel memory.
@@ -822,6 +822,18 @@ impl ReviewFlushClock<'_> {
     pub(crate) const QUIESCE_TICKS: u32 = 15;
     /// The backstop: every this many one-second rounds the flush is asked for with no edit made.
     pub(crate) const BACKSTOP_ROUNDS: u32 = 15;
+
+    /// Closing before the quiet point must reach the writer while a failure can still
+    /// be shown. Take each new edit once. The normal round still retries failed writes.
+    pub(crate) fn close_requested(&self) -> bool {
+        let generation = self.sel_gen.get();
+        if generation == self.last_flush_gen.get() { return false; }
+        self.last_sel_gen.set(generation);
+        self.quiesce_ctr.set(0);
+        self.last_flush_gen.set(generation);
+        self.flush_backstop.set(0);
+        true
+    }
 
     /// EVERY TICK. Ratings WAL / quiescence flush (Phase G). Cull edits bump `sel_gen`. On the
     /// first idle tick after a burst of edits settles (~250 ms), flush the selection immediately —
@@ -865,12 +877,14 @@ impl ReviewFlushClock<'_> {
 
 pub(crate) enum PersistenceStep {
     Quiet,
+    Closing,
     Round,
 }
 
 pub(crate) fn frame<R>(clock: &ReviewFlushClock<'_>, step: PersistenceStep, flush_sel: &impl Fn() -> R) {
     match step {
         PersistenceStep::Quiet => quiet_flush(clock, flush_sel),
+        PersistenceStep::Closing => if clock.close_requested() { flush_sel(); },
         PersistenceStep::Round => round_flush(clock, flush_sel),
     }
 }

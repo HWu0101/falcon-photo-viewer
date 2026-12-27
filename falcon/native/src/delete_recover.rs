@@ -1204,7 +1204,7 @@ pub(crate) fn step_blue_edge(app: &MainWindow, film: &Film, now: Instant, stage:
     let grid = folder_grid::grid_refills(app, len).then(|| {
         let cols = app.get_grid_cols().max(1) as usize;
         let leading = if photo_open::pending_edges(app).0 { cols } else { 0 };
-        crate::blue_edge::GridView { scroll: (-app.get_grid_vp_y()).max(0.0), view_h: app.get_grid_vp_h(), cols, leading }
+        crate::blue_edge::GridView { scroll: film.grid_buttons.get().row_scroll(app), view_h: app.get_grid_vp_h(), cols, leading }
     });
     let covered = app.get_notif_open() || app.get_modal_open();
     if let Some([left, right, top, bottom]) = edge.step(now, stage, strip, grid, app.get_blue_edge_hot(), covered) {

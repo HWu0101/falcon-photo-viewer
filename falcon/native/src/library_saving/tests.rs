@@ -425,9 +425,74 @@ fn resolving_without_changing_a_mark_hands_back_before_a_photo_edit() {
     assert_eq!(parked.store.rating_at(0), 3);
 }
 
+/// F20.2. Filtering the writer's records to Library tickets misses the open
+/// photo folder's failed save and allows the first close to lose the rating.
+#[test]
+fn photo_close_waits_for_the_open_folders_failed_save() {
+    // Exact counts need an isolated process. Writer records outlive their tests.
+    const CHILD: &str = "FALCON_TEST_PHOTO_CLOSE";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("photo_close_waits_for_the_open_folders_failed_save")
+            .env(CHILD, "1").output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+        return;
+    }
+    let tree = Tree::new(&std::env::temp_dir(), &[1, 1]);
+    let photo = Bound::new(tree.node(0), 1);
+    let row = photo.table.row();
+    let index = photo.store.index();
+    let poll = |dirty| crate::library_persistence::state(false).with_photo(&row, &photo.store, dirty);
+    let writer = TestWriter::new();
+    writer.enqueue(tree.dir(1), b"{}".to_vec()).unwrap();
+    writer.run(usize::MAX);
+    assert_eq!(support::review_final_status(tree.dir(1)), Some(ReviewSaveStatus::Failed));
+    assert!(!poll(false).defer_close(&Cell::new(false)), "no wait on an old photo folder");
+    let empty = ReviewStore::new(photo.table.clone());
+    assert_eq!(crate::library_persistence::state(false).with_photo(&row, &empty, true).outstanding(), 0);
+    support::note_review_load(tree.dir(0), support::ReviewLoad::Unresolved(support::ReviewUnreadable::ReadError));
+    assert_eq!(poll(true).outstanding(), 0, "no local marks in the unreadable folder");
+    support::note_review_load(tree.dir(0), support::ReviewLoad::Absent);
+    let id = photo.store.id_at(0).unwrap();
+    photo.store.edit(id, &|r| Review { rating: 4, ..r }).unwrap();
+    let save = || {
+        let view = support::RowView {
+            row: &row,
+            shots: &photo.shots,
+            folders: index.folders(),
+            ratings: &photo.store.ratings(),
+            marks: &photo.store.marks(),
+            xmp_sync: false,
+        };
+        support::save_row(SaveReason::Quitting, &view, |d, b| writer.enqueue(d, b))
+    };
+    assert!(poll(true).defer_close(&Cell::new(false)), "the edit predates its first flush");
+    assert_eq!(save(), RowSaved::Written);
+    assert!(poll(false).defer_close(&Cell::new(false)), "queued is not saved");
+    writer.run(usize::MAX);
+    assert_eq!(support::review_final_status(tree.dir(0)), Some(ReviewSaveStatus::Failed));
+    let close = Cell::new(false);
+    let saves = poll(false);
+    assert!(saves.defer_close(&close), "first close must wait for the failed photo save");
+    assert!(!poll(false).defer_close(&close));
+    assert_eq!(saves.outstanding(), 1);
+    assert_eq!(crate::library_notices::close_words(saves.outstanding(), &saves.failed),
+        "Marks in 00000 could not be saved. Close again to close anyway");
+    assert!(crate::library_notices::failed_folders().is_empty(), "no duplicate Library error");
+    let both = crate::library_persistence::state(true).with_photo(&row, &photo.store, false);
+    assert_eq!((both.outstanding(), both.failed.len()), (2, 2), "count each complete path once");
+    photo.store.edit(id, &|r| Review { rating: 5, ..r }).unwrap();
+    assert_eq!(save(), RowSaved::Written);
+    let retry = poll(false);
+    assert_eq!(retry.outstanding(), 1);
+    assert!(retry.failed.is_empty());
+    writer.run(0);
+    assert_eq!(poll(false).outstanding(), 0, "acknowledgement releases the close");
+    assert_eq!(tree.saved(0).photos[tree.name(0, 0)].rating, 5);
+}
+
 #[test]
 fn close_waits_for_dirty_and_queued_folders_and_accepts_an_explicit_repeat() {
-    use crate::library_persistence::defer_close;
     let _lock = support::SAVE_STATE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -440,8 +505,8 @@ fn close_waits_for_dirty_and_queued_folders_and_accepts_an_explicit_repeat() {
         LibraryMark::Rating(3),
     );
     drop(state);
-    assert!(defer_close(&latch, true));
-    assert!(!defer_close(&latch, true));
+    assert!(crate::library_persistence::state(true).defer_close(&latch));
+    assert!(!crate::library_persistence::state(true).defer_close(&latch));
     let writer = TestWriter::new();
     bound
         .saving
@@ -453,9 +518,9 @@ fn close_waits_for_dirty_and_queued_folders_and_accepts_an_explicit_repeat() {
             Some(ReviewSaveStatus::Pending)
         );
     }
-    assert!(crate::library_persistence::state(true).outstanding >= 2);
+    assert!(crate::library_persistence::state(true).outstanding() >= 2);
     writer.run(usize::MAX);
-    assert!(crate::library_persistence::state(true).failed >= 2);
+    assert!(crate::library_persistence::state(true).failed.len() >= 2);
     bound
         .saving
         .borrow_mut()

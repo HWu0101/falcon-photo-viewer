@@ -888,13 +888,14 @@ impl DeleteRecord {
 }
 
 /// One Move rejected that can be undone (#11). The folder tag is its correctness anchor: the pairs name
-/// absolute paths in ONE shoot folder, so a same-folder re-scan keeps the undo valid, while a folder
-/// switch invalidates it by identity. `seq` is stamped when the tick folds the worker's pairs in. `steps`
+/// absolute paths in ONE shoot folder. A different folder hides the offer until the person returns.
+/// `seq` is stamped when the tick folds the worker's pairs in and survives retries. `steps`
 /// are the undo steps of the photos it moved (R44, the same as a delete's). `subject` is what its Undo
 /// says it brought back ([`moved_subject`]).
 pub(crate) struct MoveRecord {
     pub(crate) folder: String,
     pub(crate) pairs: Vec<(PathBuf, PathBuf)>,
+    pub(crate) tracking: MoveTracking,
     pub(crate) seq: u64,
     pub(crate) steps: Vec<ParkedStep>,
     pub(crate) subject: String,
@@ -1107,7 +1108,9 @@ impl FileHistory {
     }
 
     pub(crate) fn push_move(&mut self, record: MoveRecord) {
-        self.moves.push(record);
+        // A partial Undo puts the original press back, possibly behind newer moves.
+        let at = self.moves.partition_point(|r| r.seq < record.seq);
+        self.moves.insert(at, record);
         let over = self.moves.len().saturating_sub(FILE_HISTORY_CAP);
         self.moves.drain(..over);
     }
@@ -1220,11 +1223,29 @@ impl FileHistory {
         self.on_the_way.push((seq, steps));
     }
 
-    /// That job has finished, and its reread is next. A photo that didn't come back drops its steps at
-    /// the landing ([`return_parked_steps`]), so this doesn't ask how the job went.
+    /// A Recover hands its steps to the reread. A partial Undo move keeps the steps for files
+    /// still in Rejected, so a different photo at a reclaimed name never gets those steps.
     pub(crate) fn send_back(&mut self, seq: u64) {
+        self.finish_return(seq, None, &HashSet::new());
+    }
+
+    pub(crate) fn finish_return(&mut self, seq: u64, retry: Option<Box<MoveRecord>>, lost: &HashSet<String>) {
+        let mut steps = Vec::new();
         if let Some(at) = self.on_the_way.iter().position(|(s, _)| *s == seq) {
-            let (_, steps) = self.on_the_way.remove(at);
+            steps = self.on_the_way.remove(at).1;
+        }
+        // Steps belong to the whole shot. If a member was lost or replaced,
+        // a same-named file at the reread must not inherit its edits.
+        if !lost.is_empty() {
+            steps.retain(|s| !lost.contains(&*s.key.name));
+        }
+        if let Some(mut rec) = retry {
+            let left = rec.tracking.pending_names();
+            let (held, back) = steps.into_iter().partition(|s| left.contains(&*s.key.name));
+            rec.steps = held;
+            self.returning.extend(back);
+            self.push_move(*rec);
+        } else {
             self.returning.extend(steps);
         }
     }

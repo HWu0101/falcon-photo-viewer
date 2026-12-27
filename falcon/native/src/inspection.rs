@@ -5,10 +5,10 @@
 //! overlay, so the Fit key and the Mac menu rows keep working while a menu is open, as before.
 //! A Zoom 1:1 pressed in the Library that still waits for its photo's picture (`roll_open::own_zoom`) is dropped only by
 //! a zoom of the person's own that Falcon carries out (the owner, 13 December 2026: "14A"): a wheel notch or a pinch
-//! that changes the zoom (`zoom-at`), a click on the photo, a 1:1 chip or the Zoom 1:1 row that zooms to 1:1 or back to
+//! that changes the zoom (`zoom-at`), a click on the photo or the Zoom 1:1 row that zooms to 1:1 or back to
 //! Fit (`photo-clicked`), and always Z and every Zoom to Fit row past the dialogs' gate (`pan-reset`), also at Fit and
 //! before the picture has arrived. A zoom refused because the picture has not arrived, or a notch the range swallows,
-//! leaves it waiting.
+//! leaves it waiting. The panel and navigator use the same handlers for Fit and explicit zoom choices.
 use crate::*;
 
 /// Position within the picture actually drawn under the pointer. At Fit a rounded
@@ -18,6 +18,145 @@ fn point_in_photo(app: &MainWindow, cx: f32, cy: f32) -> (f32, f32) {
     let [x, y, w, h] = crate::soft_edge_wire::photo_rect(app.get_photo_registered(),
         [app.get_img_x(), app.get_img_y(), app.get_img_w(), app.get_img_h()], (size.width, size.height));
     (if w > 0.0 { (cx - x) / w } else { 0.5 }, if h > 0.0 { (cy - y) / h } else { 0.5 })
+}
+
+const ABSOLUTE: i32 = 4;
+const MAX_PCT: f32 = 1600.0;
+
+/// A pointer belongs to one photo until its source size arrives. The centre of
+/// an inspected view travels between photos. Keep the last *placed* rectangle:
+/// Slint has already resized the base by the time reflow runs, and a provisional
+/// preview may already have clamped away one of the pan axes.
+#[derive(Clone, Copy)]
+pub(crate) enum ZoomAnchor {
+    Pointer {
+        photo: usize,
+        turns: u8,
+        raw: bool,
+        // None for the navigator: aim for the centre even if the stage
+        // resizes while the source dimensions are still on their way.
+        stage: Option<(f32, f32)>,
+        fraction: (f32, f32),
+    },
+    Centre { pan: (f32, f32), size: (f32, f32) },
+}
+
+impl ZoomAnchor {
+    fn capture(app: &MainWindow, index: usize, rot: &RotState, x: f32, y: f32) -> Self {
+        Self::Pointer {
+            photo: index, turns: rot.effective(index), raw: app.get_raw_mode(),
+            stage: Some((x, y)), fraction: point_in_photo(app, x, y),
+        }
+    }
+
+    fn centre(app: &MainWindow) -> Self {
+        Self::Centre { pan: (app.get_pan_x(), app.get_pan_y()), size: (app.get_img_w(), app.get_img_h()) }
+    }
+}
+
+/// Reset the single-photo request as well as the scale shared with Compare.
+pub(crate) fn reset(app: &MainWindow) {
+    app.set_zoom_mode(0);
+    app.set_zoom_request_pct(0.0);
+    app.set_zoom(1.0);
+    if !app.get_compare() && app.get_zoom_fit_pct() > 0.0 {
+        app.set_zoom_pct(app.get_zoom_fit_pct().round() as i32);
+    }
+    app.set_pan_x(0.0);
+    app.set_pan_y(0.0);
+}
+
+fn place(app: &MainWindow, z: f32, anchor: ZoomAnchor) {
+    if z <= 0.0 || !z.is_finite() { return; }
+    if app.get_zoom() != z { app.set_zoom(z); }
+    let (sw, sh) = (app.get_stage_w(), app.get_stage_h());
+    let (w, h) = (app.get_img_w(), app.get_img_h());
+    let (mut px, mut py) = match anchor {
+        ZoomAnchor::Pointer { stage, fraction, .. } => {
+            let (x, y) = stage.unwrap_or((sw / 2.0, sh / 2.0));
+            (x - fraction.0 * w - (sw - w) / 2.0, y - fraction.1 * h - (sh - h) / 2.0)
+        }
+        ZoomAnchor::Centre { pan, size } => {
+            // Keep the exact offset when only the surrounding stage changed.
+            let carry = |p, old, new| if old > 0.0 && old != new { p * (new / old) } else { p };
+            (carry(pan.0, size.0, w), carry(pan.1, size.1, h))
+        }
+    };
+    clamp_pan(&mut px, &mut py, w, h, sw, sh);
+    if px != app.get_pan_x() { app.set_pan_x(px); }
+    if py != app.get_pan_y() { app.set_pan_y(py); }
+    let fit = app.get_zoom_fit_pct();
+    if fit > 0.0 && !app.get_compare() {
+        let pct = (fit * z).round() as i32;
+        if app.get_zoom_pct() != pct { app.set_zoom_pct(pct); }
+    }
+}
+
+fn scale_for(app: &MainWindow, mode: i32, pct: f32, fit: f32) -> Option<f32> {
+    let (bw, bh) = (app.get_inspect_base_w(), app.get_inspect_base_h());
+    if bw <= 0.0 || bh <= 0.0 { return None; }
+    let width = app.get_stage_w() / bw;
+    let height = app.get_stage_h() / bh;
+    match mode {
+        1 => Some(width),
+        2 => Some(height),
+        3 => Some(width.max(height)),
+        ABSOLUTE if fit > 0.0 => Some(pct / fit),
+        _ => None,
+    }
+}
+
+/// Re-evaluate the choice on the same tick that presents a photo or learns
+/// its source dimensions. Never resize the outgoing photo during a sharp hold.
+pub(crate) fn reflow(app: &MainWindow, roi: &RoiZoom, index: usize, rot: &RotState) {
+    let mode = app.get_zoom_mode();
+    if app.get_compare() || mode == 0 {
+        roi.zoom_anchor.set(None);
+        return;
+    }
+    if let Some(ZoomAnchor::Pointer { photo, turns, raw, .. }) = roi.zoom_anchor.get() {
+        if photo != index || turns != rot.effective(index) || raw != app.get_raw_mode() {
+            roi.zoom_anchor.set(None);
+        }
+    }
+    if !app.get_photo_ready() { return; }
+    let fit = app.get_zoom_fit_pct();
+    let mut pct = app.get_zoom_request_pct();
+    if mode == ABSOLUTE && fit > 0.0 && pct == 0.0 {
+        // A navigator click doubled Fit before the header arrived. If Fit
+        // itself reaches the limit, capping the step would shrink the photo.
+        if fit >= MAX_PCT && app.get_zoom() == 2.0
+            && matches!(roi.zoom_anchor.get(), Some(ZoomAnchor::Pointer { stage: None, .. })) {
+            reset(app);
+            roi.zoom_anchor.set(None);
+            return;
+        }
+        // Wheel steps and navigator clicks made before measurement were relative
+        // to the displayed rectangle. Now express them in source pixels.
+        pct = (app.get_zoom() * fit).clamp(1.0, MAX_PCT);
+        app.set_zoom_request_pct(pct);
+    }
+    if let Some(z) = scale_for(app, mode, pct, fit) {
+        let anchor = roi.zoom_anchor.get().unwrap_or_else(|| ZoomAnchor::centre(app));
+        place(app, z, anchor);
+        roi.zoom_anchor.set(Some(ZoomAnchor::centre(app)));
+    }
+}
+
+/// For direct input between presentations the frame's measured fit is preferred.
+/// A cached header also works before the first measurement. An unverified preview
+/// can give an immediate provisional size but cannot establish a source percentage.
+fn input_fit(app: &MainWindow, roi: &RoiZoom, index: usize, rot: &RotState, shown: (u32, u32)) -> (f32, bool) {
+    if app.get_zoom_fit_pct() > 0.0 { return (app.get_zoom_fit_pct(), true); }
+    let dims = if app.get_cur_has_raw() && (app.get_raw_mode() || !app.get_cur_has_finished()) {
+        roi.raw_src.borrow().get(&index).copied()
+    } else {
+        roi.src.borrow().get(&index).copied()
+    };
+    let width = dims.map(|(w, h)| if rot.effective(index) & 1 == 1 { h } else { w }).filter(|&w| w > 0);
+    let nw = width.unwrap_or(shown.0);
+    let fit = if nw > 0 { app.get_inspect_base_w() * app.window().scale_factor() * 100.0 / nw as f32 } else { 0.0 };
+    (fit, width.is_some())
 }
 
 pub(crate) fn wire(
@@ -41,6 +180,8 @@ pub(crate) fn wire(
     let pap = pan_at_press.clone();
     let photo_gate = app.as_weak();
     let roi_press = roi.clone();
+    let drag = Rc::new(Cell::new((0., 0., 0., 0.)));
+    let drag_start = drag.clone();
     app.on_pan_start(move || {
         if photo_gate.upgrade().is_some_and(|a| a.get_inspection_blocked()) { return; }
         if let Some(a) = awz.upgrade() {
@@ -49,6 +190,7 @@ pub(crate) fn wire(
             }
             roi_press.clear_click();
             *pap.borrow_mut() = (a.get_pan_x(), a.get_pan_y());
+            drag_start.set((a.get_pan_x(), a.get_pan_y(), 0., 0.));
         }
     });
     let awz = app.as_weak();
@@ -70,15 +212,25 @@ pub(crate) fn wire(
             let (sw, sh) = (a.get_stage_w(), a.get_stage_h());
             let z = a.get_zoom();
             let (w, h) = (a.get_base_w() * z, a.get_base_h() * z);
+            // The event carries travel since press. If the source arrived
+            // mid-drag, continue from the newly placed photo on this move.
+            let (last_x, last_y, last_dx, last_dy) = drag.get();
+            if (last_x, last_y) != (a.get_pan_x(), a.get_pan_y()) {
+                *pap.borrow_mut() = (a.get_pan_x() - last_dx, a.get_pan_y() - last_dy);
+            }
             let (sx, sy) = *pap.borrow();
             let (mut px, mut py) = (sx + dx, sy + dy);
             clamp_pan(&mut px, &mut py, w, h, sw, sh);
             if (px, py) != (a.get_pan_x(), a.get_pan_y()) {
                 roi_pan.clear_click();
                 crate::zoom_trace::moved(li_pan.get());
+                if !a.get_compare() && a.get_zoom_mode() != 0 {
+                    roi_pan.zoom_anchor.set(Some(ZoomAnchor::Centre { pan: (px, py), size: (w, h) }));
+                }
             }
             a.set_pan_x(px);
             a.set_pan_y(py);
+            drag.set((px, py, dx, dy));
         }
     });
     // v0.8.182 (2026-08-13 owner report): THE COMPARE DRAG, which stamped nothing at all — "in A/B
@@ -125,170 +277,167 @@ pub(crate) fn wire(
     let current_zoom = current.clone();
     let awz = app.as_weak();
     let li_zoom = last_input.clone();
-    let photo_gate = app.as_weak();
+    let sd_zoom = shown_dims.clone();
+    let rot_zoom = rot.clone();
     app.on_zoom_at(move |cx, cy, delta| {
-        if photo_gate.upgrade().is_some_and(|a| a.get_inspection_blocked()) { return; }
-        // v0.8.127: a ZERO delta is not a zoom-out. `step` below is a two-arm ternary, so the tilt
-        // events that now reach here with `wheel-zoom-delta` = 0 would otherwise shrink the
-        // photograph — which is precisely the bug the mapping exists to remove.
-        if delta == 0.0 {
+        let Some(a) = awz.upgrade() else { return };
+        if a.get_inspection_blocked() || delta == 0.0 || (!a.get_compare() && !a.get_photo_ready()) {
             return;
         }
-        if let Some(a) = awz.upgrade() {
-            if !a.get_compare() && !a.get_photo_ready() {
-                return; // G1: no zoom over a stand-in/stale frame
-            }
-            let (sw, sh) = (a.get_stage_w(), a.get_stage_h());
-            let (bw, bh) = (a.get_inspect_base_w(), a.get_inspect_base_h());
-            let z0 = a.get_zoom();
-            // Wheel up (positive delta-y here) zooms in. `None` = the clamp swallowed the notch.
-            let Some(z1) = support::zoom_notch_target(z0, delta, MAX_ZOOM) else {
+        let index = *current_zoom.borrow();
+        let z0 = a.get_zoom();
+        // A Mac pinch also comes here in Compare. It keeps Compare's existing
+        // relative range. Single-photo wheel and pinch share the absolute range.
+        let (z1, pct, pending) = if a.get_compare() {
+            let Some(z) = support::zoom_notch_target(z0, delta, MAX_ZOOM) else { return };
+            (z, 0.0, false)
+        } else {
+            let (fit, measured) = input_fit(&a, &roi_zoom, index, &rot_zoom, *sd_zoom.borrow());
+            if fit <= 0.0 { return; }
+            let request = a.get_zoom_request_pct();
+            // When only a preview is known its size cannot decide whether a
+            // notch is legal. Keep stepping relative to Fit until measurement.
+            let fit = if measured { fit } else { 100.0 };
+            let old = if request > 0.0 { request } else { z0 * fit };
+            // A fitting choice can itself lie beyond either end of the free range.
+            if (delta > 0.0 && old >= MAX_PCT) || (delta < 0.0 && old <= 1.0) { return; }
+            let Some(pct) = support::zoom_notch_target(old, delta, MAX_PCT) else { return };
+            // Never divide an absolute request by the preview's Fit. Apply
+            // the same (possibly clipped) step to the rectangle on screen.
+            let pending = !measured && request > 0.0;
+            let z = if pending { z0 * (pct / request) } else { pct / fit };
+            (z, if measured || pending { pct } else { 0.0 }, pending)
+        };
+        // Only a notch actually carried out supersedes a pending Library 1:1
+        // and holds off background publication while the person is zooming.
+        crate::roll_open::own_zoom();
+        li_zoom.set(Instant::now());
+        roi_zoom.clear_click();
+        roi_zoom.zoom_anchor.set(None);
+        if z1 > 1.0 {
+            let places = if a.get_compare() { [a.get_cmp_a_idx() as usize, a.get_cmp_b_idx() as usize] }
+                else { [index; 2] };
+            roi_zoom.sources.zoom_gesture(places);
+        }
+        crate::zoom_trace::input(&a, index, true, li_zoom.get());
+        crate::thumb_width::gesture(li_zoom.get());
+        let anchor = ZoomAnchor::capture(&a, index, &rot_zoom, cx, cy);
+        if !a.get_compare() {
+            if !pending && (z1 - 1.0).abs() < 0.000001 {
+                reset(&a);
                 return;
-            };
-            // The notch changes the zoom: a Zoom 1:1 pressed in the Library and still waiting yields to it. A notch
-            // refused above (no picture yet, or swallowed by the range) leaves it waiting (the owner, 13 December
-            // 2026: "14A", only a zoom Falcon carries out drops it).
-            crate::roll_open::own_zoom();
-            // v0.8.176 (W2): the zoom half of the owner's "click→zoom→drag". A zoom notch reaches
-            // here rather than the wheel-nav path, so it stamped nothing either.
-            //
-            // v0.8.179 (W4 wave-2 tail, skeptic A Y-2): …and it stamps BELOW the clamp now. Above
-            // it, a notch at zoom == 1.0 or MAX_ZOOM — which does nothing the user can see — armed
-            // the whole interaction posture anyway: the fast tier held, the detail tier parked and
-            // the drain took one frame a tick, all for a gesture the app had just discarded. A user
-            // at the ends of the range spins the wheel exactly like a user in the middle of it.
-            li_zoom.set(Instant::now());
-            roi_zoom.clear_click();
-            if z1 > 1.0 {
-                let places = if a.get_compare() { [a.get_cmp_a_idx() as usize, a.get_cmp_b_idx() as usize] }
-                    else { [*current_zoom.borrow(); 2] };
-                roi_zoom.sources.zoom_gesture(places);
             }
-            crate::zoom_trace::input(&a, *current_zoom.borrow(), true, li_zoom.get());
-            crate::thumb_width::gesture(Instant::now()); // a stage zoom is a gesture (`thumb_width::GestureClock`)
-            let (fx, fy) = point_in_photo(&a, cx, cy);
-            let (w1, h1) = (bw * z1, bh * z1);
-            let (mut px, mut py) = (cx - fx * w1 - (sw - w1) / 2.0, cy - fy * h1 - (sh - h1) / 2.0);
-            if z1 <= 1.0 {
-                px = 0.0;
-                py = 0.0;
-            } else {
-                clamp_pan(&mut px, &mut py, w1, h1, sw, sh);
-            }
-            a.set_zoom(z1);
-            a.set_pan_x(px);
-            a.set_pan_y(py);
+            a.set_zoom_mode(ABSOLUTE);
+            a.set_zoom_request_pct(pct);
+        }
+        place(&a, z1, anchor);
+        if !a.get_compare() {
+            roi_zoom.zoom_anchor.set(Some(if pending { anchor } else { ZoomAnchor::centre(&a) }));
         }
     });
     let awz = app.as_weak();
-    let photo_gate = app.as_weak();
     let roi_reset = roi.clone();
     let current_reset = current.clone();
     app.on_pan_reset(move || {
-        if photo_gate.upgrade().is_some_and(|a| a.get_inspection_blocked()) { return; }
-        // Z and every Zoom to Fit row always drop a waiting Zoom 1:1 pressed in the Library, also at Fit and before the
-        // picture has arrived (the owner's answer "14A", 13 December 2026, chose the way that reads "Z and Zoom to Fit
-        // always count, even when the photo is already fitted"). A Fit leaves the zoom where it was, so
-        // `roll_open::photo_shown` could not read it.
-        crate::roll_open::own_zoom();
-        if let Some(a) = awz.upgrade() {
-            roi_reset.clear_click();
-            if a.get_zoom() != 1.0 { crate::zoom_trace::input(&a, *current_reset.borrow(), false, Instant::now()); }
-            a.set_zoom(1.0);
-            a.set_pan_x(0.0);
-            a.set_pan_y(0.0);
-            a.set_cmp_pan_fx(0.0);
-            a.set_cmp_pan_fy(0.0);
-        }
-    });
-    // Single click on the photo: toggle 1:1 (one native image pixel ≈ one physical screen
-    // pixel) at the click point; click again (any zoom) returns to fit. The 1:1 zoom factor
-    // = native_px / (fit_logical_width × scale_factor); the shown-texture dims give the
-    // native size (full-res when settled — which it is whenever you can click).
-    let awz = app.as_weak();
-    let sd_click = shown_dims.clone();
-    let roi_click = roi.clone(); // v0.8.31 (§64): roi_src source-dim memo via RoiZoom
-    let meta_click = meta.clone(); // v0.9.4 (§66/P4a): dims_requested via PerShotMeta
-    let dims_req_click = dims_req_tx.clone();
-    let generation_click = generation.clone();
-    let li_click = last_input.clone();
-    let cur_click = current.clone();
-    let rot_click = rot.clone(); // v0.8.0: roi_src is UNORIENTED — swap w/h for odd effective turns
-    let trace = std::env::var_os("FALCON_TRACE_INSPECTION").is_some();
-    let photo_gate = app.as_weak();
-    app.on_photo_clicked(move |cx, cy| {
-        if photo_gate.upgrade().is_some_and(|a| a.get_inspection_blocked()) { return; }
         let Some(a) = awz.upgrade() else { return };
-        if !a.get_compare() && !a.get_photo_ready() {
-            return; // G1: 1:1 over a stand-in/stale frame is meaningless
-        }
-        li_click.set(Instant::now());
-        roi_click.clear_click();
-        // A click carried out (back to Fit here, or to 1:1 below) drops a Zoom 1:1 pressed in the Library and still
-        // waiting, so it is never done a second time on top of the person's own; a click refused (no picture yet, or
-        // nothing to zoom into) leaves it waiting (the owner, 13 December 2026: "14A").
-        if (a.get_zoom() - 1.0).abs() > 0.01 {
-            crate::roll_open::own_zoom();
-            crate::zoom_trace::input(&a, *cur_click.borrow(), false, li_click.get());
-            a.set_zoom(1.0);
-            a.set_pan_x(0.0);
-            a.set_pan_y(0.0);
-            return;
-        }
-        // 1:1 = one SOURCE pixel ≈ one screen pixel. Use the source long-side (cached header probe),
-        // NOT the displayed texture (ROI/detail_cap caps that below source) — else "1:1" on a
-        // >detail_cap image only zooms partway. The ROI overlay then fills the zoomed region sharply.
-        // G7: on a cache miss there is NO synchronous header read here any more (it blocked the UI
-        // thread — a hitch on every cold 1:1 click, worse on slow/locked I/O). Fire the async dims
-        // worker (deduped; settle usually pre-filled it anyway) and zoom NOW from the shown
-        // texture's width: exact for sources ≤ detail_cap, a slight undershoot beyond — corrected
-        // as soon as the dims land (the ROI tile then sharpens to true 1:1 regardless).
-        let nw = {
-            let ci = *cur_click.borrow();
-            // v0.8.0: `roi_src` holds the file's UNORIENTED header dims, but `base_w`/zoom are
-            // display-space (oriented) — for an odd-turns shot the displayed WIDTH maps to the
-            // source HEIGHT, so pick the ORIENTED source width (mirrors `step_zoom_pct`). The
-            // `shown_dims` fallback is already oriented (the presented texture's size).
-            let eff = rot_click.effective(ci);
-            let cached = roi_click
-                .src
-                .borrow()
-                .get(&ci)
-                .map(|&(w, h)| if eff & 1 == 1 { h } else { w })
-                .filter(|&w| w > 0);
-            if cached.is_none() && meta_click.dims_requested.borrow_mut().insert(ci) {
-                let _ = dims_req_click.send((ci, generation_click.load(Ordering::Relaxed)));
-            }
-            cached.unwrap_or_else(|| sd_click.borrow().0)
-        };
-        let bw = a.get_inspect_base_w();
-        let sf = a.window().scale_factor();
-        if bw <= 0.0 || nw == 0 || sf <= 0.0 {
-            return;
-        }
-        let z1 = (nw as f32 / (bw * sf)).clamp(1.0, MAX_ZOOM);
-        if (z1 - 1.0).abs() < 0.01 {
-            return; // image already fits at (near) native res — nothing to zoom into
-        }
-        let (sw, sh) = (a.get_stage_w(), a.get_stage_h());
-        let bh = a.get_inspect_base_h();
-        let (fx, fy) = point_in_photo(&a, cx, cy);
-        let (w1, h1) = (bw * z1, bh * z1);
-        let (mut px, mut py) = (cx - fx * w1 - (sw - w1) / 2.0, cy - fy * h1 - (sh - h1) / 2.0);
-        clamp_pan(&mut px, &mut py, w1, h1, sw, sh);
+        if a.get_inspection_blocked() { return; }
+        // Z and Zoom to Fit always drop a waiting Library 1:1, even at Fit
+        // or before the picture arrives (owner answer 14A, 13 December 2026).
         crate::roll_open::own_zoom();
-        crate::zoom_trace::input(&a, *cur_click.borrow(), false, li_click.get());
-        a.set_zoom(z1);
-        a.set_pan_x(px);
-        a.set_pan_y(py);
-        if !a.get_compare() {
-            let index = *cur_click.borrow();
-            roi_click.remember_click(&a, li_click.get(), generation_click.load(Ordering::Relaxed), [index, index], &rot_click);
-        }
-        if trace { log_event(&format!("inspection: click accepted opening={} ready={} zoom={z1:.3}",
-            a.get_opening_photo(), a.get_photo_ready())); }
+        roi_reset.clear_click();
+        roi_reset.zoom_anchor.set(None);
+        if !a.get_at_fit() { crate::zoom_trace::input(&a, *current_reset.borrow(), false, Instant::now()); }
+        reset(&a);
+        a.set_cmp_pan_fx(0.0);
+        a.set_cmp_pan_fy(0.0);
     });
 
+    // Panel choices and both click targets use one native-pixel calculation.
+    // A click alone can bypass the ordinary short wait before a sharp tile.
+    enum Target {
+        Panel,
+        Photo(f32, f32),
+        Navigator(f32, f32),
+    }
+    let sd = shown_dims.clone();
+    let roi = roi.clone();
+    let meta = meta.clone();
+    let dims_req = dims_req_tx.clone();
+    let generation = generation.clone();
+    let li = last_input.clone();
+    let current = current.clone();
+    let rot = rot.clone();
+    let trace = std::env::var_os("FALCON_TRACE_INSPECTION").is_some();
+    let select = Rc::new(move |a: &MainWindow, mode: i32, pct: i32, target: Target| {
+        if a.get_compare() || a.get_inspection_blocked() { return; }
+        if mode == 0 {
+            a.invoke_pan_reset();
+            return;
+        }
+        if !a.get_photo_ready() { return; }
+        let index = *current.borrow();
+        let (fit, measured) = input_fit(a, &roi, index, &rot, *sd.borrow());
+        let centre = (a.get_stage_w() / 2.0, a.get_stage_h() / 2.0);
+        let (pct, z, anchor) = if let Target::Navigator(u, v) = target {
+            if a.get_photo_popup_open() || !a.get_navigator_mounted() || a.get_zoom() > 1.0 { return; }
+            // Double the actual scale, not the rounded readout. While waiting
+            // for the header keep a relative step, just as for a wheel notch.
+            let old = if measured { fit * a.get_zoom() } else { a.get_zoom_request_pct() };
+            if old >= MAX_PCT { return; }
+            let (pct, z) = if old > 0.0 {
+                let pct = (2.0 * old).clamp(1.0, MAX_PCT);
+                (pct, a.get_zoom() * (pct / old))
+            } else {
+                (0.0, a.get_zoom() * 2.0)
+            };
+            let anchor = ZoomAnchor::Pointer {
+                photo: index, turns: rot.effective(index), raw: a.get_raw_mode(),
+                stage: None, fraction: (u, v),
+            };
+            (pct, z, anchor)
+        } else {
+            let pct = if mode == ABSOLUTE { pct.clamp(1, MAX_PCT as i32) as f32 } else { 0.0 };
+            let Some(z) = scale_for(a, mode, pct, fit) else { return };
+            let (cx, cy) = if let Target::Photo(x, y) = target { (x, y) } else { centre };
+            (pct, z, ZoomAnchor::capture(a, index, &rot, cx, cy))
+        };
+        let gen_now = generation.load(Ordering::Relaxed);
+        let pending = mode == ABSOLUTE && !measured;
+        if pending && meta.dims_requested.borrow_mut().insert(index) {
+            let _ = dims_req.send((index, gen_now));
+        }
+        li.set(Instant::now());
+        roi.clear_click();
+        crate::roll_open::own_zoom();
+        crate::zoom_trace::input(a, index, false, li.get());
+        a.set_zoom_mode(mode);
+        a.set_zoom_request_pct(pct);
+        place(a, z, anchor);
+        roi.zoom_anchor.set(Some(if pending { anchor } else { ZoomAnchor::centre(a) }));
+        if !matches!(target, Target::Panel) {
+            roi.remember_click(a, li.get(), gen_now, [index; 2], &rot);
+            if trace { log_event(&format!("inspection: click accepted opening={} ready={} zoom={z:.3}",
+                a.get_opening_photo(), a.get_photo_ready())); }
+        } else if z > 1.0 {
+            roi.sources.zoom_gesture([index; 2]);
+        }
+    });
+    let awz = app.as_weak();
+    let choose = select.clone();
+    app.on_choose_zoom(move |mode, pct| {
+        if let Some(a) = awz.upgrade() { choose(&a, mode, pct, Target::Panel); }
+    });
+    let awz = app.as_weak();
+    let navigate = select.clone();
+    app.on_navigator_zoom(move |u, v| {
+        if let Some(a) = awz.upgrade() { navigate(&a, ABSOLUTE, 0, Target::Navigator(u, v)); }
+    });
+    let awz = app.as_weak();
+    app.on_photo_clicked(move |cx, cy| {
+        let Some(a) = awz.upgrade() else { return };
+        if !a.get_photo_ready() { return; }
+        select(&a, if a.get_at_fit() { ABSOLUTE } else { 0 }, 100, Target::Photo(cx, cy));
+    });
 }
 
 /// One Slint wheel line is 60 logical pixels. High-resolution devices can send parts of a line.

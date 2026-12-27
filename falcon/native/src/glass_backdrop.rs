@@ -56,7 +56,7 @@ pub(crate) use crate::glass_registry::Surface;
 ///   use big buttons (compared to the small flag/reject buttons in exifr) and sometimes sub sections inside it"):
 ///   Settings, the Review panel, the notifications panel, the speed popup, and the dialogs. The big panels' glass.
 /// - AN EXTENSION OF A BIG PANEL ("extensions of big panels inherit their glass behavior, for example the jump list and
-///   hover preview"): the cards of the two jump lists and the hover preview's frame. Their panel's glass; the two jump
+///   hover preview"): the cards of the three jump lists and the hover preview's frame. Their panel's glass; the jump
 ///   lists, and the export sheet's font list, the menus' frosted glass at that step of "Menus' glass", the default
 ///   (LGLASS3, the owner: "the font list and jump lists should use the menu glass too"; [`Surface::wears_menu_glass`]).
 /// - A MEDIUM PANEL ("I think now the detailed exif panel should be outside of the list of big panels, and in a new
@@ -86,15 +86,15 @@ impl Surface {
             Surface::Settings | Surface::Review | Surface::Events | Surface::Speed | Surface::FoldersPanel => Kind::Big,
             // A8 (S1): the dialogs.
             Surface::Confirm | Surface::RotReminder | Surface::Export | Surface::Welcome | Surface::AssocPrompt | Surface::UpdatePrompt | Surface::FontPicker | Surface::PresetDel | Surface::DisplayDel | Surface::About => Kind::Big,
-            Surface::Sections | Surface::Jump | Surface::Preview => Kind::BigExtension,
+            Surface::Sections | Surface::Jump | Surface::RollJump | Surface::Preview => Kind::BigExtension,
             // The info panel's "i" stub is its minimised form (the main session's reading). The floating EXIF panels count as
             // a medium panel (the owner, 16 November 2026), with their own glass (`material`).
             Surface::Info | Surface::InfoFull | Surface::InfoStub | Surface::FloatExif(_) => Kind::Medium,
             // A/B Compare's bar and its two name labels (the owner, 16 November 2026: "they are both small panels - make
             // the middle part same to the smaller ones"; "revert my old decision of making it always hovered; make sure
             // they are consistent"; "I already said consistency why they are still not having the right hover?").
-            Surface::RightPill | Surface::CompareA | Surface::CompareB | Surface::CompareBar | Surface::ShapeRow => Kind::Small,
-            // LGLASS (25 November 2026): the Library's five surfaces over the roll, the bar in the owner's words "as the
+            Surface::ZoomControls | Surface::ZoomNavigator | Surface::RightPill | Surface::CompareA | Surface::CompareB | Surface::CompareBar | Surface::ShapeRow => Kind::Small,
+            // LGLASS (25 November 2026): the Library's five small surfaces over the roll, the bar in the owner's words "as the
             // corner pills" (15 November 2026), the floating heading and the note with it (their "B"), the reading line as
             // the floating heading's kind; each held at the medium panels' look under the pointer (LGLASS2, their rows in
             // `glass_registry::TABLE`).
@@ -112,7 +112,7 @@ impl Surface {
         match self {
             // A SMALL PANEL (`Kind`): the corner pills' glass, A/B Compare's bar and labels with them (16 November 2026;
             // this replaces AB6, which held the bar at the floating EXIF panels' hovered glass), each with its thin rim
-            // (`thin`) and its own look under the pointer (`glass_trial::d_scene`); the Library's five surfaces over the
+            // (`thin`) and its own look under the pointer (`glass_trial::d_scene`); the Library's five small surfaces over the
             // roll (LGLASS), held at the info panel's look under the pointer (LGLASS2, 26 November 2026: the owner's "use
             // the darkened glass (reuse the same glass for the hovered state of medium glass pieces like exif panel ...)").
             s if s.kind() == Kind::Small => Material::Pills,
@@ -148,11 +148,11 @@ impl Surface {
 
     /// The lists of choices that are not menus but wear the menus' frosted glass at its step (the owner, 26 November
     /// 2026: "the font list and jump lists should use the menu glass too"): the export sheet's font list (the font
-    /// picker's card) and the two jump lists (Settings' section list, the Review panel's jump list). At the other two
+    /// picker's card) and the jump lists for Settings, Review and the Library. At the other two
     /// steps each keeps its own glass, the big panels'. Each already is a glass of its own (its own registry row, spot,
     /// tile, frost and keeping), so only its material changes.
     pub(crate) fn wears_menu_glass(self) -> bool {
-        matches!(self, Surface::FontPicker | Surface::Sections | Surface::Jump)
+        matches!(self, Surface::FontPicker | Surface::Sections | Surface::Jump | Surface::RollJump)
     }
 
     /// Its material with the menus' glass `menus` chosen: a menu takes the big panels' glass at
@@ -182,6 +182,8 @@ impl Surface {
             Surface::Info => "info".into(),
             Surface::InfoStub => "info-stub".into(),
             Surface::RightPill => "right-pill".into(),
+            Surface::ZoomControls => "zoom-controls".into(),
+            Surface::ZoomNavigator => "zoom-navigator".into(),
             Surface::Settings => "settings".into(),
             Surface::Review => "review".into(),
             Surface::Events => "events".into(),
@@ -189,6 +191,7 @@ impl Surface {
             Surface::FoldersPanel => "folders-panel".into(),
             Surface::Sections => "sections".into(),
             Surface::Jump => "jump".into(),
+            Surface::RollJump => "roll-jump".into(),
             Surface::RowMenu => "row-menu".into(),
             Surface::RowList => "row-list".into(),
             Surface::Preview => "preview".into(),
@@ -216,7 +219,7 @@ impl Surface {
     }
 
     /// Whether its glass has the thin rim (A/B Compare's pieces, the toast, the right pill, the tooltips, the colour-space
-    /// note, the Library's five surfaces over the roll and the title bar's row, whose pieces then take their own:
+    /// note, the Library's five small surfaces over the roll and the title bar's row, whose pieces then take their own:
     /// `bar_glass`) or the panels' 11 px.
     pub(crate) fn thin(self) -> bool {
         matches!(

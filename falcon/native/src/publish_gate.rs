@@ -444,7 +444,7 @@ pub(crate) fn input_is_newer(
 }
 
 /// v0.8.179 (W4 wave-2 tail) — **WHERE DOES THIS ZOOM NOTCH LAND, OR IS IT A NO-OP?** `None` = the
-/// clamp swallowed it: the stage is already at 1.0 and the notch is a zoom-out, or already at
+/// clamp swallowed it: the value is already at 1.0 and the notch is a zoom-out, or already at
 /// `max_zoom` and it is a zoom-in.
 ///
 /// **WHY IT IS A FUNCTION (skeptic A, Y-2).** `on_zoom_at` stamped the input clock ABOVE its own
@@ -455,8 +455,8 @@ pub(crate) fn input_is_newer(
 /// the decision came out here so a row can hold it: a `return` inside a Slint callback is not
 /// otherwise reachable from a test.
 ///
-/// Byte-identical arithmetic to the shipped handler: the same 1.1 / (1/1.1) step, the same
-/// `clamp(1.0, max_zoom)`, the same `f32::EPSILON` comparison. Only the STAMP moved.
+/// Single-photo steps use native percent (1 to 1600). Compare uses its original
+/// relative factor (1 to 12). Both multiply or divide by 1.1.
 ///
 /// FALSIFIER (L28): return `Some(z1)` unconditionally and `a_no_op_zoom_notch_is_not_a_gesture`
 /// reddens on both of its clamped rows.

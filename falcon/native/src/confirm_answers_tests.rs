@@ -44,6 +44,11 @@ fn rig() -> (MainWindow, Log) {
     app.on_empty_rejected(note("empty-rejected"));
     app.on_discard_rotations(note("discard-rotations"));
     app.on_apply_rotations(note("apply-rotations"));
+    app.on_rotation_review_answer({
+        let yes = note("turn-on-and-review");
+        let no = note("cancel-review");
+        move |on| if on { yes() } else { no() }
+    });
     app.on_delete_recycle(note("delete-recycle"));
     app.on_delete_flag_reject(note("delete-flag-reject"));
     app.on_xmp_backfill_confirm(note("xmp-backfill-confirm"));
@@ -63,6 +68,10 @@ fn rig() -> (MainWindow, Log) {
             let a = a.upgrade().expect("the window");
             log.borrow_mut().push(format!("reveal-folders-answer {reveal} (kind {}, sheet {})", a.get_confirm_kind(), a.get_export_open()));
         }
+    });
+    app.on_leave_folder_answer({
+        let (stay, leave) = (note("stay"), note("leave"));
+        move |confirmed| if confirmed { leave() } else { stay() }
     });
     app.on_export_collide_skip(raises("export-collide-skip"));
     app.on_export_collide_overwrite(raises("export-collide-overwrite"));
@@ -246,6 +255,15 @@ const BASE_ANSWERS: &[&str] = &[
     "k10 Enter: [reveal-folders-answer true (kind 0, sheet false)] then kind 0, sheet false",
     "k10 Press(0): [reveal-folders-answer false (kind 0, sheet false)] then kind 0, sheet false",
     "k10 Press(1): [reveal-folders-answer true (kind 0, sheet false)] then kind 0, sheet false",
+    "k11 Escape: [stay (kind 0, sheet false)] then kind 0, sheet false",
+    "k11 Enter: [stay (kind 0, sheet false)] then kind 0, sheet false",
+    "k11 Press(0): [stay (kind 0, sheet false)] then kind 0, sheet false",
+    "k11 Press(1): [leave (kind 0, sheet false)] then kind 0, sheet false",
+    // Escape, Enter and Cancel drop the checked plan. Only the explicit button enables Auto-orient.
+    "k12 Escape: [cancel-review (kind 0, sheet false)] then kind 0, sheet false",
+    "k12 Enter: [cancel-review (kind 0, sheet false)] then kind 0, sheet false",
+    "k12 Press(0): [cancel-review (kind 0, sheet false)] then kind 0, sheet false",
+    "k12 Press(1): [turn-on-and-review (kind 0, sheet false)] then kind 0, sheet false",
     "k1 nothing to copy Enter: [] then kind 1, sheet false",
     "k1 nothing to copy Escape: [] then kind 0, sheet false",
     "k1 nothing to copy Press(1): [] then kind 1, sheet false",

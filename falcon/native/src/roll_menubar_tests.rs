@@ -12,11 +12,12 @@ use super::menu_rows::{menu_rig, timed, SERIAL};
 use crate::{
     frame_control::{route_native_context_command as route, NativeRoute},
     inspection::{self, Pinched, RollSize},
+    library_file_ops::FileAct,
     menubar_model::{self as mm, MenuSnapshot, UndoKind},
     roll_stand,
     roll_view::{menu_bar_command, menu_bar_target},
     support::UndoArm,
-    transfers::{undo_step, UndoStep},
+    transfers::{library_top, undo_step, LibraryTop, UndoStep},
 };
 
 /// Every command row of the tree, submenus included (separators and the "No Recent Folders" placeholder have no
@@ -523,39 +524,54 @@ fn the_chosen_photos_word_follows_their_saved_marks_read_off_the_window_s_thread
 }
 
 /// THE UNDO ROW (rule 3) says and enables what Ctrl+Z does, from the step the key itself takes (`transfers::undo_step`,
-/// the one decision of `undo` and of `menu_undo_kind`): in the Library it is dark exactly when the key has nothing to
-/// take back, and never says "Undo Delete" (the key there holds a delete and says the held notice): the plain "Undo".
-/// The photo view's words are as before.
+/// the one decision of `undo` and of `menu_undo_kind`): in the Library it is dark exactly when the key does nothing
+/// (nothing to take back, or the Library's own delete or move still on its way, which nothing can take back yet), and
+/// it never says "Undo Delete": the plain "Undo" (the key there holds a delete of the photo view's and says the held
+/// notice; the Library's own delete it brings back, under the same plain word). The photo view's words are as before.
 ///
-/// FALSIFIER (run red): `menubar_model.rs`, `library_undo_kind`: `UndoKind::Delete` for `HeldInLibrary` (the row
-/// promises a delete the press holds).
+/// FALSIFIERS (run red): `menubar_model.rs`, `library_undo_kind`: `UndoKind::Delete` for `HeldInLibrary` (the row
+/// promises a delete the press holds); `UndoStep::LibraryFilesOnTheirWay` left out of the dark steps (the row is lit
+/// for a press that does nothing, "lit exactly when the key acts").
 #[test]
 fn the_undo_row_says_and_enables_what_ctrl_z_does_in_the_library() {
     use mm::*;
     let cull = crate::support::UndoEntry::Cull { id: crate::identity::ShotIndex::first(1).id_at(0).expect("an id"), rating: 0, mark: 0 };
     let arms = [None, Some(UndoArm::Stack(4)), Some(UndoArm::Delete(4)), Some(UndoArm::Move(4))];
+    // The Library's own newest delete or move: none; an offered delete older than the photo view's act; an offered move
+    // and a delete still on its way, both newer than it.
+    let files = [
+        None,
+        Some(FileAct { recover: true, seq: 3, offered: true }),
+        Some(FileAct { recover: false, seq: 8, offered: true }),
+        Some(FileAct { recover: true, seq: 8, offered: false }),
+    ];
     let mut seen_steps = Vec::new();
     for stash in [false, true] {
-        for library_top in [None, Some(2), Some(9)] {
-            for arm in arms {
-                for several in [false, true] {
-                    for top in [None, Some(&cull)] {
-                        let step = undo_step(stash, library_top, arm, None, several, top, true);
-                        seen_steps.push(step);
-                        let kind = library_undo_kind(step);
-                        let s = MenuSnapshot { library: Some(LibraryBar { acts: !0, ..Default::default() }), undo: kind, ..photo_view() };
-                        assert_eq!(enabled_for(TAG_UNDO, &s), step != UndoStep::NothingInLibrary, "{step:?}: lit exactly when the key acts");
-                        assert_eq!(row(&s, TAG_UNDO).0, "Undo", "{step:?}: never a delete the press does not undo");
+        for marks in [None, Some(2), Some(9)] {
+            for file in files {
+                for arm in arms {
+                    for several in [false, true] {
+                        for top in [None, Some(&cull)] {
+                            let step = undo_step(stash, library_top(marks, file, true), arm, None, several, top, true);
+                            seen_steps.push(step);
+                            let kind = library_undo_kind(step);
+                            let s = MenuSnapshot { library: Some(LibraryBar { acts: !0, ..Default::default() }), undo: kind, ..photo_view() };
+                            let acts = !matches!(step, UndoStep::NothingInLibrary | UndoStep::LibraryFilesOnTheirWay);
+                            assert_eq!(enabled_for(TAG_UNDO, &s), acts, "{step:?}: lit exactly when the key acts");
+                            assert_eq!(row(&s, TAG_UNDO).0, "Undo", "{step:?}: never a delete the press does not undo");
+                        }
                     }
                 }
             }
         }
     }
-    for want in [UndoStep::Waits, UndoStep::Library, UndoStep::HeldSeveral, UndoStep::PhotoInLibrary, UndoStep::HeldInLibrary, UndoStep::NothingInLibrary] {
+    for want in [UndoStep::Waits, UndoStep::Library, UndoStep::LibraryFiles { recover: true, seq: 3 }, UndoStep::LibraryFiles { recover: false, seq: 8 },
+                 UndoStep::LibraryFilesOnTheirWay, UndoStep::HeldSeveral, UndoStep::PhotoInLibrary, UndoStep::HeldInLibrary, UndoStep::NothingInLibrary] {
         assert!(seen_steps.contains(&want), "the states reach {want:?}");
     }
+    let marks = |seq| Some(LibraryTop::Marks(seq));
     assert_eq!(undo_step(false, None, Some(UndoArm::Delete(4)), None, false, None, true), UndoStep::HeldInLibrary);
-    assert_eq!(undo_step(false, Some(9), Some(UndoArm::Delete(4)), None, false, None, true), UndoStep::Library, "the newer Library act first");
+    assert_eq!(undo_step(false, marks(9), Some(UndoArm::Delete(4)), None, false, None, true), UndoStep::Library, "the newer Library act first");
     assert_eq!(undo_step(false, None, Some(UndoArm::Delete(4)), None, false, None, false), UndoStep::PhotoView);
     assert!(undo_kind_for(Some(UndoArm::Delete(4)), false) == UndoKind::Delete, "the photo view's rule is as before");
     assert!(undo_kind_for(None, true) == UndoKind::Delete);

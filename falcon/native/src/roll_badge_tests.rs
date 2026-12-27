@@ -1,6 +1,33 @@
 //! The mounted roll receives review facts independently of the picture worker's pixel uploads.
 use super::*;
 
+/// Falcon selects the language before preparing a new badge texture. The texture takes its
+/// file-date crop from this sheet's measured width.
+#[test]
+fn timeline_file_date_badge_uses_the_selected_language_and_measures_the_label() {
+    let _app = crate::test_rig::window(640., 480.);
+    let make_sheet = |language| {
+        slint::select_bundled_translation(language).expect("the language is bundled");
+        let sheet = falcon_ui::badge_art::Sheet::new().unwrap();
+        sheet.window().set_size(slint::LogicalSize::new(320., 60.));
+        sheet
+    };
+    let english = make_sheet("en");
+    assert_eq!(english.get_file_date_label().as_str(), "File date");
+    let english_width = english.get_file_date_width();
+
+    let chinese = make_sheet("zh-CN");
+    assert_eq!(chinese.get_file_date_label().as_str(), "文件日期");
+    let chinese_width = f64::from(chinese.get_file_date_width());
+    assert!(chinese_width > 10., "the width includes the Chinese text");
+    assert!(chinese_width + 8. <= CellSize::SMALL.width, "the badge fits the smallest tile with 4 px on both sides");
+
+    let pseudo = make_sheet("xx-TEST");
+    assert_eq!(pseudo.get_file_date_label().as_str(), "⟦File date⟧");
+    assert!(pseudo.get_file_date_width() > english_width, "the badge uses the width of the displayed text");
+    slint::select_bundled_translation("en").unwrap();
+}
+
 /// Synthetic records on a real worker-built order/layout. The Picture entry point receives this
 /// immutable snapshot exactly as in production; no image file exists and the reader panics if entered.
 fn date_picture_snapshot(source: &RollSnapshot, cut: crate::roll_model::Cut, revision: u64) -> Arc<RollSnapshot> {

@@ -502,6 +502,94 @@ fn wait_for(mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// Pause the single reader on both sides of the head/decode handoff. Each new atlas
+/// has the same three photos, so changing priority never needs a replacement read.
+#[test]
+fn library_visible_first_refreshes_heads_and_decodes_across_slot_changes() {
+    let mut m = model(3);
+    let snap = m.snapshot().unwrap();
+    let drive = DriveScheduler::new(crate::support::volume::VolumeKind::InternalSsd, 1, 1);
+    drive.set_library_parked(true, false);
+    let (read, heads) = mpsc::channel();
+    let (decoded, pictures) = mpsc::channel();
+    let mut service = ThumbService::with(
+        drive.clone(), Gamut::Srgb, 0,
+        Arc::new(move |p, role| {
+            read.send(p.file_stem().unwrap().to_owned()).unwrap();
+            head(p, role)
+        }), Arc::new(|_| false),
+        Arc::new(move |job, _| { decoded.send(job.key.row).unwrap(); Ok(()) }),
+        Arc::new(|_| ReviewPeek::Absent),
+    );
+    let ask = |s: &mut ThumbService, visible: Range<usize>| {
+        let mut slots = SlotAllocator::new(3);
+        let demand: Vec<_> = window(3, &visible, 3).into_iter().map(|rank| Demand {
+            key: snap.order.photos[rank], rank, visible: visible.contains(&rank),
+            size: [94, 62], tier: Tier::Small,
+        }).collect();
+        s.request_pictures(snap, &mut slots, request(visible, spec(3)), &demand);
+        slots
+    };
+    ask(&mut service, 0..1);
+    let slots = ask(&mut service, 1..3);
+    drive.set_library_parked(false, false);
+    let next = || heads.recv_timeout(Duration::from_secs(10)).unwrap();
+    let order = [next(), next(), next()];
+    assert_eq!(order[2], "p000000", "the old visible head must follow both new ones");
+    drive.set_library_parked(true, false);
+    wait_for(|| { service.drain(&slots, |_| {}); service.reads.queued() == 3 });
+    let tickets = service.ticket;
+    let slots = ask(&mut service, 0..1);
+    assert_eq!(tickets, service.ticket);
+    assert!(service.entries.values().all(|e| slots.is_current(e.job.reservation)));
+    assert_eq!(drive.queued_classes(), [ReadClass::Tile, ReadClass::Rest, ReadClass::Rest]);
+    drive.set_library_parked(false, false);
+    assert_eq!(pictures.recv_timeout(Duration::from_secs(10)).unwrap(), 0);
+    wait_for(|| { service.drain(&slots, |_| {}); service.reads_in_flight() == 0 });
+}
+
+/// A base the UI has already restored does not need the queued upgrade. Keep
+/// the larger ticket for another resize, behind photos that are still blank.
+#[test]
+fn library_visible_first_shrink_demotes_and_reuses_a_larger_ticket() {
+    struct Restored(SlotAllocator, DriveScheduler);
+    impl Slots for Restored {
+        fn set_view(&mut self, view: &[(SlotKey, u64)]) { self.0.set_view(view); }
+        fn capacity(&self) -> usize { self.0.capacity() }
+        fn is_current(&self, r: Reservation) -> bool { self.0.is_current(r) }
+        fn restored(&self, _: Reservation) -> bool { true }
+        fn reserve(&mut self, key: SlotKey, rank: u64) -> Option<Reservation> {
+            assert_eq!(self.1.queued_classes(), [ReadClass::Rest], "move work before processing the first tile");
+            self.0.reserve(key, rank)
+        }
+    }
+    let mut m = model(1);
+    let snap = m.snapshot().unwrap();
+    let drive = DriveScheduler::new(crate::support::volume::VolumeKind::InternalSsd, 1, 1);
+    let mut service = ThumbService::with(drive.clone(), Gamut::Srgb, 0, Arc::new(head),
+        Arc::new(|_| false), Arc::new(|_, _| Ok(())), Arc::new(|_| ReviewPeek::Absent));
+    let key = snap.order.photos[0];
+    service.heads.request(key, ReadClass::Date, &snap.folders[&key.folder].record,
+        &snap.folders[&key.folder].path, key.folder);
+    service.ask_review(snap, key.folder);
+    let mut slots = SlotAllocator::new(1);
+    wait_for(|| { service.drain(&slots, |_| {}); service.heads.near(key).is_some() && service.reviews.queued() == 0 });
+    drive.set_library_parked(true, false);
+    let pages = PageSpec::for_view(Tier::Large, 1, &falcon_gpu::app_base_limits()).unwrap();
+    let large = Demand { key, rank: 0, visible: true, size: [400, 300], tier: Tier::Large };
+    service.request_pictures(snap, &mut slots, request(0..1, pages), &[large]);
+    let ticket = service.entries[&key].job.ticket;
+    assert_eq!(drive.queued_classes(), [ReadClass::Tile]);
+    let base = Demand { size: [200, 150], tier: Tier::Medium, ..large };
+    service.request_pictures(snap, &mut Restored(SlotAllocator::new(1), drive.clone()), request(0..1, pages), &[base]);
+    assert_eq!(drive.queued_classes(), [ReadClass::Rest]);
+    service.request_pictures(snap, &mut slots, request(0..1, pages), &[large]);
+    assert_eq!(drive.queued_classes(), [ReadClass::Tile]);
+    assert_eq!(service.entries[&key].job.ticket, ticket);
+    drive.set_library_parked(false, false);
+    wait_for(|| { service.drain(&slots, |_| {}); service.reads_in_flight() == 0 });
+}
+
 /// Falsifiers: cancel compatible pixels on a geometry change, include exact dimensions
 /// in their key, or deliver the original reservation after the atlas is replaced.
 #[test]

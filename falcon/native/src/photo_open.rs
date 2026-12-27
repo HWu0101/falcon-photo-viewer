@@ -15,6 +15,13 @@ pub(crate) fn pending_edges(app: &MainWindow) -> (bool, bool) {
      app.get_opening_photo() && app.get_opening_after())
 }
 
+/// A filmstrip end cell can hold either a provisional tile or a folder control.
+/// Only pending_edges participates in navigation and creates loading tiles.
+pub(crate) fn display_edges(app: &MainWindow) -> (bool, bool) {
+    let (first, last) = pending_edges(app);
+    (first || app.get_previous_folder(), last || app.get_next_folder())
+}
+
 /// Retain one request only. A real-photo navigation cancels an earlier edge wait.
 pub(crate) fn hold_boundary(app: &MainWindow, requested: i64, len: usize) -> bool {
     let direction = pending_direction(requested, len, pending_edges(app));
@@ -146,6 +153,7 @@ pub(crate) fn prune_history(history: &mut UndoRedo, verdict: &crate::identity::L
 struct PreparedWork {
     raw_dims: Vec<(crate::identity::ShotId, (u32, u32))>,
     source_dims: Vec<(crate::identity::ShotId, (u32, u32))>,
+    camera_dims: Vec<(crate::identity::ShotId, (u32, u32))>,
     fast: support::KeptTextures<tick::FastEntry>,
     detail: support::KeptTextures<(slint::Image, u32, u32)>,
     thumbs: Vec<(crate::identity::ShotId, tick::ThumbEntry)>,
@@ -264,6 +272,7 @@ impl PreparedWork {
         let sharp = |id| { let v = sources.at(id); v.sharp && v.same_turn };
         Self {
             source_dims: roi.src.borrow().kept(&picture),
+            camera_dims: roi.camera_src.borrow().kept(&picture),
             raw_dims: roi.raw_src.borrow().iter().filter_map(|(&place,&dims)| {
                 let id = crate::identity::live_id(place)?;
                 sources.at(id).raw.then_some((id,dims))
@@ -300,6 +309,7 @@ impl PreparedWork {
         let (fast, detail, film, roi) = caches;
         let (meta,gen)=metadata;
         roi.src.borrow_mut().extend_ids(self.source_dims);
+        roi.camera_src.borrow_mut().extend_ids(self.camera_dims);
         fast.cache.borrow_mut().extend_ids(self.fast);
         let now = crate::identity::live_ids();
         roi.raw_src.borrow_mut().extend(self.raw_dims.into_iter().filter_map(|(id,d)| Some((now.position_of(id)?,d))));
@@ -1654,7 +1664,8 @@ mod tests {
                 (!missing.is_empty()).then_some(file_queue::BinFound { seq: ask.seq, missing })
             }).collect()
         }
-        fn undo_moves(&self, pairs: &[(PathBuf, PathBuf)]) -> (usize, usize, usize, usize) {
+        fn undo_moves(&self, pairs: &[(PathBuf, PathBuf)], _tracking: &mut crate::support::MoveTracking,
+            _lost: &mut std::collections::HashMap<std::path::PathBuf, String>) -> (usize, usize, usize, usize) {
             let mut disk = self.0.lock().unwrap();
             for (from, _) in pairs {
                 disk.files.insert(file_name_of(from));
@@ -2069,7 +2080,7 @@ mod tests {
             let seq = self.next_stamp();
             let steps = support::park_steps(&mut self.undo.borrow_mut(), crate::identity::FolderIx::of(&self.dir), &self.ids, &support::photos_in_pairs(&self.shots, &pairs));
             let subject = support::moved_subject(&self.shots, &pairs);
-            self.files.borrow_mut().push_move(support::MoveRecord { folder: self.dir.clone(), pairs, seq, steps, subject });
+            self.files.borrow_mut().push_move(support::MoveRecord { tracking: Default::default(), folder: self.dir.clone(), pairs, seq, steps, subject });
             *self.reload.lock().unwrap() = Some(PathBuf::from(&self.dir));
             self.settle();
         }
@@ -2470,7 +2481,7 @@ mod tests {
         assert_eq!(cull.arm(), Some(support::UndoArm::Move(newer)));
 
         // Empty ./Rejected forgets this folder's moves and no other's.
-        cull.files.borrow_mut().push_move(support::MoveRecord { folder: "another".into(), pairs: vec![(PathBuf::from("a"), PathBuf::from("b"))], seq: 90, steps: Vec::new(), subject: String::new() });
+        cull.files.borrow_mut().push_move(support::MoveRecord { tracking: Default::default(), folder: "another".into(), pairs: vec![(PathBuf::from("a"), PathBuf::from("b"))], seq: 90, steps: Vec::new(), subject: String::new() });
         assert_eq!(cull.files.borrow_mut().drop_moves_in("folder"), [newer]);
         assert_eq!(cull.arm(), None);
         assert_eq!(cull.files.borrow().moves.iter().map(|m| m.seq).collect::<Vec<_>>(), [90]);
@@ -2563,7 +2574,7 @@ mod tests {
         let mut files = support::FileHistory::default();
         for seq in 1..=501 {
             files.push_delete(support::DeleteRecord::for_test(dir, "P", 0, Vec::new(), seq, Vec::new()));
-            files.push_move(support::MoveRecord { folder: dir.into(), pairs: vec![(PathBuf::from("a"), PathBuf::from("b"))], seq: 1000 + seq, steps: Vec::new(), subject: String::new() });
+            files.push_move(support::MoveRecord { tracking: Default::default(), folder: dir.into(), pairs: vec![(PathBuf::from("a"), PathBuf::from("b"))], seq: 1000 + seq, steps: Vec::new(), subject: String::new() });
         }
         assert_eq!((files.deletes.len(), files.moves.len()), (500, 500));
         assert!(!files.has_delete(1) && files.has_delete(2) && files.has_delete(501), "the newest 500");

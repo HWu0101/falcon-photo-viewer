@@ -1,7 +1,7 @@
 //! THE CONFIRM DIALOG: ITS SPEC, ITS ONE DOOR AND ITS ONE DISPATCHER (the clean-up's step 1.5, slices (a) to (c), 23
 //! November 2026, on the owner's rules: a variation is declared data; a fact has one writer).
 //!
-//! The confirm dialog (`main_window.slint`, `if root.dim-cf : cfhost := ModalHost`) asks one of ten questions, a
+//! The confirm dialog (`main_window.slint`, `if root.dim-cf : cfhost := ModalHost`) asks one question at a time, a
 //! [`ConfirmKind`] each (the window's `confirm-kind`; 0 is closed). What a kind shows is ONE pure function, [`spec`]:
 //! the kind and its [`Facts`] (what the features told it, the counts) give a [`ConfirmSpec`], which says what is drawn and what Enter answers, never which kind it is. [`publish`] writes it into
 //! the window's three properties (`confirm-words`, `confirm-notices`, `confirm-buttons`; their shape and its reasons:

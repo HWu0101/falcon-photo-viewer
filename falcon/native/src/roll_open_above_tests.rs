@@ -163,6 +163,87 @@ fn frames_until(app: &ui::MainWindow, view: &Rc<RefCell<RollView>>, r: &Path, ph
     revisions
 }
 
+/// A title path or Folders panel click while the Library is already showing the browsed
+/// photo. The parent's own photos and another shoot with the same names arrive first.
+#[test]
+fn library_parent_crumb_keeps_the_browsed_photo_unless_the_person_moves() {
+    for move_away in [false, true] {
+        let app = boot(1600.0, 900.0);
+        let parent = root();
+        let child = parent.join("y");
+        let tree = Deep::with(&parent, PER, &[("", true, &["x", "y"], false),
+            ("x", true, &[], false), ("y", true, &[], false)], Some("y"));
+        tree.open();
+        let (view, _, memory) = rig(&app, &tree);
+        photo_view(&view, &memory, &child, PHOTO);
+        library(&app, true);
+        until_finished(&app, &view, &child);
+        assert_eq!(view.borrow().outlined_rank(), Some(100));
+
+        *tree.gate.0.lock().unwrap() = false;
+        let (send, recv) = std::sync::mpsc::channel();
+        crate::library_bridge::wire_title_crumb(&app, move |path| send.send(path).unwrap(), &view,
+            || panic!("use the Library outline"), |_, _| {});
+        app.invoke_title_crumb(0, parent.to_string_lossy().as_ref().into());
+        let opened = recv.try_recv().unwrap();
+        assert_eq!(opened, parent);
+        // The ordinary open has replaced the photo view's list by the time the new roll starts.
+        photo_view(&view, &memory, &opened, "p000000");
+        frames_until(&app, &view, &opened, 2 * PER, 2);
+        assert_eq!(view.borrow().outlined_rank(), None, "neither the parent nor x owns the browsed photo");
+        let other = view.borrow().shown_snapshot().unwrap().order.photos[5];
+        if move_away { view.borrow_mut().overview_move(&app, 5); }
+        tree.open();
+        until_finished(&app, &view, &opened);
+        let wanted = if move_away { other } else { key_of(&view, &child, PHOTO) };
+        let snapshot = view.borrow().shown_snapshot().unwrap();
+        assert_eq!(view.borrow().outlined_rank(), Some(snapshot.order.ranks[&wanted]));
+        if !move_away { assert!(off_centre(&app, &view, wanted).abs() < 0.5); }
+        assert!(app.get_library_mounted());
+        library(&app, false);
+        let _ = view.borrow_mut().frame(&app, None);
+    }
+}
+
+/// A combined Library's last name is the photo's own folder, below the active root.
+#[test]
+fn library_parent_crumb_opens_the_outlined_photos_own_folder_from_a_wider_list() {
+    let app = boot(1600.0, 900.0);
+    let parent = root();
+    let child = parent.join("b").join("y");
+    let tree = Deep::new(&parent, PER, false);
+    let view = within_at(&app, &tree, child.clone(), listed(&child, &format!("{PHOTO}.jpg")));
+    until_finished(&app, &view, &parent);
+    assert_eq!(target(&view), Some(Some(key_of(&view, &child, PHOTO))));
+
+    let (send, recv) = std::sync::mpsc::channel();
+    crate::library_bridge::wire_title_crumb(&app, move |path| send.send(path).unwrap(), &view,
+        || panic!("use the Library outline"), |_, _| {});
+    app.invoke_title_crumb(0, child.to_string_lossy().as_ref().into());
+    let opened = recv.try_recv().unwrap();
+    assert_eq!(opened, child);
+    // The photo itself was opened in this folder. The normal resolver has
+    // finished, but an explicit reopen keeps the old roll visible until its
+    // worker sends the new listing. Exercise frame_title's post-frame cleanup.
+    let mut pending = crate::support::PendingReopen::default();
+    pending.start(17, None);
+    let now = Instant::now();
+    assert!(!pending.holds_crumb(18, now), "a superseding request cancels the old target");
+    assert!(!pending.holds_crumb(17, now + Duration::from_secs(31)), "a failed reload expires");
+    for _ in 0..2 {
+        tick(&app, &view, Some(&parent));
+        view.borrow_mut().settle_crumb(false, || pending.holds_crumb(17, now));
+    }
+    assert_eq!(pending.take_landing(17), Some(None));
+    tick(&app, &view, Some(&opened));
+    view.borrow_mut().settle_crumb(false, || pending.holds_crumb(17, now));
+    frames_until(&app, &view, &opened, PER, 2);
+    assert_eq!(view.borrow().outlined_rank(), Some(100));
+    assert!(off_centre(&app, &view, key_of(&view, &child, PHOTO)).abs() < 0.5);
+    library(&app, false);
+    let _ = view.borrow_mut().frame(&app, None);
+}
+
 /// (b) THE ROLL STANDS AT THE PHOTO ONCE ITS FOLDER IS IN THE SNAPSHOT, AND STAYS AT THE TOP UNTIL THEN: the photo of
 /// "Event 02" (a folder inside "2026", the roll's) is found by its folder and name when "Event 02" arrives, and the
 /// roll stands there, its row centred; no search runs after that, also at a new snapshot.

@@ -350,6 +350,7 @@ fn a_moves_result_names_the_move_it_armed() {
     let moved = |seq: Option<u64>| {
         if let Some(seq) = seq {
             rig.history.borrow_mut().push_move(crate::support::MoveRecord {
+                tracking: Default::default(),
                 folder: "D:/shoot".to_string(),
                 pairs: vec![(std::path::PathBuf::from("D:/shoot/ANT.JPG"), std::path::PathBuf::from("D:/shoot/Rejected/ANT.JPG"))],
                 seq,
@@ -383,6 +384,37 @@ fn a_moves_result_names_the_move_it_armed() {
     rig.history.borrow_mut().take_move(3);
     rig.tick();
     assert!(!rig.app.get_toast_show(), "its Undo has nothing to take back, though an older move can still be undone");
+}
+
+/// The move finishes after B has landed. B already has an Undo of its own, so a global
+/// can-undo-move switch alone would light A's button in B.
+#[test]
+fn late_transfer_card_keeps_show_while_undo_waits_for_its_folder() {
+    let rig = NotifRig::new("D:/B");
+    rig.app.set_can_undo_move(true);
+    for (folder, seq) in [("D:/B", 1), ("D:/A", 2)] {
+        rig.history.borrow_mut().push_move(crate::support::MoveRecord {
+            tracking: Default::default(),
+            folder: folder.into(), seq, steps: vec![], subject: "ANT".into(),
+            pairs: vec![(format!("{folder}/ANT.JPG").into(), format!("{folder}/Rejected/ANT.JPG").into())],
+        });
+    }
+    rig.move_armed.set(Some(2));
+    *rig.slot.lock().unwrap() = Some(("Moved".into(), crate::support::OpSeverity::Clean, 1, Some("D:/A".into())));
+    rig.tick();
+    let show = std::path::Path::new("D:/A").join("Rejected");
+    assert!(rig.app.get_toast_show(), "the whole result must not disappear in B");
+    assert_eq!(std::path::Path::new(rig.app.get_toast_reveal_path().as_str()), show);
+    assert_eq!(std::path::Path::new(rig.rows()[0].reveal_path.as_str()), show);
+    assert!(!rig.app.get_toast_undoable() && !rig.rows()[0].undoable);
+    *rig.live_dir.borrow_mut() = "D:/A".into();
+    rig.rebuild();
+    rig.tick();
+    assert!(rig.rows()[0].undoable && rig.rows()[0].seq == 2);
+    assert!(rig.app.get_toast_show() && rig.app.get_toast_undoable());
+    rig.history.borrow_mut().take_move(2);
+    rig.tick();
+    assert!(!rig.app.get_toast_show(), "taking back the move retires the card");
 }
 
 /// R9, in the shape it has while results still fold on the interface thread: a Ctrl+Z pressed before a
@@ -447,7 +479,7 @@ fn a_clean_delete_replaces_the_card() {
     assert!(!rig.app.get_toast_show(), "and then it goes");
 
     // Over Move rejected's card: the delete takes the card, and the Undo stays on its row.
-    rig.history.borrow_mut().push_move(crate::support::MoveRecord { folder: "D:/shoot".to_string(), pairs: vec![("D:/shoot/DOG.JPG".into(), "D:/shoot/Rejected/DOG.JPG".into())], seq: 4, steps: Vec::new(), subject: "DOG".to_string() });
+    rig.history.borrow_mut().push_move(crate::support::MoveRecord { tracking: Default::default(), folder: "D:/shoot".to_string(), pairs: vec![("D:/shoot/DOG.JPG".into(), "D:/shoot/Rejected/DOG.JPG".into())], seq: 4, steps: Vec::new(), subject: "DOG".to_string() });
     rig.move_armed.set(Some(4));
     *rig.slot.lock().unwrap() = Some(("Moved DOG".to_string(), crate::support::OpSeverity::from_err(false), 1, Some("D:/shoot".to_string())));
     rig.tick();
@@ -613,10 +645,10 @@ fn clean_deletes_never_light_the_bell() {
 
 /// R48: Move rejected's result reaches the tick as its worker leaves it: the words, the severity it chose by
 /// `OpSeverity::of_result` (the handler's own call is pinned in main.rs), folder kind 1, and the record the
-/// move armed. `said` is what the sentence's clauses counted. The folder is named, as the rig's `cur_dir` is
-/// empty (no heartbeat on disk), where the handler's `None` reads the folder open.
+/// move armed. `said` is what the sentence's clauses counted. The worker supplies the source folder.
 fn r48_moved(rig: &NotifRig, seq: u64, photo: &str, fail: usize, said: usize) {
     rig.history.borrow_mut().push_move(crate::support::MoveRecord {
+        tracking: Default::default(),
         folder: "D:/shoot".to_string(),
         pairs: vec![(format!("D:/shoot/{photo}.JPG").into(), format!("D:/shoot/Rejected/{photo}.JPG").into())],
         seq,
@@ -636,7 +668,8 @@ fn r48_undone(rig: &NotifRig, seq: u64, back: (usize, usize, usize, usize)) {
     struct Back((usize, usize, usize, usize));
     impl crate::file_queue::FileIo for Back {
         fn barrier(&self, _: &std::path::Path) {}
-        fn undo_moves(&self, _pairs: &[(std::path::PathBuf, std::path::PathBuf)]) -> (usize, usize, usize, usize) {
+        fn undo_moves(&self, _pairs: &[(std::path::PathBuf, std::path::PathBuf)], _tracking: &mut crate::support::MoveTracking,
+            _lost: &mut std::collections::HashMap<std::path::PathBuf, String>) -> (usize, usize, usize, usize) {
             self.0
         }
     }
@@ -1181,7 +1214,7 @@ fn another_row_ends_a_run() {
     let (sent, run) = (crate::platform::sent_one_text, crate::platform::sent_run_text);
     rig.deleted(1, &[notif_photo("ANT", false)]);
     rig.deleted(2, &[notif_photo("BEE", false)]);
-    rig.history.borrow_mut().push_move(crate::support::MoveRecord { folder: "D:/shoot".to_string(), pairs: vec![("D:/shoot/CAT.JPG".into(), "D:/shoot/Rejected/CAT.JPG".into())], seq: 3, steps: Vec::new(), subject: "CAT".to_string() });
+    rig.history.borrow_mut().push_move(crate::support::MoveRecord { tracking: Default::default(), folder: "D:/shoot".to_string(), pairs: vec![("D:/shoot/CAT.JPG".into(), "D:/shoot/Rejected/CAT.JPG".into())], seq: 3, steps: Vec::new(), subject: "CAT".to_string() });
     rig.move_armed.set(Some(3));
     *rig.slot.lock().unwrap() = Some(("Moved CAT".to_string(), crate::support::OpSeverity::from_err(false), 1, Some("D:/shoot".to_string())));
     rig.tick();

@@ -292,6 +292,7 @@ struct Active {
     path: PathBuf,
     input: Option<Input>,
     tiff: Option<TiffJob>,
+    camera_dims: Option<(u32, u32)>,
     stop: Arc<AtomicBool>,
 }
 thread_local! { static CURRENT: RefCell<Option<Active>> = const { RefCell::new(None) }; }
@@ -308,8 +309,22 @@ pub fn run_with_tiff<T>(path: &Path, input: Option<Input>, stop: Arc<AtomicBool>
             CURRENT.replace(self.0.take());
         }
     }
-    let _guard = Restore(CURRENT.replace(Some(Active { path: path.to_owned(), input, tiff, stop })));
+    let _guard = Restore(CURRENT.replace(Some(Active { path: path.to_owned(), input, tiff, camera_dims: None, stop })));
     body()
+}
+
+/// The embedded JPEG actually read by this job. The scheduler's earlier
+/// table candidate can still lose to a different JPEG during validation.
+pub fn camera_dimensions() -> Option<(u32, u32)> {
+    CURRENT.with_borrow(|v| v.as_ref()?.camera_dims)
+}
+
+pub(super) fn camera_read(path: &Path, dims: (u32, u32)) {
+    CURRENT.with_borrow_mut(|v| {
+        if let Some(job) = v.as_mut().filter(|job| job.path == path) {
+            job.camera_dims = Some(dims);
+        }
+    });
 }
 
 pub(super) fn tiff_first(path:&Path)->Option<TiffJob> {

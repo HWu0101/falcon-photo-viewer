@@ -6,7 +6,7 @@
 // glass the title bar's band blurs and shades the roll with no mechanism of its own; the part of the title bar's shade
 // below the bar (C2, drawn before the frame, not read from it) is drawn here, over the tiles.
 //
-// Twelve things, bottom to top:
+// Layers, bottom to top:
 // - the ground: the stage's own colour over the viewing row (the roll's image is clear between its tiles);
 // - the roll's image: ONE picture drawn by the roll's GPU pass (`falcon_gpu::roll`, called from `roll_view.rs`) for
 //   exactly this element's device pixels. It reaches `reach-top` above the viewing row: with the new glass and the
@@ -126,7 +126,7 @@
 //   heading (`hover-on`). IN THE FULL VIEW both follow the bar: their opacity is their own times the bar's (`bar-eff`), so they hide
 //   with it and come back with it. WITH THE NEW GLASS each is glass (LGLASS; `library-line`, `library-note`): their
 //   pictures (`glassline`, `glassdates`) stand before the bar's area, so neither reads the bar's glass or its shadow.
-// Each of the five surfaces reports its rectangle to the glass registry from a spot inside it (`GlassSpot`) and shows
+// Each of the five small surfaces reports its rectangle to the glass registry from a spot inside it (`GlassSpot`) and shows
 // today's solid look with legacy blur and in any frame its glass is not drawn (`glass` from the spot's `fits`).
 // The scroll bar is the scroll bars' one look (`MiniVBar`), fed the position as a fraction of the `f64` range. It is
 // 8 px wide and stands 4 px in from the roll's right edge (its centre line 8 px in), in the window and in the full view
@@ -140,8 +140,9 @@
 // roll_layout.rs, which mirror these numbers), so it never lies over a tile.
 import { Theme, Gesture } from "theme.slint";
 import { GlassSpot, GlassPicture, BackdropGlass } from "panels.slint";
-import { GlassIds, GlassSlot } from "structs.slint";
-import { MiniVBar } from "widgets.slint";
+import { GlassIds, GlassSlot, SelTileRow } from "structs.slint";
+import { MiniVBar, JumpLatch, PhotoJump } from "widgets.slint";
+import { WheelToLibrary } from "review_panel.slint";
 import { LibraryBottomBar, DatesNote, ReadingLine } from "library_bar.slint";
 import { TileBadge, SlotShade } from "filmstrip.slint";
 import { Chip, ChipRole } from "widgets.slint";
@@ -156,7 +157,7 @@ export component RollStage inherits Rectangle {
     in property <bool> unreadable: false;
     in property <length> reach-top;
     in property <bool> soft;            // on the soft edge: the scroll bar's light look, as the grid dock's bar
-    in property <bool> glass: Theme.new-glass; // the new glass (false: legacy blur; it follows the look): the five surfaces' glass and the bar's controls' look
+    in property <bool> glass: Theme.new-glass; // the new glass (false: legacy blur; it follows the look): the five small surfaces' glass and the bar's controls' look
     in property <length> band-h;        // the band's height (the roll's whole height while that is shorter)
     in-out property <length> band-y;    // the scroller's place in the band (negative when scrolled); Rust re-bases it
     in property <float> bar-frac;       // the roll's position, 0 at its start to 1 at its end
@@ -593,7 +594,7 @@ export component RollStage inherits Rectangle {
         }
         // THE TITLE BAR'S SHADE BELOW THE BAR (LGLASS, 25 November 2026; the owner's "A": "the same lower part over the
         // Library's tiles, so the Library matches the photo view"): the soft edge's C2 overlay, over the tiles, the
-        // hovered tile, the slice headings and the cards' labels, and under the five surfaces and the scroll bar, as it
+        // hovered tile, the slice headings and the cards' labels, and under the five small surfaces and the scroll bar, as it
         // lies "under every stage control" in the photo view. The slot's whole width (in the Library the roll is the
         // window's width), 1:1 at the slot's place; the chrome's fade as its opacity; only while the stage is under the
         // bars and the slot is on (`c2-on`: never with legacy blur, never in the full view).
@@ -623,9 +624,19 @@ export component RollStage inherits Rectangle {
             headspot := GlassSpot { id: GlassIds.library-heading; shown: floathead.opacity > 0; width: 100%; height: 100%; }
         }
     }
+    // The bar retains its full hit area. Use the roll's own pointer for
+    // the extra 10 px of reach, with no new layer over the tiles at rest.
+    in property <bool> list-drag;
+    property <length> bar-x: root.width - (root.bar-on-edge ? 8px : 12px);
+    property <bool> bar-hot;
+    out property <bool> near-bar: root.bar-vis < 1.0 && (root.bar-hot
+        || (rollpointer.has-hover && !rollpointer.pressed && rollpointer.mouse-x >= root.bar-x - 10px));
+    changed bar-vis => { if (root.bar-vis >= 1.0) { root.bar-hot = false; } }
     if root.bar-vis < 1.0 : rollbar := MiniVBar {
         property <length> whole: self.vp-h / max(0.000001, root.bar-vis);
-        x: parent.width - (root.bar-on-edge ? 8px : 12px); width: 8px; height: 100%;
+        x: root.bar-x; width: 8px; height: 100%;
+        lit: root.list-drag;
+        changed engaged => { root.bar-hot = self.engaged; }
         vp-h: parent.height; content-h: self.whole; vp-y: -root.bar-frac * (self.whole - self.vp-h);
         soft: root.soft;
         seek(y) => { root.seek(clamp(-y / max(1px, self.whole - self.vp-h), 0.0, 1.0)); }
@@ -731,5 +742,111 @@ export component RollStage inherits Rectangle {
         // LGLASS: on its glass while its slot was planned for exactly this rectangle; otherwise today's dark note.
         glass: root.glass && datesspot.fits;
         datesspot := GlassSpot { id: GlassIds.library-note; shown: datenote.visible && datenote.opacity > 0; width: 100%; height: 100%; }
+    }
+}
+
+// One jump list, in window coordinates above Review. The roll retains the real
+// scroll bar and reports proximity. No transparent input layer covers the photos.
+export component RollJumpLayer inherits Rectangle {
+    in property <bool> near-bar;
+    in property <bool> pinch-probe;
+    in property <bool> ctrl-held;
+    callback size-wheel(length, length, length, length);
+    in property <bool> bar-on-edge;
+    in property <bool> jump-usable;
+    in property <bool> motion;
+    in property <length> band-h;
+    in-out property <length> band-y;
+    in-out property <bool> list-drag;
+    in property <[string]> jump-details;
+    property <length> bar-x: root.width - (root.bar-on-edge ? 8px : 12px);
+    changed jump-usable => {
+        if (!root.jump-usable) {
+            root.list-drag = false;
+            root.jump-state(false, false, -1, 0, 0px);
+        }
+    }
+    in property <[string]> jump-labels;
+    in property <[SelTileRow]> jump-tiles;
+    in property <int> jump-current;
+    in property <bool> jump-glass;
+    in property <bool> debug-jump;
+    in property <int> debug-entry: -1;
+    callback jump(int);
+    callback jump-state(bool, bool, int, int, length);
+    if root.jump-usable : jumpzone := Rectangle {
+        x: 0px; y: 0px; width: 100%; height: 100%; clip: true;
+        property <bool> near: root.near-bar;
+        property <bool> hot;
+        property <int> under: -1;
+        property <length> track: max(1px, root.height - 16px);
+        property <int> tier: self.track < 408px ? 12 : self.track < 600px ? 17 : self.track < 960px ? 25
+            : self.track < 1536px ? 40 : 64;
+        // PhotoJump grows at most 2.08 thumbnail heights past either end.
+        // Reserve 2.1 at each end, keeping the hit positions fixed as the
+        // pointer moves. A short list can keep its normal thumbnail size.
+        property <length> pitch: min(self.track / self.tier,
+            (self.track + 4.2 * 6px) / (root.jump-labels.length + 4.2));
+        property <length> reserve: 2.1 * max(2px, self.pitch - 6px);
+        function publish() {
+            root.jump-state(latch.open, latch.shown, self.under, self.tier, self.pitch);
+        }
+        init => { self.publish(); }
+        changed pitch => { self.publish(); }
+        changed tier => { self.publish(); }
+        changed under => { self.publish(); }
+        latch := JumpLatch {
+            near: jumpzone.near;
+            zone: jumpzone.near || jumpzone.hot;
+            held: root.list-drag;
+            force: root.debug-jump;
+            fades: root.jump-glass && root.motion;
+            changed open => { jumpzone.publish(); }
+            changed shown => {
+                if (!self.shown) {
+                    jumpzone.hot = false;
+                    jumpzone.under = -1;
+                    root.list-drag = false;
+                }
+                jumpzone.publish();
+            }
+        }
+        if latch.shown && root.jump-labels.length > 0 : Rectangle {
+            x: 0px; y: 0px; width: 100%; height: 100%;
+            if root.jump-glass : glassrolljump := GlassPicture {
+                id: GlassIds.roll-jump;
+                ox: root.absolute-position.x; oy: root.absolute-position.y;
+                opacity: rolljump.glass ? latch.amount : 0;
+            }
+            rolljump := PhotoJump {
+                x: root.bar-x - self.width; y: 8px + jumpzone.reserve - self.top;
+                left: true; room: root.bar-x;
+                live: latch.open; opacity: latch.amount;
+                pitch: jumpzone.pitch; sfx: Theme.device-scale;
+                labels: root.jump-labels; details: root.jump-details; rows: root.jump-tiles;
+                current: root.jump-current;
+                hold-entry: root.debug-entry;
+                glass: root.jump-glass && rolljumpspot.fits;
+                jump(i) => { Gesture.input(); root.jump(i); }
+                size-wheel(dx, dy, x, y) => {
+                    root.size-wheel(dx, dy, rolljump.x + x, rolljump.y + y);
+                }
+                changed hot => { jumpzone.hot = self.hot; }
+                changed dragging => { root.list-drag = self.dragging; }
+                changed under => { jumpzone.under = self.under; }
+            }
+            rolljumpspot := GlassSpot {
+                id: GlassIds.roll-jump;
+                x: rolljump.x + rolljump.card-x; y: rolljump.y + rolljump.card-y;
+                width: rolljump.card-w; height: rolljump.card-h;
+            }
+            // A plain wheel scrolls the roll. Let the list itself take the
+            // modified step or the pinch probe and keep its pointer hover.
+            if latch.open && !root.ctrl-held && !root.pinch-probe : WheelToLibrary {
+                x: rolljump.x; y: rolljump.y; width: rolljump.width; height: rolljump.height;
+                band-h: root.band-h; view-h: root.height;
+                band-y <=> root.band-y;
+            }
+        }
     }
 }

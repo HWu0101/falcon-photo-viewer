@@ -69,6 +69,96 @@ fn over_roll(app: &ui::MainWindow) -> (f32, f32) {
     at
 }
 
+fn open_roll_jump(app: &ui::MainWindow, n: usize) -> Vec<(f32, f32)> {
+    app.set_roll_bar_vis(0.2);
+    app.set_roll_jump_labels(slint::ModelRc::new(slint::VecModel::from(vec![slint::SharedString::from("Folder"); n])));
+    app.set_roll_jump_tiles(slint::ModelRc::new(slint::VecModel::from(vec![ui::SelTileRow::default(); n])));
+    flush();
+    let (x, y) = mid(by_id(app, "RollStage::rollbar"));
+    hover(app, x, y);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(340));
+    hover(app, x, y);
+    assert!(app.get_roll_jump_open());
+    let points: Vec<_> = E::find_by_element_id(app, "PhotoJump::entry").map(|e| mid(rect(&e))).collect();
+    assert_eq!(points.len(), n);
+    points
+}
+
+/// The badge should add information. Always showing it repeats short names;
+/// comparing strings alone loses the full name of a row shortened by the layout.
+#[test]
+fn roll_jump_badge_only_for_clipped_words_or_extra_detail() {
+    let (app, _) = library(true);
+    let points = open_roll_jump(&app, 18);
+    let short = "07 Ocean";
+    let long = "Highlights from the harbour in the evening";
+    let date = "2026-12-26 · 14:05";
+    let full_date = "26 December 2026 · 14:05";
+    let labels = std::rc::Rc::new(slint::VecModel::from(vec![slint::SharedString::from(short); 18]));
+    let details = std::rc::Rc::new(slint::VecModel::from(vec![slint::SharedString::from(short); 18]));
+    app.set_roll_jump_labels(labels.clone().into());
+    app.set_roll_jump_details(details.clone().into());
+    let at = points[7];
+    hover(&app, at.0, at.1);
+    assert_eq!(app.get_roll_jump_under(), 7);
+    for (word, extra, expected) in [
+        (short, short, None), (long, long, Some(long)), (date, full_date, Some(full_date)),
+        ("海洋", "海洋", None), ("非常非常长的文件夹标题需要省略显示", "非常非常长的文件夹标题需要省略显示",
+            Some("非常非常长的文件夹标题需要省略显示")), (short, short, None),
+    ] {
+        slint::Model::set_row_data(&*labels, 7, word.into());
+        slint::Model::set_row_data(&*details, 7, extra.into());
+        flush();
+        let badge = E::find_by_element_id(&app, "PhotoJump::poslab").next()
+            .and_then(|e| e.accessible_label()).map(|s| s.to_string());
+        assert_eq!(badge.as_deref(), expected, "jump label {word}");
+    }
+}
+
+#[test]
+fn roll_jump_wheel_scrolls_but_ctrl_and_pinch_resize_at_the_pointer() {
+    use crate::inspection::{pinch, Pinched, RollSize};
+    let (app, sizes) = library(true);
+    let at = open_roll_jump(&app, 18)[7];
+    hover(&app, at.0, at.1);
+    let roll = by_id(&app, "MainWindow::rollstage");
+    let columns = || RollSize::viewport(&app).photo_columns().count(f64::from(sizes.target(&app)));
+    let before = columns();
+    wheel(&app, at, -NOTCH);
+    assert_eq!((columns(), app.get_roll_band_y()), (before, -NOTCH));
+    ctrl(&app, true);
+    wheel(&app, at, NOTCH);
+    ctrl(&app, false);
+    let wheeled = (columns(), app.get_roll_band_y());
+    let scale = f64::from(app.window().scale_factor());
+    crate::tile_rows::note_pointer(Some((f64::from(at.0) * scale, f64::from(at.1) * scale)));
+    let pinched = pinch(&app, -1, (-1., -1.));
+    flush();
+    assert_eq!(wheeled, (before - 1, -NOTCH));
+    let Pinched::Tiles(x, y) = pinched else { panic!("pinch on the list: {pinched:?}") };
+    assert!((x - (at.0 - roll.0)).abs() < 0.001 && (y - (at.1 - roll.1)).abs() < 0.001);
+    assert_eq!((columns(), app.get_roll_band_y()), (before, -NOTCH));
+    assert_eq!(app.get_roll_jump_under(), 7);
+}
+
+#[test]
+fn roll_jump_keeps_both_ends_visible_while_enlarging_entries() {
+    for (h, n) in [(1230., 18), (1230., 40), (800., 25), (520., 17), (420., 12), (1840., 64)] {
+        let (app, _) = library(true);
+        app.window().set_size(slint::LogicalSize::new(1920., h));
+        flush();
+        let points = open_roll_jump(&app, n);
+        let bar = by_id(&app, "RollStage::rollbar");
+        assert_eq!(app.get_roll_jump_n(), if n == 18 { 40 } else { n as i32 });
+        for i in [7, 0, 1, n - 2, n - 1] {
+            hover(&app, points[i].0, points[i].1);
+            assert_eq!(app.get_roll_jump_under(), i as i32);
+            let card = by_id(&app, "PhotoJump::card");
+            assert!(card.1 >= bar.1 && card.1 + card.3 <= bar.1 + bar.3, "{n} entries, hovering {i}, {card:?} vs {bar:?}");
+        }
+    }
+}
+
 /// The chosen step's place in the size switch's track and its opacity, once every glide has landed.
 fn lit(app: &ui::MainWindow) -> (f32, f32) {
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(300));

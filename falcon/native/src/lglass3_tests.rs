@@ -20,8 +20,8 @@ use falcon_gpu::glass::{self, GlassKit, GlassParams, GlassRenderer, GlassShape};
 use falcon_gpu::panel_glass::{self, PanelGlass};
 
 /// The lists that wear the menus' frosted glass at its step: the export sheet's font list, Settings' section list, the
-/// Review panel's jump list.
-const LISTS: [Surface; 3] = [Surface::FontPicker, Surface::Sections, Surface::Jump];
+/// Review panel's jump list and the Library scroll bar's jump list.
+const LISTS: [Surface; 4] = [Surface::FontPicker, Surface::Sections, Surface::Jump, Surface::RollJump];
 
 /// The menus' frosted glass's parameters as this file reads the brief, written out here (not through the code under
 /// test): the big panels' parameters (the pills' with no frost of their own and nothing under the pointer) with white
@@ -38,8 +38,8 @@ fn menu_frost_by_hand(pills: GlassParams) -> GlassParams {
 }
 
 /// AT THE DEFAULT STEP EVERY MENU, THE FONT LIST AND THE JUMP LISTS TAKE THE MENUS' FROSTED GLASS, AND NOTHING ELSE: on
-/// every platform the seven menus and the three lists are `Material::MenuFrost` at step 2; at 0
-/// and 1 the three lists keep their big panels' glass; every other surface keeps its own material at every step (the
+/// every platform the seven menus and the four lists are `Material::MenuFrost` at step 2; at 0
+/// and 1 the four lists keep their big panels' glass; every other surface keeps its own material at every step (the
 /// hover preview, the speed popup, the notifications panel, Settings, the dialogs, the tooltips, the toast, the floating
 /// EXIF panels among them). The material is the big panels' way with the frost made first at 5 px (Settings' 12) and white
 /// text at 5 : 1 in all three forms of the darkening, every other value the big panels'. A fresh window is on step 2,
@@ -48,7 +48,7 @@ fn menu_frost_by_hand(pills: GlassParams) -> GlassParams {
 /// FALSIFIERS (each seen red): `Surface::Jump` left out of `Surface::wears_menu_glass`; `#[default]` on
 /// `MenuGlass::Today` (and `menu-glass-way: 0` in main_window.slint).
 #[test]
-fn at_the_default_step_every_menu_and_the_three_lists_take_the_menus_frosted_glass_and_nothing_else() {
+fn at_the_default_step_every_menu_and_the_four_lists_take_the_menus_frosted_glass_and_nothing_else() {
     for s in MENUS {
         assert_eq!(s.material_with(MenuGlass::MenuFrost), Material::MenuFrost, "{s:?}: the menus' frosted glass");
     }

@@ -277,6 +277,40 @@ impl CutLayout {
             Self::Years(c) => c.0.resized(viewport, YearCards::SIZE).map(|c| Self::Years(YearCards(c))),
         }
     }
+    fn cells(&self) -> &FixedCells {
+        match self { Self::Cells(c) => c, Self::Months(c) => &c.0, Self::Years(c) => &c.0 }
+    }
+    pub(crate) fn sizing(&self) -> (Viewport, CellSize) {
+        let c = self.cells();
+        (c.viewport, c.target)
+    }
+    /// Sample the physical span from first to last row. A heading or a card's
+    /// caption takes real space, but never gets a preview of its own. The two
+    /// binary searches use the same band index as drawing and skip empty bands.
+    pub(crate) fn jump_rows(&self, tier: usize) -> Vec<(usize, Row)> {
+        let c = self.cells();
+        let count = c.bands.last().map_or(0, |b| b.preceding_rows + b.rows);
+        if count == 0 || tier < 2 { return vec![]; }
+        let row = |i: usize| {
+            let band = c.bands.partition_point(|b| b.preceding_rows + b.rows <= i);
+            let b = &c.bands[band];
+            (band, c.row(b, i - b.preceding_rows))
+        };
+        let n = count.min(tier.min(64));
+        let first = row(0).1.rect.y;
+        let span = row(count - 1).1.rect.y - first;
+        let mut next = 0;
+        (0..n).map(|i| {
+            let y = first + span * i as f64 / (n - 1).max(1) as f64;
+            let b = &c.bands[c.bands.partition_point(|b| c.tiles_y(b) <= y).saturating_sub(1)];
+            let within = ((y - c.tiles_y(b)) / c.row_pitch).round() as usize;
+            // Reserve one row for every remaining stop. Short rolls show
+            // every row, including when a gap is wider than a photo.
+            let index = (b.preceding_rows + within.min(b.rows)).clamp(next, count - (n - i));
+            next = index + 1;
+            row(index)
+        }).collect()
+    }
     pub(crate) fn base_thumbnail_size(&self) -> bool {
         matches!(self, Self::Cells(c) if c.base_thumbnail)
     }

@@ -167,15 +167,20 @@ fn strip_passes_a_held_tiff() {
 
 #[test]
 fn library_passes_a_held_tiff() {
-    library(2);
+    library(2, false);
 }
 
 #[test]
 fn library_single_reader_yields_to_a_new_tile() {
-    library(1);
+    library(1, false);
 }
 
-fn library(width: usize) {
+#[test]
+fn library_visible_first_single_reader_yields_to_a_prefetched_tile() {
+    library(1, true);
+}
+
+fn library(width: usize, prefetch: bool) {
     if !isolated() {
         return;
     }
@@ -213,11 +218,13 @@ fn library(width: usize) {
         });
     }
     let mut shown = HashSet::new();
-    s.request_pictures(snap, &mut slots, request(0..heavy, spec(4)), &demand[..heavy]);
+    demand[heavy].visible = !prefetch;
+    s.request_pictures(snap, &mut slots, request(0..heavy, spec(4)), &demand[..heavy + usize::from(prefetch)]);
     wait_for(|| {
         s.drain(&slots, |_| {});
         hold.running.try_recv().is_ok()
     });
+    demand[heavy].visible = true;
     s.request_pictures(snap, &mut slots, request(0..heavy + 1, spec(4)), &demand);
     if width == 1 {
         hold.open();
