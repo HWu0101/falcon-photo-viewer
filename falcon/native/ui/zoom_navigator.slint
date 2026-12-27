@@ -26,10 +26,9 @@ export component ZoomNavigator inherits Rectangle {
     callback pan-start();
     callback pan-move(length, length);
 
-    width: 198px;
-    height: 136px;
     property <float> scale: root.img-w > 0px && root.img-h > 0px
-        ? max(0, min((root.width - 12px) / root.img-w, (root.height - 12px) / root.img-h)) : 0;
+        ? max(0, min((root.width - 2 * Theme.space-1h) / root.img-w,
+                     (root.height - 2 * Theme.space-1h) / root.img-h)) : 0;
     property <length> range-x: max(0px, root.img-w - root.stage-w);
     property <length> range-y: max(0px, root.img-h - root.stage-h);
 
@@ -45,7 +44,8 @@ export component ZoomNavigator inherits Rectangle {
         width: root.img-w * root.scale;
         height: root.img-h * root.scale;
         x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2;
+        // On a very wide panorama keep the bottom edge reachable below the buttons.
+        y: root.height - Theme.space-1h - self.height;
         border-radius: Theme.radius-sm;
         clip: true;
         preview := Image { width: 100%; height: 100%; source: root.photo; image-fit: fill; }
@@ -128,16 +128,16 @@ export component ZoomNavigator inherits Rectangle {
                 // Keep the grab offset until release. Outside the grip the
                 // existing jump-and-drag starts immediately on the press.
                 root.click-pending = !root.can-pan || self.over-frame;
-                root.jump-x = root.click-pending ? 0px : root.jump(root.width / 2 - self.mouse-x, root.range-x, root.pan-x);
-                root.jump-y = root.click-pending ? 0px : root.jump(root.height / 2 - self.mouse-y, root.range-y, root.pan-y);
+                root.jump-x = root.click-pending ? 0px : root.jump(picture.width / 2 - self.px, root.range-x, root.pan-x);
+                root.jump-y = root.click-pending ? 0px : root.jump(picture.height / 2 - self.py, root.range-y, root.pan-y);
                 if (!root.click-pending) { root.pan-move(root.jump-x, root.jump-y); }
             } else if (e.kind == PointerEventKind.cancel) {
                 root.held = false;
             } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) {
                 if (root.held && root.click-pending && !self.displaced && self.inside && root.scale > 0) {
                     if (root.can-pan) {
-                        root.pan-move(root.jump(root.width / 2 - self.mouse-x, root.range-x, root.pan-x),
-                                      root.jump(root.height / 2 - self.mouse-y, root.range-y, root.pan-y));
+                        root.pan-move(root.jump(picture.width / 2 - self.px, root.range-x, root.pan-x),
+                                      root.jump(picture.height / 2 - self.py, root.range-y, root.pan-y));
                     } else {
                         root.zoom-here(self.px / picture.width, self.py / picture.height);
                     }

@@ -2743,6 +2743,7 @@ import { CornerStub } from "panels.slint";
         property <length> zoom-base: root.fs-line-on ? root.stage-h - 34px
             : Theme.on-px(root.content-top + root.stage-h - root.float-bottom
                 - (root.lpill-mounted ? root.pill-ctrl-h + 2 * root.pill-gap : root.raw-panel-h)) - root.content-top;
+        property <length> zoom-panel-width: 250px;
         property <length> zoom-panel-height: 200px;
         property <length> zoom-top: max(0px, root.zoom-base - 8px - root.zoom-panel-height);
         property <length> navigator-bottom: (root.zoom-panel-mounted ? root.zoom-top
@@ -2750,6 +2751,24 @@ import { CornerStub } from "panels.slint";
             : root.raw-stub-mounted ? root.stage-h - root.float-bottom - 40px
             : root.immersive && !root.fs-line-on && root.raw-open ? root.stage-h - Theme.reveal-zone-h
             : root.stage-h - 8px) - 8px;
+        // As in Review's hover card, size the photo first and then add the rim.
+        // Use the stage's oriented shape, independent of pan and magnification.
+        // A 3:2 photo keeps its 186 × 124 area. Limit both axes to the width of Zoom.
+        property <float> navigator-aspect: root.view-aspect > 0 ? root.view-aspect : 1.5;
+        property <length> navigator-room-w: min(root.zoom-panel-width, root.stage-w - root.zoom-left);
+        // A tall photo scales down to fit above Zoom or the readout.
+        property <length> navigator-room-h: min(root.zoom-panel-width, root.navigator-bottom);
+        property <length> navigator-photo-w: max(0px, min(
+            Math.sqrt(186 * 124 * root.navigator-aspect) * 1px,
+            root.navigator-room-w - 2 * Theme.space-1h,
+            (root.navigator-room-h - 2 * Theme.space-1h) * root.navigator-aspect));
+        // Even a very thin panorama needs both 28px buttons with 8px insets
+        // and 8px of picture below them to pull the frame out of the corner.
+        property <length> navigator-min-w: 2 * (28px + 8px);
+        property <length> navigator-min-h: 8px + 28px + 8px + Theme.space-1h;
+        property <length> navigator-width: max(root.navigator-min-w, root.navigator-photo-w + 2 * Theme.space-1h);
+        property <length> navigator-height: max(root.navigator-min-h, root.navigator-photo-w / root.navigator-aspect + 2 * Theme.space-1h);
+        property <length> navigator-top: max(0px, root.navigator-bottom - root.navigator-height);
         out property <bool> navigator-hot;
         property <bool> zoom-hot;
         // Keep the hover reason through the gap to the preview, its linger and its fade.
@@ -2766,7 +2785,9 @@ import { CornerStub } from "panels.slint";
         // Leave the photo visible while the automatic map fades. An explicit unpin at Fit is immediate.
         property <float> navigator-alpha: root.show-navigator ? 1.0 : 0.0;
         animate navigator-alpha { duration: root.show-navigator || !root.motion-ui ? 0ms : Theme.anim; easing: ease-out; }
-        out property <bool> navigator-mounted: root.navigator-enabled && (!root.zoom-panel-mounted || root.navigator-bottom >= 136px)
+        // While Zoom is open, keep the original 136px cutoff for every photo shape.
+        out property <bool> navigator-mounted: root.navigator-enabled && root.navigator-room-w >= root.navigator-min-w
+            && root.navigator-bottom >= (root.zoom-panel-mounted ? 136px : root.navigator-min-h)
             && root.photo-view-shown && !root.compare && !root.empty-state
             && !root.front-page-open && !root.opening-boundary-wait
             && (root.show-navigator || (root.navigator-auto && root.navigator-alpha > 0.001));
@@ -6663,7 +6684,7 @@ import { CornerStub } from "panels.slint";
                     x: 18px;
                     width: 232px;
                     height: tiptext.preferred-height + 14px;
-                    y: max(47px, (root.navigator-mounted ? root.navigator-bottom - 136px
+                    y: max(47px, (root.navigator-mounted ? root.navigator-top
                         : root.zoom-panel-mounted ? root.zoom-top : root.zoom-base) - 6px - self.height);
                     // Tooltip-family look (since v0.8.45): the Tip layer's badge-bg pill (same fill and
                     // radius, no border), with this card's own wrapping width, multi-line text and
@@ -7847,7 +7868,7 @@ import { CornerStub } from "panels.slint";
                             nfspot := GlassSpot { id: GlassIds.note-fs; width: 100%; height: 100%; }
                             x: 22px; width: 232px;
                             height: fsnote.preferred-height + 14px;
-                            y: max(47px, (root.navigator-mounted ? root.navigator-bottom - 136px
+                            y: max(47px, (root.navigator-mounted ? root.navigator-top
                                 : root.zoom-panel-mounted ? root.zoom-top : root.fs-row-y) - 6px - self.height);
                             background: self.glass ? transparent : Theme.badge-bg; // A7: no fill on the glass
                             border-radius: Theme.radius-sm;
@@ -7880,7 +7901,7 @@ import { CornerStub } from "panels.slint";
                         opacity: zpopup.glass ? zoom-layer.amount : 0;
                     }
                     zpopup := GlassPanel {
-                        width: 250px; height: root.zoom-panel-height;
+                        width: root.zoom-panel-width; height: root.zoom-panel-height;
                         x: root.zoom-left; y: root.zoom-top;
                         opacity: zoom-layer.amount;
                         glass: root.glass-on && zspot.fits;
@@ -7909,8 +7930,8 @@ import { CornerStub } from "panels.slint";
                         opacity: znavpanel.glass ? root.navigator-alpha : 0;
                     }
                     znavpanel := GlassPanel {
-                        x: root.zoom-left; y: max(0px, root.navigator-bottom - self.height);
-                        width: 198px; height: 136px;
+                        x: root.zoom-left; y: root.navigator-top;
+                        width: root.navigator-width; height: root.navigator-height;
                         glass: root.glass-on && znspot.fits;
                         solid-rest: true; opacity: root.navigator-alpha;
                         znspot := GlassSpot { id: GlassIds.zoom-navigator; width: 100%; height: 100%; }

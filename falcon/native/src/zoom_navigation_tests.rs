@@ -59,6 +59,116 @@ fn click(app: &MainWindow, id: &str) {
     point_click(app, x, y);
 }
 
+fn check_navigator_size(app: &MainWindow, width: f32, height: f32) {
+    let (x, y, w, h) = by_id(app, "MainWindow::znavpanel");
+    let (px, py, pw, ph) = by_id(app, "ZoomNavigator::picture");
+    near(w, width + 12.);
+    near(h, height + 12.);
+    near(px - x, 6.);
+    near(py - y, 6.);
+    near(pw, width);
+    near(ph, height);
+    near(pw / ph, app.get_img_w() / app.get_img_h());
+    if app.get_zoom_panel_mounted() {
+        let popup = by_id(app, "MainWindow::zpopup");
+        near(x, popup.0);
+        near(y + h + 8., popup.1);
+    }
+}
+
+#[test]
+fn navigator_wraps_the_displayed_photo_at_the_same_area_across_zoom_and_rotation() {
+    let app = open(1.);
+    click(&app, "ZoomNavigator::pin");
+    let popup = by_id(&app, "MainWindow::zpopup");
+    for (w, h) in [(300, 200), (320, 180), (200, 200), (180, 320), (600, 100)] {
+        photo(&app, w, h);
+        let aspect = w as f32 / h as f32;
+        let width = (186. * 124. * aspect).sqrt().min(238.);
+        for zoom in [1., 3., crate::MAX_ZOOM] {
+            app.set_zoom(zoom);
+            advance(&app, 20);
+            assert!(app.get_navigator_pinned());
+            assert_eq!(by_id(&app, "MainWindow::zpopup"), popup);
+            check_navigator_size(&app, width, width / aspect);
+        }
+    }
+    // A provisional preview and the registered photo can have different aspects.
+    // Follow the displayed rectangle, including a change without a new index.
+    app.set_zoom_aspect(2. / 3.);
+    advance(&app, 20);
+    check_navigator_size(&app, 124., 186.);
+}
+
+#[test]
+fn navigator_shrinks_tall_photos_above_zoom_and_hides_all_shapes_below_136px() {
+    use slint::ComponentHandle;
+    let app = open(1.);
+    app.set_navigator_pinned(true);
+    let available = || by_id(&app, "MainWindow::zpopup").1 - app.get_content_top() - 8.;
+    let overhead = 800. - available();
+    let resize = |room| {
+        app.window().set_size(slint::LogicalSize::new(950., overhead + room));
+        advance(&app, 200);
+        near(available(), room);
+    };
+    resize(160.);
+    check_navigator_size(&app, 186., 124.);
+    photo(&app, 200, 300);
+    advance(&app, 20);
+    check_navigator_size(&app, 148. * 2. / 3., 148.);
+    resize(136.);
+    check_navigator_size(&app, 124. * 2. / 3., 124.);
+    resize(135.);
+    assert!(!app.get_navigator_mounted());
+    // A shorter panorama would fit, but every photo has the same cutoff.
+    photo(&app, 600, 100);
+    advance(&app, 20);
+    assert!(!app.get_navigator_mounted());
+    resize(136.);
+    check_navigator_size(&app, 238., 238. / 6.);
+    photo(&app, 200, 300);
+    advance(&app, 20);
+    check_navigator_size(&app, 124. * 2. / 3., 124.);
+    app.set_zoom_panel_open(false);
+    advance(&app, 200);
+    assert!(app.get_navigator_pinned());
+    check_navigator_size(&app, 124., 186.);
+}
+
+#[test]
+fn the_thinnest_navigators_keep_both_buttons_and_a_draggable_corner() {
+    for (w, h) in [(1000, 50), (50, 1000)] {
+        let app = open(crate::MAX_ZOOM);
+        photo(&app, w, h);
+        app.invoke_pan_start();
+        app.invoke_pan_move(-1e6, 1e6);
+        advance(&app, 20);
+        let (x, y, width, height) = by_id(&app, "MainWindow::znavpanel");
+        let (px, py, pw, ph) = by_id(&app, "ZoomNavigator::picture");
+        near(pw / ph, w as f32 / h as f32);
+        near(width.max(height), 250.);
+        for id in ["ZoomNavigator::pin", "ZoomNavigator::close"] {
+            let (bx, by, bw, bh) = by_id(&app, id);
+            assert!(bx >= x && by >= y && bx + bw <= x + width && by + bh <= y + height);
+        }
+        let (_, top, _, button_h) = by_id(&app, "ZoomNavigator::pin");
+        let (gx, gy) = (px + pw - 5., (top + button_h + 5.).max(py + 2.));
+        assert!(gy < py + ph);
+        let before = (app.get_pan_x(), app.get_pan_y());
+        hover(&app, gx, gy);
+        press(&app, gx, gy);
+        assert_eq!((app.get_pan_x(), app.get_pan_y()), before);
+        hover(&app, gx - 15., gy + 15.);
+        release(&app, gx - 15., gy + 15.);
+        assert!(if w > h { app.get_pan_x() > before.0 } else { app.get_pan_y() < before.1 });
+        click(&app, "ZoomNavigator::pin");
+        assert!(app.get_navigator_pinned());
+        click(&app, "ZoomNavigator::close");
+        assert!(!app.get_navigator_mounted());
+    }
+}
+
 #[test]
 fn a_whole_picture_doubles_at_the_clicked_point_up_to_the_native_limit() {
     for fit in [27.35, 100., 338., 1200., 1600., 1900.] {
@@ -120,7 +230,8 @@ fn navigator_below_fit_doubles_until_cropped_then_even_a_grip_click_only_pans() 
     photo(&app, 600, 100);
     advance(&app, 20);
     let (x, y, w, h) = by_id(&app, "ZoomNavigator::picture");
-    point_click(&app, x + w * 0.99, y + h * 0.35);
+    // At the right edge of a panorama the close button occupies the upper part.
+    point_click(&app, x + w * 0.99, y + h * 0.90);
     assert_eq!(app.get_zoom_pct(), 400);
     near(app.get_img_x() + app.get_img_w(), app.get_stage_w());
     near(app.get_pan_y(), 0.);
@@ -347,6 +458,7 @@ fn the_pin_keeps_the_map_at_fit_and_follows_the_next_photo() {
     photo(&app, 200, 300);
     advance(&app, 200);
     check_preview(&app);
+    check_navigator_size(&app, 124., 186.);
     let picture = by_id(&app, "ZoomNavigator::picture");
     near(picture.2 / picture.3, 2. / 3.);
     let grip = by_id(&app, "ZoomNavigator::frame");
